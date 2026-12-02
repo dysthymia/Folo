@@ -84,12 +84,15 @@ async function bootstrap(context: ReadContext, fetcher: LocalFetcher) {
   if (pending) return pending
   const request = (async () => {
     // 短时读取令牌仅保存在模块内存中，不发送或持久化任何官方 token。
+    // 给所有调用方共用的会话请求独立设限，避免某一篇超时后重试仍卡在同一个请求上。
+    const signal = AbortSignal.timeout(5_000)
     const response = await fetcher(
       "/information/api/local-read-session",
       informationRequestInit({
         method: "POST",
         credentials: "same-origin",
         cache: "no-store",
+        signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ownerId: context.ownerId }),
       }),
@@ -105,6 +108,7 @@ async function bootstrap(context: ReadContext, fetcher: LocalFetcher) {
     await verifyContext(context)
     if (context.ownerId !== null && parsed.data.ownerId !== context.ownerId)
       throw new LocalInformationReadError("account_mismatch")
+    signal.throwIfAborted()
     session = parsed.data
     return parsed.data
   })()

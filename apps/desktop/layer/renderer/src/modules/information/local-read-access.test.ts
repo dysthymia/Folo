@@ -35,6 +35,7 @@ beforeEach(() => {
   document.documentElement.removeAttribute("data-information-page")
 })
 afterEach(() => {
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   document.documentElement.removeAttribute("data-information-page")
 })
@@ -61,6 +62,38 @@ describe("本地读取短时会话", () => {
       expect(init.method).toBe("POST")
       expect(init.body).toBeUndefined()
     }
+  })
+
+  it("共享会话超时后释放等待，下一次读取可以重新建立会话", async () => {
+    const { tryLocalInformationRead } = await import("./local-read-access")
+    const deadline = new AbortController()
+    vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal)
+    const fetcher = vi.fn<(input: string, init: RequestInit) => Promise<Response>>()
+    // 模拟 fetch 连接迟迟未响应，直到共享的会话请求被取消。
+    fetcher
+      .mockImplementationOnce(
+        (_input, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            init.signal!.addEventListener("abort", () => reject(init.signal!.reason), {
+              once: true,
+            })
+          }),
+      )
+      .mockResolvedValueOnce(session())
+      .mockResolvedValueOnce(Response.json({ ok: true }))
+    const results = Promise.allSettled([
+      tryLocalInformationRead("runs", "GET", signal(), undefined, fetcher),
+      tryLocalInformationRead("inputs", "GET", signal(), undefined, fetcher),
+    ])
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1))
+    deadline.abort(new DOMException("timeout", "TimeoutError"))
+    expect((await results).map(({ status }) => status)).toEqual(["rejected", "rejected"])
+    expect(fetcher).toHaveBeenCalledTimes(1)
+
+    expect((await tryLocalInformationRead("runs", "GET", signal(), undefined, fetcher))?.ok).toBe(
+      true,
+    )
+    expect(fetcher.mock.calls[1]![0]).toBe("/information/api/local-read-session")
   })
 
   it("查询 POST 保留 body，写操作和非本机界面交还原调用者", async () => {
