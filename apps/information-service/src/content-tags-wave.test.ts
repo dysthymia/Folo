@@ -111,6 +111,11 @@ describe("五批标签波次", () => {
 
   it("五批各八篇先并发，四十篇在跨批审阅后一次发布，第41篇留待下一波", async () => {
     const { tags, entries, db, aiConfig } = setup(41)
+    vi.mocked(aiConfig.read).mockResolvedValue({
+      provider: "codex",
+      model: "test",
+      reasoningEffort: "high",
+    })
     const calls: CodexJsonOptions<unknown>[] = []
     const generations = Array.from({ length: 5 }, () => deferred<unknown>())
     const review = deferred<unknown>()
@@ -134,7 +139,7 @@ describe("五批标签波次", () => {
       calls.every(
         (call) =>
           call.concurrencyLimit === 5 &&
-          call.reasoningEffort === "low" &&
+          call.reasoningEffort === "high" &&
           call.timeoutMs === 120_000,
       ),
     ).toBe(true)
@@ -147,6 +152,7 @@ describe("五批标签波次", () => {
     expect(tags.query(entries).filter((item) => item.status === "ready")).toHaveLength(0)
     generations[4]!.resolve(output(8, "奥特曼访谈"))
     await vi.waitFor(() => expect(calls).toHaveLength(6))
+    expect(calls[5]!.reasoningEffort).toBe("high")
     expect(tags.query(entries).filter((item) => item.status === "running")).toHaveLength(40)
     expect(db.prepare("SELECT COUNT(*) AS n FROM content_tag_members").get()?.n).toBe(0)
     expect(calls[5]!.prompt).toContain("不要仅因同一机构、主题交叉而合并")

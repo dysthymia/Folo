@@ -1,6 +1,7 @@
 import { z } from "zod"
 
 import type { AIConfigStore } from "./ai-config"
+import { aiReasoningEffort } from "./ai-reasoning"
 import type { CodexJsonOptions } from "./codex"
 import { runCodexJson } from "./codex"
 import type { ContentDedupeItem, ContentDedupeStore } from "./content-dedupe"
@@ -134,7 +135,8 @@ export async function runContentStoryWorker(options: {
     const execute = options.execute ?? runCodexJson
     const request: Omit<CodexJsonOptions<unknown>, "prompt" | "schema" | "validate"> = {
       model: config.model,
-      reasoningEffort: "low",
+      // 与标签和去重一样，Codex 使用当前 AI 设置的推理档位。
+      reasoningEffort: aiReasoningEffort(config),
       timeoutMs: 120_000,
       runtimeDir: options.runtimeDir,
       signal,

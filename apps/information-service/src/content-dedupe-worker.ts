@@ -197,9 +197,9 @@ export async function runContentDedupeWorker(options: {
     }
     let modelPairs = 0
     if (paid.length) {
-      const original = await options.aiConfig.read()
-      const config = { ...original, reasoningEffort: "low" as const }
-      const execution = await options.aiConfig.execution(original)
+      // 保留当前 AI 设置的推理档位。
+      const config = await options.aiConfig.read()
+      const execution = await options.aiConfig.execution(config)
       const allowed = paidPairs.map((pair) => store.contentDedupe.permitted(pair))
       for (const [index, pair] of paidPairs.entries())
         if (!allowed[index]) store.contentDedupe.defer(pair)

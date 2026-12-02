@@ -412,7 +412,7 @@ it("双方有完整文字但图片未核验时保留双方，不调用模型也�
   expect(reader.detail).toHaveBeenCalledTimes(2)
 })
 
-it("同标签不同内容比较发送完整正文，并以低预算和完整批次约束保存否定结果", async () => {
+it("同标签不同内容比较发送完整正文，遵从推理设置和完整批次约束", async () => {
   vi.useFakeTimers()
   vi.setSystemTime(now)
   const store = new Store(":memory:")
@@ -468,7 +468,7 @@ it("同标签不同内容比较发送完整正文，并以低预算和完整批�
   await runContentDedupeWorker(options)
   expect(evaluate).toHaveBeenCalledTimes(1)
   const request = evaluate.mock.calls[0]![0]
-  expect(request.aiConfig.reasoningEffort).toBe("low")
+  expect(request.aiConfig.reasoningEffort).toBe("high")
   expect(request.requireAllResults).toBe(true)
   expect(request.candidates[0]!.entries[0].content).toContain("独有事实")
   expect(store.contentDedupe.roles()).toEqual([])

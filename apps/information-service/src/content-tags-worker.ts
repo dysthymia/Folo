@@ -1,6 +1,7 @@
 import { z } from "zod"
 
 import type { AIConfigStore } from "./ai-config"
+import { aiReasoningEffort } from "./ai-reasoning"
 import { runCodexJson } from "./codex"
 import { ContentModelDeferred } from "./content-model-backoff"
 import type { ContentTag, ContentTagJob, ContentTagStore } from "./content-tags"
@@ -132,7 +133,8 @@ export async function runContentTagWorker(options: {
     const qianwen = await options.aiConfig.execution(config)
     const execution = {
       model: config.model,
-      reasoningEffort: "low" as const,
+      // 后台标签沿用当前 AI 设置的推理档位。
+      reasoningEffort: aiReasoningEffort(config),
       timeoutMs: 120_000,
       runtimeDir: options.runtimeDir,
       concurrencyLimit: 5,
