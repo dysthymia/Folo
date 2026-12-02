@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite"
 import type { ConditionSet } from "@follow/information-core"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
+import type { CodexJsonOptions } from "./codex"
 import type { ContentDedupePair } from "./content-dedupe"
 import { ContentDedupeStore, contentDedupeTitleKeySql } from "./content-dedupe"
 import { contentDedupeEvidence } from "./content-dedupe-evidence"
@@ -13,6 +14,7 @@ import { ContentTagStore } from "./content-tags"
 import type { FoloReader, SourceEntry } from "./folo"
 import { processingApi } from "./processing-api"
 import type { SemanticDuplicateEvaluation } from "./semantic-dedupe"
+import { evaluateSemanticDuplicateCandidates } from "./semantic-dedupe"
 import { Store } from "./store"
 
 const now = Date.parse("2026-11-12T07:00:00Z")
@@ -117,6 +119,105 @@ const positive = (
     reason: "完整正文事实等价",
   }
 }
+
+it.each(["corrected", "repeated-conflict", "different"] as const)(
+  "条目 ID 协议与有限补判：%s",
+  async (outcome) => {
+    vi.useFakeTimers()
+    vi.setSystemTime(now)
+    const store = new Store(":memory:")
+    connections.push(store)
+    store.bindOwner("owner")
+    enableContentDedupe(store)
+    const title = "Ink 稳定币市值一周增加 68.52%，锁仓金额一周增加 56.75%"
+    const short = entry("a-short", { title, publishedAt: "2026-11-12T06:37:43Z" })
+    const long = entry("z-long", { title, publishedAt: "2026-11-12T06:37:13Z" })
+    const common = "Ink 稳定币市值为 5.39 亿美元，较 11 月 17 日增加 68.52%。"
+    const extra = "Ink 锁仓金额为 4.61 亿美元，较 11 月 17 日增加 56.75%。"
+    const otherExtra = "平台新增面向机构的存款资格限制。"
+    store.contentTags.enqueue([short, long], now)
+    const detail = vi.fn(async (_source: unknown, value: SourceEntry) => ({
+      ...value,
+      content: `<p>${common}</p>${
+        value.id === long.id
+          ? `<p>${extra}</p>`
+          : outcome === "different"
+            ? `<p>${otherExtra}</p>`
+            : ""
+      }`,
+    }))
+    const reader = {
+      detail,
+      hydrateLinkedMaterials: async (value: SourceEntry) => value,
+    }
+    const prompts: string[] = []
+    const evaluate: typeof evaluateSemanticDuplicateCandidates = (input) =>
+      evaluateSemanticDuplicateCandidates({
+        ...input,
+        execute: async <T>(request: CodexJsonOptions<T>) => {
+          prompts.push(request.prompt)
+          const [candidate] = input.candidates
+          // 正文数组从短讯开始，默认保留方向从完整篇开始。新请求不发送默认方向。
+          expect(candidate?.entries.map((row) => row.itemId)).toEqual([short.id, long.id])
+          expect(candidate?.keepEntryId).toBe(long.id)
+          expect(request.prompt).not.toContain('"keepEntryId"')
+          expect(request.prompt).not.toContain("first_contains_second")
+          const covering = input.review && outcome === "corrected" ? long.id : short.id
+          const result: unknown = {
+            results: [
+              {
+                pairKey: candidate!.pairKey,
+                confidence: 0.99,
+                reason: "核对属于各自文章的新增事实",
+                relation: outcome === "different" ? "different" : "contains",
+                coveringEntryId: outcome === "different" ? null : covering,
+                uniqueFacts:
+                  outcome === "different"
+                    ? [
+                        { entryId: long.id, quote: extra },
+                        { entryId: short.id, quote: otherExtra },
+                      ]
+                    : [{ entryId: covering, quote: extra }],
+              },
+            ],
+          }
+          if (!request.validate(result)) throw new Error("测试结果不符合条目 ID 协议")
+          return { result, model: request.model, durationMs: 1, usage: null, toolCalls: 0 }
+        },
+      })
+    const options = {
+      store,
+      reader: async () => reader as unknown as FoloReader,
+      aiConfig: {
+        read: async () => ({ model: "test", provider: "codex" }),
+        execution: async () => undefined,
+      } as unknown as Parameters<typeof runContentDedupeWorker>[0]["aiConfig"],
+      runtimeDir: "/unused",
+      signal: new AbortController().signal,
+      evaluate,
+    }
+    await runContentDedupeWorker(options)
+    const roles = store.contentDedupe.roles()
+    if (outcome === "corrected") {
+      expect(roles).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ itemId: long.id, kind: "keeper", relatedEntryIds: [short.id] }),
+          expect.objectContaining({ itemId: short.id, kind: "merged", relatedEntryIds: [long.id] }),
+        ]),
+      )
+    } else {
+      expect(roles).toEqual([])
+    }
+    const expectedCalls = outcome === "different" ? 1 : 2
+    expect(prompts).toHaveLength(expectedCalls)
+    expect(prompts[1]?.includes("前次结果的文章身份或引文归属冲突") ?? false).toBe(
+      expectedCalls === 2,
+    )
+    expect(detail).toHaveBeenCalledTimes(2)
+    await runContentDedupeWorker(options)
+    expect(prompts).toHaveLength(expectedCalls)
+  },
+)
 
 describe("标签驱动的独立去重", () => {
   it("历史未读及近48小时已读参加，过期已读、未知读态和不同标签不参加", () => {
