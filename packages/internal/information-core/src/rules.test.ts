@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import type { AutomationRule, Condition, MatchState, RuleInput, RuleSet } from "./rules"
 import {
+  actionSchema,
   andStates,
   compileInstructions,
   conditionSetSchema,
@@ -617,5 +618,33 @@ describe("独立标签分类动作", () => {
         rules: [{ ...classifier, actions: [{ type: "ai_classify", tagIds: [] }] }],
       }).success,
     ).toBe(false)
+  })
+})
+
+// 新引擎标识只选择执行链，不改变旧条件、回滚字段或未知字段的校验。
+describe("内容引擎动作契约", () => {
+  const actions: AutomationRule["actions"] = [
+    { type: "ai_classify", tagIds: ["topic:ai"] },
+    { type: "ai_dedupe", scope: when({ field: "source_id", operator: "in", value: ["feed/1"] }) },
+    {
+      type: "ai_aggregate",
+      mode: "same_event",
+      createPrompt: "保留事实",
+      updatePrompt: "补充新事实",
+      scope: when({ field: "entry_tag", operator: "contains_any", value: ["topic:ai"] }),
+    },
+  ]
+  it.each(actions)("保留 $type 的条件和旧字段，并区分显式标记与旧动作", (action) => {
+    expect(actionSchema.parse(action)).toEqual(action)
+    const content = { ...action, engine: "content" }
+    expect(actionSchema.parse(JSON.parse(JSON.stringify(content)))).toEqual(content)
+    expect(actionSchema.safeParse({ ...action, engine: "unknown" }).success).toBe(false)
+    expect(actionSchema.safeParse({ ...content, unsupported: true }).success).toBe(false)
+  })
+  it("内容分类继续要求合法旧标签字段以便回滚", () => {
+    expect(
+      actionSchema.safeParse({ type: "ai_classify", engine: "content", tagIds: [] }).success,
+    ).toBe(false)
+    expect(actionSchema.safeParse({ type: "ai_classify", engine: "content" }).success).toBe(false)
   })
 })

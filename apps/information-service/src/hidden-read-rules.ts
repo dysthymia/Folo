@@ -1,0 +1,140 @@
+import type { AutomationRule } from "@follow/information-core"
+import { matchConditions } from "@follow/information-core"
+
+import type { FoloReader, Source, SourceEntry } from "./folo"
+import { processingRuleInput } from "./processing-context"
+import { resolveRuleSourceKeys } from "./processing-rule-scope"
+import { sourceText } from "./service"
+import type { Store } from "./store"
+
+const PAGE_SIZE = 40
+const PAGES_PER_GROUP = 2
+
+export function publishedBlockRules(store: Store): AutomationRule[] {
+  return (
+    store.automation
+      .effective()
+      .config?.rules.filter(
+        (rule) =>
+          rule.enabled &&
+          rule.actions.some((action) => action.type === "local_filter" && action.mode === "block"),
+      ) ?? []
+  )
+}
+
+export function isBlockedByRule(
+  store: Store,
+  source: Source | undefined,
+  entry: SourceEntry,
+  rules: readonly AutomationRule[],
+) {
+  if (!source || source.hideFromTimeline || !rules.length) return false
+  const text = entry.content ? sourceText(entry.content) : null
+  const context = processingRuleInput(store, source.key, entry, text, Boolean(text))
+  // 元数据不全时保留未知，尤其不能让「不包含」命中仅有预览、没有正文的文章。
+  if (text === null) context.visible_length = null
+  return rules.some((rule) => matchConditions(rule.when, context).state === "match")
+}
+
+export async function scanRecentHiddenReads(options: {
+  store: Store
+  reader: () => Promise<Pick<FoloReader, "session" | "unreadPage">>
+  signal: AbortSignal
+  now?: number
+}) {
+  const { store, signal } = options
+  const now = options.now ?? Date.now()
+  const owner = store.ownerId
+  const enabled = () =>
+    !signal.aborted && store.ownerId === owner && store.schedule.snapshot().config?.enabled === true
+  if (!owner || !enabled()) return null
+  const since = store.hiddenRead.recentStart(owner, now)
+  const release = store.automation.effective().releaseVersion
+  const rules = publishedBlockRules(store)
+  const ruleSources = new Set(resolveRuleSourceKeys(store, rules))
+  const sources = store
+    .sources()
+    .filter(
+      (source) =>
+        source.origin !== "generated" &&
+        source.kind !== "x_search" &&
+        (source.hideFromTimeline || ruleSources.has(source.key)),
+    )
+  if (!sources.length) return null
+
+  const groups: Source[][] = []
+  const feeds = new Map<number, Source[]>()
+  for (const source of sources) {
+    if (source.kind !== "feed") groups.push([source])
+    else {
+      const view = feeds.get(source.view) ?? []
+      view.push(source)
+      feeds.set(source.view, view)
+    }
+  }
+  for (const view of feeds.values()) {
+    // 同一视图合并读取，限制每个请求的订阅数及每轮翻页量。
+    for (let start = 0; start < view.length; start += 100)
+      groups.push(view.slice(start, start + 100))
+  }
+
+  const needsContent = rules.some(
+    (rule) =>
+      "anyOf" in rule.when &&
+      rule.when.anyOf.some((group) =>
+        group.allOf.some(({ field }) =>
+          ["entry_content", "visible_length", "content_completeness"].includes(field),
+        ),
+      ),
+  )
+  let queued = 0
+  let deferred = false
+  try {
+    const reader = await options.reader()
+    if ((await reader.session()).ownerId !== owner) return { queued, deferred: true }
+    const stillAuthorized = () =>
+      enabled() && store.automation.effective().releaseVersion === release
+    for (let start = 0; start < groups.length && stillAuthorized(); start += 4) {
+      const batches = await Promise.allSettled(
+        groups.slice(start, start + 4).map(async (group) => {
+          let cursor: string | undefined
+          const recent: SourceEntry[] = []
+          for (let page = 0; page < PAGES_PER_GROUP; page++) {
+            if (signal.aborted) break
+            const rows = await reader.unreadPage(group, {
+              signal,
+              cursor,
+              sortOrder: "desc",
+              limit: PAGE_SIZE,
+              withContent: needsContent && group.some((source) => ruleSources.has(source.key)),
+            })
+            recent.push(...rows.filter((entry) => Date.parse(entry.insertedAt ?? "") >= since))
+            const last = rows.at(-1)?.publishedAt
+            if (rows.length < PAGE_SIZE || !last || (cursor && last >= cursor)) break
+            cursor = last
+          }
+          return recent
+        }),
+      )
+      if (!stillAuthorized()) break
+      const currentSources = new Map(store.sources().map((source) => [source.key, source]))
+      for (const batch of batches) {
+        if (batch.status === "rejected") {
+          deferred = true
+          continue
+        }
+        const matches: { entry: SourceEntry; reason: "subscription" | "block" }[] = []
+        for (const entry of batch.value) {
+          const source = currentSources.get(entry.sourceKey)
+          if (source?.hideFromTimeline) matches.push({ entry, reason: "subscription" })
+          else if (isBlockedByRule(store, source, entry, rules))
+            matches.push({ entry, reason: "block" })
+        }
+        queued += store.hiddenRead.queueRecent(owner, matches, options.now ?? Date.now())
+      }
+    }
+  } catch {
+    if (!signal.aborted) deferred = true
+  }
+  return queued || deferred ? { queued, ...(deferred && { deferred }) } : null
+}

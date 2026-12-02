@@ -621,6 +621,75 @@ describe("information HTTP server", () => {
     return { ...headers, "X-Folo-Local-Read-Token": access.token }
   }
 
+  it("标签排队要求官方授权及规则命中，状态查询允许本地只读票据", async () => {
+    const entries = [
+      {
+        id: "tag-only",
+        sourceKey: "feed/1",
+        title: "OpenRouter Agent循环防护",
+        url: null,
+        publishedAt: "2020-01-01T00:00:00Z",
+        read: false,
+        description: "循环检测与费用上限",
+      },
+    ]
+    const queued = await request("/information/v1/processing/content-tags/query", {
+      method: "POST",
+      headers: signedHeaders,
+      body: { entries },
+    })
+    expect(queued.status).toBe(200)
+    expect(JSON.parse(queued.body)).toMatchObject({
+      entries: [{ id: "tag-only", status: "excluded" }],
+    })
+    // 登录成功不等于规则授权；没有已发布标签规则时不能领取模型任务。
+    expect(store.contentTags.claim()).toEqual([])
+    const headers = await localHeaders()
+    const refs = encodeURIComponent(JSON.stringify([{ id: "tag-only", sourceKey: "feed/1" }]))
+    const read = await request(`/information/v1/processing/content-tags?entries=${refs}`, {
+      method: "POST",
+      headers: { ...headers, "X-Folo-Read": "1" },
+    })
+    expect(read.status).toBe(200)
+    expect(JSON.parse(read.body)).toMatchObject({
+      entries: [{ id: "tag-only", status: "excluded" }],
+    })
+    const denied = await request("/information/v1/processing/content-tags/query", {
+      method: "POST",
+      headers,
+      body: { entries },
+    })
+    expect(denied.status).toBe(403)
+    expect(store.schedule.pendingTriggers()).toHaveLength(0)
+  })
+
+  it("新标签综述状态只读取本地缓存，不以只读票据提交生成", async () => {
+    const headers = await localHeaders()
+    const refs = encodeURIComponent(JSON.stringify([{ id: "story-ref", sourceKey: "feed/1" }]))
+    const plan = vi.spyOn(store.contentStories, "plan")
+    const result = await request(`/information/v1/processing/content-stories?entries=${refs}`, {
+      method: "POST",
+      headers: { ...headers, "X-Folo-Read": "1" },
+    })
+    expect(result.status).toBe(200)
+    expect(JSON.parse(result.body)).toEqual({
+      entries: [{ id: "story-ref", sourceKey: "feed/1", story: null }],
+    })
+    expect(plan).not.toHaveBeenCalled()
+    const denied = await request("/information/v1/processing/content-stories", {
+      method: "POST",
+      headers,
+      body: { entries: [] },
+    })
+    expect(denied.status).toBe(403)
+    expect(plan).not.toHaveBeenCalled()
+    const malformed = await request(
+      `/information/v1/processing/content-stories?entries=${encodeURIComponent(JSON.stringify([{ id: "one", sourceKey: "generated:story" }]))}`,
+      { method: "POST", headers: { ...headers, "X-Folo-Read": "1" } },
+    )
+    expect(malformed.status).toBe(400)
+  })
+
   it("官方授权不可用时，本地结果、规则、设置和查询仍可读取", async () => {
     // 故意让云端鉴权失败，证明成功读取没有偷偷申请或交换官方凭证。
     authenticate.mockRejectedValue(new WebAuthError(401, "authorization"))

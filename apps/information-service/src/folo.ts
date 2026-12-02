@@ -13,6 +13,8 @@ export type Source = {
   title: string
   view: number
   category: string | null
+  /** 订阅在主时间线的隐藏设置，供自动化选源使用。 */
+  hideFromTimeline?: boolean
   siteUrl?: string | null
   feedUrl?: string | null
   platform?: string | null
@@ -39,6 +41,8 @@ export type SourceEntry = {
   title: string
   url: string | null
   publishedAt: string
+  /** 上游入库时间，用于识别启用自动同步后才进入的条目。 */
+  insertedAt?: string | null
   read: boolean | null
   content: string | null
   description: string | null
@@ -100,6 +104,7 @@ const subscriptionSchema = z.object({
   title: z.string().nullish(),
   view: z.number().int(),
   category: z.string().nullish(),
+  hideFromTimeline: z.boolean().nullish(),
   feeds: sourceObject.optional(),
   lists: sourceObject.optional(),
   inboxes: sourceObject.optional(),
@@ -109,6 +114,7 @@ const entrySchema = z.object({
   title: z.string().nullish(),
   url: z.string().nullish(),
   publishedAt: timestamp,
+  insertedAt: timestamp.nullish(),
   content: z.string().nullish(),
   description: z.string().nullish(),
   author: z.string().nullish(),
@@ -168,6 +174,7 @@ function toEntry(source: Source, row: z.infer<typeof entryRowSchema>): SourceEnt
     title: row.entries.title ?? "",
     url: row.entries.url ?? null,
     publishedAt: row.entries.publishedAt,
+    ...(row.entries.insertedAt != null && { insertedAt: row.entries.insertedAt }),
     read: row.read ?? null,
     content: row.entries.content ?? null,
     description: row.entries.description ?? null,
@@ -299,6 +306,17 @@ export class FoloReader {
     return { ownerId: result.user.id, expiresAt: result.session.expiresAt ?? null }
   }
 
+  async markEntriesRead(entryIds: string[], isInbox: boolean, signal: AbortSignal) {
+    // 复用同一官方会话，只提交明确的条目 ID，不调用整订阅已读。
+    if (!entryIds.length || entryIds.length > 50 || entryIds.some((id) => !/^\d+$/u.test(id)))
+      throw new FoloReadError("invalid-input")
+    const result = parse(
+      z.object({ code: z.number() }),
+      await this.request(() => this.client.api.reads.markAsRead({ entryIds, isInbox }, { signal })),
+    )
+    if (result.code !== 0) throw new FoloReadError("upstream")
+  }
+
   async sources(): Promise<Source[]> {
     const response = await this.request(() => this.client.api.subscriptions.get({}))
     return data(z.array(subscriptionSchema), response).map((row) => {
@@ -317,6 +335,7 @@ export class FoloReader {
         title: item.title ?? row.title ?? id,
         view: row.view,
         category: row.category ?? null,
+        hideFromTimeline: row.hideFromTimeline === true,
         siteUrl: item.siteUrl ?? null,
         // 官方 Feed 使用 url 表示 RSS/Atom 地址；兼容已见过的 feedUrl 返回名。
         feedUrl: item.url ?? item.feedUrl ?? null,
@@ -391,6 +410,57 @@ export class FoloReader {
       pageFull: entries.length >= options.limit,
       boundaryCount: entries.filter((entry) => entry.publishedAt === nextCursor).length,
     }
+  }
+
+  /** 规则预取只读官方未读列表；Feed 与 List 从真实正序起点开始。 */
+  async unreadPage(
+    sources: readonly Source[],
+    options: {
+      cursor?: string
+      limit: number
+      signal: AbortSignal
+      sortOrder?: "asc" | "desc"
+      withContent?: boolean
+    },
+  ): Promise<SourceEntry[]> {
+    const first = sources[0]
+    if (
+      !first ||
+      first.origin === "generated" ||
+      first.kind === "x_search" ||
+      sources.some((source) => source.kind !== first.kind || source.origin === "generated") ||
+      (first.kind !== "feed" && sources.length !== 1)
+    )
+      throw new FoloReadError("invalid-input")
+    const { cursor, limit, signal, sortOrder = "asc", withContent } = options
+    const requestOptions = { signal }
+    const params = { read: false, limit }
+    const query: EntryListRequest & { listId?: string } = {
+      ...params,
+      sortOrder,
+      // 两种顺序沿用官方各自的翻页字段，自动已读只读取新入库条目的候选页。
+      ...(sortOrder === "asc"
+        ? { publishedBefore: cursor as EntryListRequest["publishedBefore"] }
+        : { publishedAfter: cursor as EntryListRequest["publishedAfter"] }),
+      ...(withContent && { withContent }),
+      ...(first.kind === "list"
+        ? { listId: first.id }
+        : { feedIdList: sources.map((source) => source.id), view: first.view }),
+    }
+    const response = await this.request(() =>
+      first.kind === "inbox"
+        ? this.client.api.entries.inbox.list(
+            { ...params, inboxId: first.id, publishedAfter: cursor },
+            requestOptions,
+          )
+        : this.client.api.entries.list(query, requestOptions),
+    )
+    const byId = new Map(sources.map((source) => [source.id, source]))
+    return data(z.array(entryRowSchema), response).map((row) => {
+      const source = first.kind === "list" ? first : byId.get(row.feeds.id)
+      if (!source || row.read !== false) throw new FoloReadError("invalid-response")
+      return toEntry(source, row)
+    })
   }
 
   // 官方收藏列表按收藏时间分页，范围不受 AI 计划或当前订阅名单限制。

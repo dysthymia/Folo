@@ -1,5 +1,10 @@
 import type { AutomationRule, RuleInput, RuleSet } from "@follow/information-core"
-import { matchConditions, ruleRequiresSemantics, ruleUsesAI } from "@follow/information-core"
+import {
+  legacyProcessingRules,
+  matchConditions,
+  ruleRequiresSemantics,
+  ruleUsesAI,
+} from "@follow/information-core"
 
 import { processingRuleInput } from "./processing-context"
 import type { Store } from "./store"
@@ -13,6 +18,11 @@ export function resolveAIRuleSourceKeys(
     config?.rules.filter(
       (rule) => rule.enabled && (ruleUsesAI(rule) || ruleRequiresSemantics(rule)),
     ) ?? []
+  return resolveRuleSourceKeys(store, rules)
+}
+
+// 后台屏蔽与 AI 选源共用订阅条件，避免为已确定不匹配的来源拉取文章。
+export function resolveRuleSourceKeys(store: Store, rules: readonly AutomationRule[]): string[] {
   if (!rules.length) return []
   // 同一次选源共用订阅快照，避免每个来源都重新读取并解析全部订阅。
   const sources = store.sources()
@@ -23,8 +33,13 @@ export function resolveAIRuleSourceKeys(
   }
   return sources
     .filter((source) => {
-      // 派生综述只参与阅读，不能被原文规则重新选中。
-      if (source.origin === "generated" || source.key.startsWith("generated:")) return false
+      // 时间线隐藏的订阅和派生综述都不占用原文规则的扫描范围。
+      if (
+        source.hideFromTimeline ||
+        source.origin === "generated" ||
+        source.key.startsWith("generated:")
+      )
+        return false
       const context = processingRuleInput(
         contextStore,
         source.key,
@@ -85,7 +100,7 @@ function pendingSemanticDependency(rule: AutomationRule, context: RuleInput): bo
 }
 
 export function matchesAIRule(config: RuleSet, context: RuleInput): boolean {
-  return config.rules.some((rule) => {
+  return legacyProcessingRules(config).rules.some((rule) => {
     if (!rule.enabled) return false
     const match = matchConditions(rule.when, context).state
     if (ruleUsesAI(rule) && match === "match") return true
@@ -135,6 +150,8 @@ export function runnableReleasedConfig(
   context?: RuleInput,
   allowClassification = true,
 ): RuleSet {
+  config = legacyProcessingRules(config)
+  active = active ? legacyProcessingRules(active) : active
   // 调用方按主动分类水位授权；仅去掉主动分类，entry_tag 依赖仍可驱动必要分析。
   if (!allowClassification)
     config = {

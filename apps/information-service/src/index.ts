@@ -8,11 +8,18 @@ import { join, resolve } from "pathe"
 import { AIConfigStore } from "./ai-config"
 import { aiReasoningEffort } from "./ai-reasoning"
 import { FoloChat } from "./chat"
+import { runContentDedupeWorker } from "./content-dedupe-worker"
 import { xPostId } from "./content-identity"
+import { runContentStoryWorker } from "./content-stories-worker"
+import { runContentTagWorker } from "./content-tags-worker"
+import { ContentUnreadPrefetch } from "./content-unread-prefetch"
 import { externalApi } from "./external-api"
 import { FoloReader } from "./folo"
+import { isBlockedByRule, publishedBlockRules, scanRecentHiddenReads } from "./hidden-read-rules"
+import { syncNewHiddenReads } from "./hidden-read-sync"
 import { nativeReaderApi } from "./native-reader-api"
 import { diagnosticsApi } from "./processing-diagnostics"
+import { refreshSourceSnapshot } from "./processing-source-sync"
 import { ProcessingTrial } from "./processing-trial"
 import { runProcessingWorker } from "./processing-worker"
 import { ResearchSelectionService } from "./research-selection"
@@ -227,12 +234,38 @@ async function main() {
         })
       print({ command, ...(server ? { url: `${publicOrigin}/information` } : {}) })
       if (roles.worker) {
+        const unreadPrefetch = new ContentUnreadPrefetch(store, reader, (timing) =>
+          print({ unreadPrefetchTiming: timing }),
+        )
+        let contentTagWaveRunning = false
+        let nextRuleSourceRefresh = 0
+        let ruleSourcesReady = false
+        let nextContentStoryPlan = 0
+        let nextHiddenReadCheck = 0
+        let nextRecentHiddenScan = 0
+        const activateHiddenReads = () => {
+          const owner = store.ownerId
+          if (!owner) return
+          const activated = store.hiddenRead.activate(
+            owner,
+            () =>
+              new Set([
+                ...store.contentDedupe
+                  .roles()
+                  .filter((role) => role.kind === "merged")
+                  .map((role) => role.itemId),
+                ...store.contentStoryPublications.coverage().map((row) => row.itemId),
+              ]),
+          )
+          if (activated) print({ hiddenRead: activated })
+        }
         await runWorkerLoop({
           signal: controller.signal,
           once: roles.once,
           recover: () => {
             store.recover()
             store.processingState.recover()
+            activateHiddenReads()
           },
           runJob: async (signal) => {
             const job = store.nextJob()
@@ -253,6 +286,147 @@ async function main() {
               print({ processing })
             }
           },
+          // 三个后台通道独立推进，模型请求统一受同一runtime的五槽位限制。
+          lanes: [
+            async (signal) => {
+              contentTagWaveRunning = true
+              try {
+                // 只有新规则时旧执行器会跳过同步；这里独立定期更新订阅的隐藏状态。
+                if (Date.now() >= nextRuleSourceRefresh) {
+                  if (!store.ownerId || !store.schedule.snapshot().config?.enabled) return
+                  const current = await refreshSourceSnapshot(store, reader, signal)
+                  ruleSourcesReady =
+                    current.snapshot === "fresh" ||
+                    current.sources.every(
+                      (source) =>
+                        source.kind === "x_search" || typeof source.hideFromTimeline === "boolean",
+                    )
+                  nextRuleSourceRefresh =
+                    Date.now() + (current.snapshot === "fresh" ? 5 * 60_000 : 60_000)
+                }
+                // 升级前的订阅快照缺少隐藏状态，刷新成功后再领取模型任务。
+                if (!ruleSourcesReady) return
+                const prefetched = await unreadPrefetch.run(signal)
+                if (prefetched) print({ oldestUnreadPrefetch: prefetched })
+                const result = await runContentTagWorker({
+                  tags: store.contentTags,
+                  aiConfig,
+                  runtimeDir: join(dataDir, "runtime"),
+                  signal,
+                  reportTiming: (timing) => print({ contentTagTiming: timing }),
+                })
+                if (result) print({ contentTags: result })
+              } finally {
+                contentTagWaveRunning = false
+              }
+            },
+            async (signal) => {
+              if (!ruleSourcesReady) return
+              const result = await runContentDedupeWorker({
+                store,
+                aiConfig,
+                reader,
+                runtimeDir: join(dataDir, "runtime"),
+                signal,
+              })
+              if (result) print({ contentDedupe: result })
+            },
+            async (signal) => {
+              const now = Date.now()
+              if (
+                signal.aborted ||
+                !ruleSourcesReady ||
+                now < nextContentStoryPlan ||
+                !store.schedule.snapshot().config?.enabled
+              )
+                return
+              // 只筛选入库候选，不调用模型；写作通道繁忙时也继续清理没有互补材料的主题。
+              nextContentStoryPlan = now + 5_000
+              const versions: Array<{ id: string; signature: string }> = []
+              const queued = store.contentStories.plan(
+                store.contentDedupe,
+                now,
+                32,
+                (id, signature) => versions.push({ id, signature }),
+              )
+              // 独立记录真实进入待写的数量，便于区分库存和每小时新增。
+              if (queued)
+                print({ contentStoryPlan: { at: new Date(now).toISOString(), queued, versions } })
+            },
+            async (signal) => {
+              // 五批标签尚未统一发布时先等待，避免对不完整材料集付费生成旧综述。
+              if (!ruleSourcesReady || contentTagWaveRunning) return
+              const result = await runContentStoryWorker({
+                store,
+                aiConfig,
+                reader,
+                runtimeDir: join(dataDir, "runtime"),
+                signal,
+                plan: false,
+                reportTiming: (timing) => print({ contentStoryTiming: timing }),
+              })
+              if (result) print({ contentStories: result })
+            },
+            async (signal) => {
+              // 查找新隐藏原文与发送读态分开，官方扫描慢时既有队列仍能同步。
+              const now = Date.now()
+              if (!ruleSourcesReady || now < nextRecentHiddenScan) return
+              nextRecentHiddenScan = now + 5 * 60_000
+              const scanned = await scanRecentHiddenReads({ store, reader, signal, now })
+              if (scanned) print({ hiddenReadScan: scanned })
+            },
+            async (signal) => {
+              // 独立低频检查增量队列，空闲时不查询角色投影或官方接口。
+              const now = Date.now()
+              if (!ruleSourcesReady || now < nextHiddenReadCheck) return
+              nextHiddenReadCheck = now + 5_000
+              activateHiddenReads()
+              const result = await syncNewHiddenReads({
+                ownerId: () => store.ownerId,
+                outbox: store.hiddenRead,
+                allowed: () => store.schedule.snapshot().config?.enabled === true,
+                hidden: (items) => {
+                  const merged = new Set(
+                    items.some((item) => item.reason === "dedupe")
+                      ? store.contentDedupe
+                          .roles()
+                          .filter((role) => role.kind === "merged")
+                          .map((role) => role.itemId)
+                      : [],
+                  )
+                  const covered = new Set(
+                    items.some((item) => item.reason === "story")
+                      ? store.contentStoryPublications
+                          .coverage()
+                          .map((row) => JSON.stringify([row.sourceKey, row.itemId]))
+                      : [],
+                  )
+                  const scans = items.some(
+                    (item) => item.reason === "subscription" || item.reason === "block",
+                  )
+                  const sources = new Map(
+                    scans ? store.sources().map((source) => [source.key, source]) : [],
+                  )
+                  const blockRules = items.some((item) => item.reason === "block")
+                    ? publishedBlockRules(store)
+                    : []
+                  // 使用最新订阅和已发布规则复核，撤销隐藏或屏蔽后放弃迟到的读态写入。
+                  return (item) => {
+                    if (item.reason === "dedupe") return merged.has(item.id)
+                    if (item.reason === "story")
+                      return covered.has(JSON.stringify([item.sourceKey, item.id]))
+                    const source = sources.get(item.sourceKey)
+                    if (item.reason === "subscription") return source?.hideFromTimeline === true
+                    const entry = item.observed ?? store.entry(item.sourceKey, item.id)
+                    return Boolean(entry && isBlockedByRule(store, source, entry, blockRules))
+                  }
+                },
+                reader,
+                signal,
+              })
+              if (result) print({ hiddenRead: result })
+            },
+          ],
           shouldReload: () =>
             workerReleaseChanged(
               process.env.FOLO_INFORMATION_RUNTIME_POINTER,

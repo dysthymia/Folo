@@ -1,0 +1,733 @@
+import { createHash, randomUUID } from "node:crypto"
+import type { DatabaseSync } from "node:sqlite"
+
+import { z } from "zod"
+
+import type { ContentAutomationPolicy } from "./content-automation-policy"
+import type { SourceEntry } from "./folo"
+import { sourceText } from "./service"
+
+export const CONTENT_TAG_VERSION = 1
+export const CONTENT_TAG_BATCH_SIZE = 8
+export const CONTENT_TAG_WAVE_BATCHES = 5
+const READ_WINDOW_MS = 48 * 60 * 60 * 1000
+const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
+const text = (value: string) => value.normalize("NFKC").replaceAll(/\s+/gu, " ").trim()
+const nameKey = (value: string) =>
+  text(value)
+    .toLowerCase()
+    .replaceAll(/[\p{P}\s]+/gu, "")
+
+export const contentTagEntrySchema = z
+  .object({
+    id: z.string().min(1).max(300),
+    sourceKey: z.string().regex(/^(?:feed|list|inbox)\/[^/\s]+$/u),
+    title: z.string().max(2000),
+    url: z.string().max(4000).nullable(),
+    publishedAt: z.iso.datetime({ offset: true }),
+    read: z.boolean().nullable(),
+    description: z.string().max(10000).nullable(),
+    content: z.string().max(200000).nullable().optional(),
+    // 完整材料的轻量版本独立于标签片段，正文尾部变化只使去重失效。
+    materialVersion: z.string().max(100).nullable().optional(),
+  })
+  .strict()
+export type ContentTagEntry = z.infer<typeof contentTagEntrySchema>
+type IndexedTagEntry = ContentTagEntry &
+  Pick<
+    SourceEntry,
+    | "author"
+    | "insertedAt"
+    | "language"
+    | "collected"
+    | "feedId"
+    | "feedKind"
+    | "mediaLength"
+    | "attachmentsDuration"
+    | "updatedAt"
+  > & { previewBased?: boolean }
+// 有些订阅在正文同步时只返回原来的简介；它没有增加标签证据。
+function tagEvidenceContent(entry: IndexedTagEntry): string {
+  if (entry.previewBased || !entry.content) return ""
+  const description = entry.description ?? ""
+  if (entry.content === description) return ""
+  if (/[<&]/u.test(description) && entry.content === text(sourceText(description))) return ""
+  return entry.content
+}
+
+function tagFingerprint(
+  entry: IndexedTagEntry,
+  oldFingerprint?: string,
+  previous?: IndexedTagEntry,
+) {
+  const evidence = tagEvidenceContent(entry)
+  // 兼容已有的重复简介指纹。已有标签、在途结果和材料签名都不用迁移。
+  if (
+    oldFingerprint &&
+    previous?.content &&
+    !previous.previewBased &&
+    !evidence &&
+    previous.title === entry.title &&
+    previous.description === entry.description &&
+    !tagEvidenceContent(previous) &&
+    oldFingerprint ===
+      hash([CONTENT_TAG_VERSION, previous.title, previous.description, previous.content])
+  )
+    return oldFingerprint
+  return hash([CONTENT_TAG_VERSION, entry.title, entry.description, evidence])
+}
+
+export const contentTagRequestSchema = z
+  .object({ entries: z.array(contentTagEntrySchema).max(50) })
+  .strict()
+export const contentTagRefsSchema = z
+  .array(contentTagEntrySchema.pick({ id: true, sourceKey: true }))
+  .max(100)
+export type ContentTag = { id: string; name: string }
+// 候选语境只供后台模型核验，不改变客户端文章标签的数据结构。
+export type ContentTagCandidate = ContentTag & {
+  examples: { title: string; publishedAt: string; description: string }[]
+}
+type Status = "pending" | "running" | "ready" | "failed" | "missing" | "excluded"
+export type ContentTagView = { id: string; sourceKey: string; status: Status; labels: ContentTag[] }
+export type ContentTagJob = {
+  owner: string
+  attempt: string
+  fingerprint: string
+  identity: string
+  entry: ContentTagEntry
+  queuedAt?: number
+  claimedAt?: number
+}
+
+// 词项倒排只负责召回少量候选；模型仍须确认标签是否描述同一事件或实际问题。
+export function contentTagTerms(value: string): string[] {
+  const words =
+    text(value)
+      .toLowerCase()
+      .match(/[a-z0-9]+|\p{Script=Han}+/gu) ?? []
+  return [
+    ...new Set(
+      words.flatMap((word) =>
+        /^[a-z0-9]+$/u.test(word)
+          ? [word]
+          : word.length === 1
+            ? [word]
+            : Array.from({ length: word.length - 1 }, (_, i) => word.slice(i, i + 2)),
+      ),
+    ),
+  ].slice(0, 128)
+}
+
+export function contentTagEligible(
+  entry: Pick<ContentTagEntry, "read" | "publishedAt">,
+  now: number,
+) {
+  const published = Date.parse(entry.publishedAt)
+  return (
+    published <= now &&
+    (entry.read === false || (entry.read === true && published >= now - READ_WINDOW_MS))
+  )
+}
+
+export class ContentTagStore {
+  private scopeVersion = ""
+  private scopeCursor: number | null = 0
+
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly ownerId: () => string | null,
+    private readonly policy?: ContentAutomationPolicy,
+  ) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS content_tag_completed_labels (
+        owner_id TEXT NOT NULL,identity_key TEXT NOT NULL,fingerprint TEXT NOT NULL,labels TEXT NOT NULL,
+        PRIMARY KEY(owner_id,identity_key,fingerprint)
+      );
+      CREATE TABLE IF NOT EXISTS content_tag_items (
+        owner_id TEXT NOT NULL, source_key TEXT NOT NULL, item_id TEXT NOT NULL,
+        fingerprint TEXT NOT NULL, identity_key TEXT NOT NULL, payload TEXT NOT NULL,
+        published_at TEXT NOT NULL, read_state INTEGER, status TEXT NOT NULL,
+        labels TEXT NOT NULL DEFAULT '[]', updated_at INTEGER NOT NULL, attempt TEXT,
+        PRIMARY KEY(owner_id,source_key,item_id)
+      );
+      CREATE INDEX IF NOT EXISTS content_tag_queue ON content_tag_items(owner_id,status,updated_at);
+      CREATE INDEX IF NOT EXISTS content_tag_oldest_pending ON content_tag_items(owner_id,status,read_state,published_at,item_id);
+      CREATE INDEX IF NOT EXISTS content_tag_exact ON content_tag_items(owner_id,identity_key,fingerprint,status);
+      CREATE TABLE IF NOT EXISTS content_tag_labels (
+        owner_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, name_key TEXT NOT NULL,
+        PRIMARY KEY(owner_id,id), UNIQUE(owner_id,name_key)
+      );
+      CREATE TABLE IF NOT EXISTS content_tag_terms (
+        owner_id TEXT NOT NULL, term TEXT NOT NULL, label_id TEXT NOT NULL,
+        PRIMARY KEY(owner_id,term,label_id)
+      );
+      CREATE TABLE IF NOT EXISTS content_tag_members (
+        owner_id TEXT NOT NULL, source_key TEXT NOT NULL, item_id TEXT NOT NULL,
+        label_id TEXT NOT NULL, read_state INTEGER, published_at TEXT NOT NULL,
+        PRIMARY KEY(owner_id,source_key,item_id,label_id)
+      );
+      CREATE INDEX IF NOT EXISTS content_tag_reference ON content_tag_members(owner_id,label_id,read_state,published_at);
+      CREATE TABLE IF NOT EXISTS content_tag_runs (
+        id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+        status TEXT NOT NULL, item_count INTEGER NOT NULL, model TEXT, duration_ms INTEGER, usage TEXT
+      );
+    `)
+  }
+
+  private row(owner: string, sourceKey: string, id: string) {
+    return this.db
+      .prepare("SELECT * FROM content_tag_items WHERE owner_id=? AND source_key=? AND item_id=?")
+      .get(owner, sourceKey, id)
+  }
+
+  query(refs: readonly Pick<ContentTagEntry, "id" | "sourceKey">[]): ContentTagView[] {
+    const owner = this.ownerId()
+    return refs.map(({ id, sourceKey }) => {
+      const row = owner ? this.row(owner, sourceKey, id) : undefined
+      const excluded =
+        !!row &&
+        this.policy &&
+        !(
+          this.policy.allowsPublished?.(
+            "tags",
+            JSON.parse(String(row.payload)) as ContentTagEntry,
+          ) ?? this.policy.allows("tags", JSON.parse(String(row.payload)) as ContentTagEntry)
+        )
+      return {
+        id,
+        sourceKey,
+        status: excluded ? "excluded" : row ? (String(row.status) as Status) : "missing",
+        labels: !excluded && row ? (JSON.parse(String(row.labels)) as ContentTag[]) : [],
+      }
+    })
+  }
+
+  prefetchCapacity() {
+    const owner = this.ownerId()
+    if (!owner) return 0
+    // 提前备三波模型任务；已经处理的文章不算库存，列表提交的在途任务也占用预算。
+    const limit = CONTENT_TAG_BATCH_SIZE * CONTENT_TAG_WAVE_BATCHES * 3
+    const row = this.db
+      .prepare(
+        `SELECT count(*) AS n FROM (SELECT 1 FROM content_tag_items
+        WHERE owner_id=? AND status IN ('pending','running') LIMIT ?)`,
+      )
+      .get(owner, limit)
+    return limit - Number(row?.n ?? 0)
+  }
+
+  prefetchUnread(entries: readonly SourceEntry[], now = Date.now(), maxItems = entries.length) {
+    const owner = this.ownerId()
+    if (!owner) return { checked: 0, queued: 0 }
+    this.db.exec("SAVEPOINT content_tag_prefetch")
+    try {
+      // 选取与写入使用同一数据库快照，前台并发入队也不能使后台再越过库存上限。
+      const inputs: IndexedTagEntry[] = entries
+        .slice(0, Math.min(maxItems, this.prefetchCapacity()))
+        .map((entry) => ({
+          id: entry.id,
+          sourceKey: entry.sourceKey,
+          title: entry.title,
+          url: entry.url,
+          publishedAt: entry.publishedAt,
+          insertedAt: entry.insertedAt,
+          read: entry.read,
+          description: entry.description,
+          content: null,
+          previewBased: true,
+          author: entry.author,
+          language: entry.language,
+          collected: entry.collected,
+          feedId: entry.feedId,
+          feedKind: entry.feedKind,
+          mediaLength: entry.mediaLength,
+          attachmentsDuration: entry.attachmentsDuration,
+          updatedAt: entry.updatedAt,
+        }))
+      const queued = this.saveEntries(owner, inputs, now)
+      this.db.exec("RELEASE content_tag_prefetch")
+      return { checked: inputs.length, queued }
+    } catch (error) {
+      this.db.exec("ROLLBACK TO content_tag_prefetch; RELEASE content_tag_prefetch")
+      throw error
+    }
+  }
+
+  enqueue(entries: readonly IndexedTagEntry[], now = Date.now()) {
+    const owner = this.ownerId()
+    if (!owner) return []
+    this.saveEntries(owner, entries, now)
+    return this.query(entries)
+  }
+
+  private saveEntries(owner: string, entries: readonly IndexedTagEntry[], now: number) {
+    this.db.exec("SAVEPOINT content_tag_enqueue")
+    let queued = 0
+    try {
+      for (const incoming of entries) {
+        const old = this.row(owner, incoming.sourceKey, incoming.id)
+        const previous = old ? (JSON.parse(String(old.payload)) as IndexedTagEntry) : undefined
+        // 列表没有正文时保留已缓存材料，不能因切回列表反复使完整版本失效。
+        const entry: IndexedTagEntry = {
+          ...previous,
+          ...incoming,
+          publishedAt: new Date(incoming.publishedAt).toISOString(),
+          insertedAt: incoming.insertedAt ?? previous?.insertedAt,
+          title: text(incoming.title).slice(0, 500),
+          description: text(incoming.description ?? "").slice(0, 1000),
+          content: incoming.content
+            ? text(sourceText(incoming.content)).slice(0, 2500)
+            : (previous?.content ?? ""),
+          materialVersion: incoming.materialVersion ?? previous?.materialVersion,
+        }
+        // 预取本来就以标题和简介打标签。打开文章后的全文补齐只更新去重材料，
+        // 标题/简介没变时复用已有标签和在途任务，避免为同一篇再付一次标签费。
+        entry.previewBased =
+          (!old && incoming.previewBased === true) ||
+          (!!previous?.previewBased &&
+            previous.title === entry.title &&
+            previous.description === entry.description &&
+            !(old?.status === "failed" && !!incoming.content))
+        const fingerprint = tagFingerprint(
+          entry,
+          old ? String(old.fingerprint) : undefined,
+          previous,
+        )
+        let identity = `${entry.sourceKey}/${entry.id}`
+        if (entry.url) {
+          try {
+            const url = new URL(entry.url)
+            url.hash = ""
+            for (const key of [...url.searchParams.keys()])
+              if (/^utm_|^(?:fbclid|gclid)$/iu.test(key)) url.searchParams.delete(key)
+            url.searchParams.sort()
+            if (url.pathname !== "/") identity = url.toString()
+          } catch {
+            /* 非标准链接沿用来源身份。 */
+          }
+        }
+        const read = entry.read === null ? null : Number(entry.read)
+        const eligible =
+          contentTagEligible(entry, now) &&
+          Boolean(entry.title || entry.description || entry.content) &&
+          this.canPrepare(entry)
+        if (old?.fingerprint === fingerprint) {
+          // 读态只更新资格和关联索引，不进入模型缓存指纹，也不重置失败尝试。
+          if (
+            old.read_state !== read ||
+            old.published_at !== entry.publishedAt ||
+            previous?.materialVersion !== entry.materialVersion ||
+            previous?.content !== entry.content ||
+            (incoming.previewBased === true && String(old.payload) !== JSON.stringify(entry)) ||
+            (eligible && old.status === "missing")
+          ) {
+            this.db
+              .prepare(
+                `UPDATE content_tag_items SET read_state=?,published_at=?,payload=?,
+                  updated_at=CASE WHEN status='missing' AND ? THEN ? ELSE updated_at END,
+                  status=CASE WHEN status='missing' AND ? THEN 'pending' ELSE status END
+                  WHERE owner_id=? AND source_key=? AND item_id=?`,
+              )
+              .run(
+                read,
+                entry.publishedAt,
+                JSON.stringify(entry),
+                Number(eligible),
+                now,
+                Number(eligible),
+                owner,
+                entry.sourceKey,
+                entry.id,
+              )
+            this.db
+              .prepare(
+                "UPDATE content_tag_members SET read_state=?,published_at=? WHERE owner_id=? AND source_key=? AND item_id=?",
+              )
+              .run(read, entry.publishedAt, owner, entry.sourceKey, entry.id)
+          }
+          if (eligible && old.status === "missing") queued++
+          continue
+        }
+        const cached = this.db
+          .prepare(
+            "SELECT labels FROM content_tag_items WHERE owner_id=? AND identity_key=? AND fingerprint=? AND status='ready' LIMIT 1",
+          )
+          .get(owner, identity, fingerprint)
+        const status = cached ? "ready" : eligible ? "pending" : "missing"
+        // 只计入本次新增的待处理项，避免旧缓存或已有任务提前耗尽本轮预算。
+        if (status === "pending" && old?.status !== "pending" && old?.status !== "running") queued++
+        const labels = cached ? String(cached.labels) : "[]"
+        this.db
+          .prepare(
+            `INSERT INTO content_tag_items VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL)
+          ON CONFLICT(owner_id,source_key,item_id) DO UPDATE SET fingerprint=excluded.fingerprint,identity_key=excluded.identity_key,payload=excluded.payload,published_at=excluded.published_at,read_state=excluded.read_state,status=excluded.status,labels=excluded.labels,updated_at=excluded.updated_at,attempt=NULL`,
+          )
+          .run(
+            owner,
+            entry.sourceKey,
+            entry.id,
+            fingerprint,
+            identity,
+            JSON.stringify(entry),
+            entry.publishedAt,
+            read,
+            status,
+            labels,
+            now,
+          )
+        this.setMembers(owner, entry, JSON.parse(labels) as ContentTag[])
+      }
+      this.db.exec("RELEASE content_tag_enqueue")
+      return queued
+    } catch (error) {
+      this.db.exec("ROLLBACK TO content_tag_enqueue; RELEASE content_tag_enqueue")
+      throw error
+    }
+  }
+
+  candidates(jobs: readonly ContentTagJob[], now = Date.now()): ContentTagCandidate[] {
+    const owner = this.ownerId()
+    if (!owner || !jobs.length) return []
+    const terms = [
+      ...new Set(
+        jobs.flatMap(({ entry }) =>
+          contentTagTerms(`${entry.title} ${entry.description ?? ""}`).slice(0, 32),
+        ),
+      ),
+    ].slice(0, 256)
+    // 资格在 LIMIT 之前筛选：未读无时间限制，已读按发布时间回溯48小时，未知不参加。
+    const labels = this.db
+      .prepare(
+        `SELECT l.id,l.name,COUNT(*) AS score FROM content_tag_terms t
+      JOIN content_tag_labels l ON l.owner_id=t.owner_id AND l.id=t.label_id
+      WHERE t.owner_id=? AND t.term IN (SELECT value FROM json_each(?))
+      AND EXISTS (SELECT 1 FROM content_tag_members m WHERE m.owner_id=t.owner_id AND m.label_id=t.label_id
+        AND (m.read_state=0 OR (m.read_state=1 AND m.published_at>=?)))
+      GROUP BY l.id ORDER BY score DESC,l.id LIMIT 40`,
+      )
+      .all(owner, JSON.stringify(terms), new Date(now - READ_WINDOW_MS).toISOString())
+      .map((row) => ({ id: String(row.id), name: String(row.name) }))
+    // 每个候选只取两条合格原文的短片段，避免只凭旧标签名猜测事实阶段或扫描完整正文。
+    const examples = this.db.prepare(`SELECT
+      i.identity_key,i.fingerprint,json_extract(i.payload,'$.title') AS title,i.published_at AS published_at,
+      substr(COALESCE(json_extract(i.payload,'$.description'),''),1,300) AS description
+      FROM content_tag_members m JOIN content_tag_items i
+        ON i.owner_id=m.owner_id AND i.source_key=m.source_key AND i.item_id=m.item_id
+      WHERE m.owner_id=? AND m.label_id=?
+        AND m.read_state=? AND m.published_at>=? AND m.published_at<=?
+      ORDER BY m.published_at DESC,m.item_id LIMIT 8`)
+    const cutoff = new Date(now - READ_WINDOW_MS).toISOString()
+    return labels.map((label) => {
+      // 已读与未读分别使用资格索引取最多八项，再在有限集合中去重，避免大主题全量分组扫描。
+      const rows = [0, 1]
+        .flatMap((read) =>
+          examples.all(
+            owner,
+            label.id,
+            read,
+            read ? cutoff : "0000-01-01T00:00:00.000Z",
+            new Date(now).toISOString(),
+          ),
+        )
+        .sort((a, b) => String(b.published_at).localeCompare(String(a.published_at)))
+      const seen = new Set<string>()
+      return {
+        ...label,
+        examples: rows
+          .filter((row) => {
+            const key = JSON.stringify([row.identity_key, row.fingerprint])
+            if (seen.has(key)) return false
+            seen.add(key)
+            return true
+          })
+          .slice(0, 2)
+          .map((row) => ({
+            title: String(row.title).slice(0, 200),
+            publishedAt: String(row.published_at),
+            description: sourceText(String(row.description)).slice(0, 200),
+          })),
+      }
+    })
+  }
+
+  private canPrepare(entry: ContentTagEntry) {
+    return !this.policy || (this.policy.allowsTagging?.(entry) ?? this.policy.allows("tags", entry))
+  }
+
+  // 规则或来源范围变化只分段重评现有轻量库存，GET查询不排队也不触发模型。
+  private refreshScope(now: number) {
+    if (!this.policy) return
+    const version = this.policy.queueVersion?.() ?? this.policy.version()
+    if (version !== this.scopeVersion) {
+      this.scopeVersion = version
+      this.scopeCursor = 0
+    }
+    if (this.scopeCursor === null) return
+    const rows = this.db
+      .prepare(
+        "SELECT rowid,payload,status FROM content_tag_items WHERE owner_id=? AND rowid>? AND status IN ('missing','pending') ORDER BY rowid LIMIT 64",
+      )
+      .all(this.ownerId()!, this.scopeCursor)
+    for (const row of rows) {
+      const entry = JSON.parse(String(row.payload)) as ContentTagEntry
+      const next = contentTagEligible(entry, now) && this.canPrepare(entry) ? "pending" : "missing"
+      if (row.status !== next)
+        this.db
+          .prepare(
+            "UPDATE content_tag_items SET status=?,updated_at=? WHERE owner_id=? AND rowid=?",
+          )
+          .run(next, now, this.ownerId()!, row.rowid!)
+      this.scopeCursor = Number(row.rowid)
+    }
+    if (rows.length < 64) this.scopeCursor = null
+  }
+
+  claim(now = Date.now()): ContentTagJob[] {
+    const owner = this.ownerId()
+    if (!owner) return []
+    this.refreshScope(now)
+    // 崩溃或超时后的请求结果未知，标失败而非自动重发，避免重启后重复付费。
+    this.db
+      .prepare(
+        "UPDATE content_tag_items SET status='failed',attempt=NULL WHERE owner_id=? AND status='running' AND updated_at<?",
+      )
+      .run(owner, now - 300_000)
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM content_tag_items p WHERE owner_id=? AND status='pending' AND read_state IN (0,1)
+          AND NOT EXISTS (SELECT 1 FROM content_tag_items r WHERE r.owner_id=p.owner_id
+            AND r.identity_key=p.identity_key AND r.fingerprint=p.fingerprint AND r.status='running')
+          ORDER BY read_state,published_at,item_id LIMIT 64`,
+      )
+      .all(owner)
+    const jobs: ContentTagJob[] = []
+    const identities = new Set<string>()
+    for (const row of rows) {
+      const entry = JSON.parse(String(row.payload)) as ContentTagEntry
+      if (!contentTagEligible(entry, now) || !this.canPrepare(entry)) {
+        this.db
+          .prepare(
+            "UPDATE content_tag_items SET status='missing' WHERE owner_id=? AND source_key=? AND item_id=?",
+          )
+          .run(owner, entry.sourceKey, entry.id)
+        continue
+      }
+      const completed = this.db
+        .prepare(
+          "SELECT labels FROM content_tag_completed_labels WHERE owner_id=? AND identity_key=? AND fingerprint=?",
+        )
+        .get(owner, row.identity_key!, row.fingerprint!)
+      if (completed) {
+        const labels = this.resolveLabels(
+          owner,
+          JSON.parse(String(completed.labels)) as { id: string | null; name: string }[],
+        )
+        this.writeRelatedLabels(owner, String(row.identity_key), String(row.fingerprint), labels)
+        continue
+      }
+      const key = `${row.identity_key}/${row.fingerprint}`
+      if (identities.has(key)) continue
+      identities.add(key)
+      const attempt = randomUUID()
+      this.db
+        .prepare(
+          "UPDATE content_tag_items SET status='running',attempt=?,updated_at=? WHERE owner_id=? AND source_key=? AND item_id=? AND status='pending'",
+        )
+        .run(attempt, now, owner, entry.sourceKey, entry.id)
+      jobs.push({
+        owner,
+        attempt,
+        fingerprint: String(row.fingerprint),
+        identity: String(row.identity_key),
+        entry,
+        queuedAt: Number(row.updated_at),
+        claimedAt: now,
+      })
+      if (jobs.length >= CONTENT_TAG_BATCH_SIZE) break
+    }
+    return jobs
+  }
+
+  private setMembers(owner: string, entry: ContentTagEntry, labels: readonly ContentTag[]) {
+    this.db
+      .prepare("DELETE FROM content_tag_members WHERE owner_id=? AND source_key=? AND item_id=?")
+      .run(owner, entry.sourceKey, entry.id)
+    for (const label of labels)
+      this.db
+        .prepare("INSERT INTO content_tag_members VALUES(?,?,?,?,?,?)")
+        .run(
+          owner,
+          entry.sourceKey,
+          entry.id,
+          label.id,
+          entry.read === null ? null : Number(entry.read),
+          entry.publishedAt,
+        )
+  }
+
+  finish(job: ContentTagJob, values: readonly { id: string | null; name: string }[] | null) {
+    if (job.owner !== this.ownerId()) return
+    const current = this.row(job.owner, job.entry.sourceKey, job.entry.id)
+    if (
+      !current ||
+      current.fingerprint !== job.fingerprint ||
+      current.attempt !== job.attempt ||
+      current.status !== "running"
+    )
+      return
+    if (!this.canPrepare(job.entry)) {
+      // 保留已经付费的迟到标签，当前不发布；恢复原范围后直接复用。
+      if (values?.length)
+        this.db
+          .prepare("INSERT OR REPLACE INTO content_tag_completed_labels VALUES(?,?,?,?)")
+          .run(job.owner, job.identity, job.fingerprint, JSON.stringify(values))
+      this.db
+        .prepare(
+          "UPDATE content_tag_items SET status='missing',attempt=NULL WHERE owner_id=? AND source_key=? AND item_id=? AND attempt=?",
+        )
+        .run(job.owner, job.entry.sourceKey, job.entry.id, job.attempt)
+      return
+    }
+    this.db.exec("SAVEPOINT content_tag_finish")
+    try {
+      const labels = this.resolveLabels(job.owner, values ?? [])
+      this.writeRelatedLabels(job.owner, job.identity, job.fingerprint, labels)
+      this.db.exec("RELEASE content_tag_finish")
+    } catch (error) {
+      this.db.exec("ROLLBACK TO content_tag_finish; RELEASE content_tag_finish")
+      throw error
+    }
+  }
+
+  // 波次审阅结束后在一个事务中发布，任何查询都不会看到只发布一批的中间状态。
+  finishWave(
+    results: readonly {
+      job: ContentTagJob
+      labels: readonly { id: string | null; name: string }[] | null
+    }[],
+  ) {
+    this.db.exec("SAVEPOINT content_tag_wave")
+    try {
+      for (const { job, labels } of results) this.finish(job, labels)
+      this.db.exec("RELEASE content_tag_wave")
+    } catch (error) {
+      this.db.exec("ROLLBACK TO content_tag_wave; RELEASE content_tag_wave")
+      throw error
+    }
+  }
+
+  // 人工命名校正只修改指定正文版本的标签，不改共享旧标签的其他文章，也不重新调用模型。
+  replaceReviewedLabels(
+    ref: Pick<ContentTagEntry, "id" | "sourceKey"> & { expectedFingerprint: string },
+    names: readonly string[],
+  ): boolean {
+    const owner = this.ownerId()
+    if (!owner) return false
+    const values = z.array(z.string().trim().min(1).max(60)).min(1).max(2).parse(names)
+    this.db.exec("SAVEPOINT content_tag_review")
+    try {
+      const row = this.row(owner, ref.sourceKey, ref.id)
+      if (!row || row.fingerprint !== ref.expectedFingerprint || row.status !== "ready") {
+        this.db.exec("RELEASE content_tag_review")
+        return false
+      }
+      const labels = this.resolveLabels(
+        owner,
+        values.map((name) => ({ id: null, name })),
+      )
+      if (!labels.length) throw new Error("invalid_content_tag_review")
+      this.writeRelatedLabels(owner, String(row.identity_key), ref.expectedFingerprint, labels)
+      this.db.exec("RELEASE content_tag_review")
+      return true
+    } catch (error) {
+      this.db.exec("ROLLBACK TO content_tag_review; RELEASE content_tag_review")
+      throw error
+    }
+  }
+
+  private resolveLabels(owner: string, values: readonly { id: string | null; name: string }[]) {
+    const labels: ContentTag[] = []
+    for (const value of values.slice(0, 2)) {
+      const name = text(value.name).slice(0, 60)
+      if (!name || ["空泛观点", "原始数据", "有据分析", "纯推广", "纯闲聊"].includes(name)) continue
+      const key = nameKey(name)
+      const existing = value.id
+        ? this.db
+            .prepare("SELECT id,name FROM content_tag_labels WHERE owner_id=? AND id=?")
+            .get(owner, value.id)
+        : undefined
+      const same =
+        existing ??
+        this.db
+          .prepare("SELECT id,name FROM content_tag_labels WHERE owner_id=? AND name_key=?")
+          .get(owner, key)
+      const label = same
+        ? { id: String(same.id), name: String(same.name) }
+        : { id: `ct_${hash([owner, key]).slice(0, 24)}`, name }
+      if (!same) {
+        this.db
+          .prepare("INSERT INTO content_tag_labels VALUES(?,?,?,?)")
+          .run(owner, label.id, label.name, key)
+        for (const term of contentTagTerms(name))
+          this.db
+            .prepare("INSERT OR IGNORE INTO content_tag_terms VALUES(?,?,?)")
+            .run(owner, term, label.id)
+      }
+      if (!labels.some((item) => item.id === label.id)) labels.push(label)
+    }
+    return labels
+  }
+
+  private writeRelatedLabels(
+    owner: string,
+    identity: string,
+    fingerprint: string,
+    labels: readonly ContentTag[],
+  ) {
+    const status = labels.length ? "ready" : "failed"
+    // 相同原文跨Feed/List复用一次判定，但每个来源保留独立读态与身份。
+    const siblings = this.db
+      .prepare(
+        "SELECT * FROM content_tag_items WHERE owner_id=? AND identity_key=? AND fingerprint=?",
+      )
+      .all(owner, identity, fingerprint)
+    for (const sibling of siblings) {
+      const entry = JSON.parse(String(sibling.payload)) as ContentTagEntry
+      this.db
+        .prepare(
+          "UPDATE content_tag_items SET status=?,labels=?,attempt=NULL,updated_at=? WHERE owner_id=? AND source_key=? AND item_id=? AND fingerprint=?",
+        )
+        .run(
+          status,
+          JSON.stringify(labels),
+          Date.now(),
+          owner,
+          entry.sourceKey,
+          entry.id,
+          fingerprint,
+        )
+      this.setMembers(owner, entry, labels)
+    }
+  }
+
+  recordRun(
+    owner: string,
+    count: number,
+    status: string,
+    result?: { model: string; durationMs: number; usage: unknown },
+  ) {
+    this.db
+      .prepare("INSERT INTO content_tag_runs VALUES(?,?,?,?,?,?,?,?)")
+      .run(
+        randomUUID(),
+        owner,
+        Date.now(),
+        status,
+        count,
+        result?.model ?? null,
+        result?.durationMs ?? null,
+        result ? JSON.stringify(result.usage) : null,
+      )
+  }
+}

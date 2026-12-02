@@ -9,8 +9,14 @@ import type { AIProvider } from "./ai-config"
 import type { ReasoningEffort } from "./ai-reasoning"
 import type { ProcessingInput } from "./automation-store"
 import { AutomationStore } from "./automation-store"
+import { RuleContentAutomationPolicy } from "./content-automation-policy"
+import { ContentDedupeStore } from "./content-dedupe"
+import { ContentStoryStore } from "./content-stories"
+import { ContentStoryPublicationStore } from "./content-story-publications"
+import { ContentTagStore } from "./content-tags"
 import { ExportStore } from "./export-store"
 import type { Source, SourceEntry } from "./folo"
+import { HiddenReadOutbox } from "./hidden-read-sync"
 import { ProcessingDedupeStore } from "./processing-dedupe"
 import { normalizeEventMentions } from "./processing-event-mentions"
 import type { EventRecallMetadata } from "./processing-event-recall"
@@ -88,6 +94,12 @@ export class Store {
   readonly subscriptionTags: SubscriptionTagStore
   readonly processingState: ProcessingStateStore
   readonly semantics: ProcessingSemanticStore
+  readonly contentAutomation: RuleContentAutomationPolicy
+  readonly contentTags: ContentTagStore
+  readonly hiddenRead: HiddenReadOutbox
+  readonly contentDedupe: ContentDedupeStore
+  readonly contentStories: ContentStoryStore
+  readonly contentStoryPublications: ContentStoryPublicationStore
   readonly events: ProcessingEventRegistry
   readonly feedback: ProcessingFeedbackStore
   readonly exports: ExportStore
@@ -118,6 +130,33 @@ export class Store {
       (config) => this.categoryReferencesValid(config),
     )
     this.subscriptionTags = new SubscriptionTagStore(this.db, () => this.ownerId)
+    // 三个新操作共用已发布规则的条件与总开关，标签只作为候选索引。
+    this.contentAutomation = new RuleContentAutomationPolicy(
+      this.db,
+      () => this.ownerId,
+      () => this,
+    )
+    this.contentTags = new ContentTagStore(this.db, () => this.ownerId, this.contentAutomation)
+    // 去重拥有自己的关系与人工恢复记录，只定点查询来源名称。
+    this.contentDedupe = new ContentDedupeStore(
+      this.db,
+      () => this.ownerId,
+      (key) => {
+        const row = this.db
+          .prepare("SELECT json_extract(body,'$.title') AS title FROM sources WHERE key=?")
+          .get(key)
+        return row?.title ? String(row.title) : key
+      },
+      this.contentAutomation,
+    )
+    // 新综述只监听新标签与独立去重的变化，保留旧Story历史和暂停状态。
+    this.contentStories = new ContentStoryStore(this.db, () => this.ownerId, this.contentAutomation)
+    // 成功综述独立发布为私人文章，读态和原文恢复不回写官方条目。
+    this.contentStoryPublications = new ContentStoryPublicationStore(
+      this.db,
+      () => this.ownerId,
+      this.contentAutomation,
+    )
     // 同一账号的队列、原文版本与派生 Story 共用事务数据库。
     this.processingState = new ProcessingStateStore(this.db, this.automation)
     this.events = new ProcessingEventRegistry(this.db, this.automation, () => this.ownerId)
@@ -137,7 +176,12 @@ export class Store {
         // 动态范围只在创建批次前展开；fixed 仍使用用户明确保存的名单。
         if (scope.mode === "rules") return resolveAIRuleSourceKeys(this)
         return this.sources()
-          .filter((source) => source.origin !== "generated" && !source.key.startsWith("generated:"))
+          .filter(
+            (source) =>
+              !source.hideFromTimeline &&
+              source.origin !== "generated" &&
+              !source.key.startsWith("generated:"),
+          )
           .filter(
             (source) =>
               scope.mode !== "category" ||
@@ -175,6 +219,7 @@ export class Store {
         subscriptionTags: this.subscriptionTags,
         sources: () => this.sources(),
       },
+      this.contentStoryPublications,
     )
     // 首次增加版本层时迁入已有材料；新增表失败会保留旧库，不重建或清空数据。
     if (
@@ -186,6 +231,7 @@ export class Store {
         this.db.prepare("INSERT INTO metadata VALUES('processing_inputs_initialized','1')").run()
       })
     }
+    this.hiddenRead = new HiddenReadOutbox(this.db)
   }
 
   // 只登记已保存的当前决定；不会补抓来源、扩展计划范围或请求模型。

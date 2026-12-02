@@ -3,9 +3,10 @@ import type { DatabaseSync } from "node:sqlite"
 
 import { z } from "zod"
 
+// 私人生成源只存在于本地阅读投影，不能作为官方 feedId 或采集来源。
+import type { ContentStoryPublicationStore } from "./content-story-publications"
 import type { StoryStore } from "./story-store"
 
-// 私人生成源只存在于本地阅读投影，不能作为官方 feedId 或采集来源。
 export const GENERATED_EVENTS_FEED_ID = "generated:events" as const
 export const generatedEventsFeed = {
   id: GENERATED_EVENTS_FEED_ID,
@@ -17,6 +18,7 @@ export const generatedEventsFeed = {
 export const generatedFeedQuerySchema = z
   .object({
     feedId: z.literal(GENERATED_EVENTS_FEED_ID).optional(),
+    sortOrder: z.enum(["asc", "desc"]).optional(),
     mode: z.enum(["stories", "smart", "collections"]).default("stories"),
     snapshotId: z.uuid().optional(),
     cursor: z.string().min(1).max(500).optional(),
@@ -140,6 +142,7 @@ export class GeneratedFeedStore {
       read: boolean
       collected: boolean
     },
+    private readonly publications?: ContentStoryPublicationStore,
   ) {
     db.exec(`CREATE TABLE IF NOT EXISTS generated_reader_snapshots (
       id TEXT PRIMARY KEY,
@@ -154,12 +157,16 @@ export class GeneratedFeedStore {
 
   page(query: GeneratedFeedQuery): GeneratedFeedPage {
     const ownerId = this.requireOwner()
-    const { snapshotId, cursor, limit, refresh, ...rawScope } = query
+    const { snapshotId, cursor, limit, refresh, sortOrder, ...rawScope } = query
     const scope = {
       ...rawScope,
+      ...(sortOrder === "asc" ? { sortOrder } : {}),
       sourceKeys: rawScope.sourceKeys ? [...new Set(rawScope.sourceKeys)].sort() : undefined,
     }
-    const scopeKey = createHash("sha256").update(JSON.stringify(scope)).digest("hex")
+    const legacyScopeKey = createHash("sha256").update(JSON.stringify(scope)).digest("hex")
+    const scopeKey = this.publications
+      ? `content-publications-v1:${legacyScopeKey}`
+      : legacyScopeKey
     const decoded = cursor ? this.decodeCursor(cursor) : null
     if (snapshotId && decoded && decoded.snapshotId !== snapshotId)
       throw new Error("invalid_generated_cursor")
@@ -179,7 +186,12 @@ export class GeneratedFeedStore {
             .get(ownerId, scopeKey)
     if (requestedId && !row) throw new Error("generated_snapshot_not_found")
     // 分页不能把另一个筛选范围的游标误用于当前列表。
-    if (row && String(row.scope_key) !== scopeKey) throw new Error("invalid_generated_cursor")
+    if (
+      row &&
+      String(row.scope_key) !== scopeKey &&
+      (!requestedId || String(row.scope_key) !== legacyScopeKey)
+    )
+      throw new Error("invalid_generated_cursor")
     let current: GeneratedReaderProjection | undefined
     if (!row) {
       const id = randomUUID()
@@ -246,6 +258,12 @@ export class GeneratedFeedStore {
     changes?: { read?: boolean; collected?: boolean; revision?: number },
   ) {
     const ownerId = this.requireOwner()
+    // 新综述使用自己的修订与读态，不能落入旧 UUID Story 的写入流程。
+    if (storyId.startsWith("cts_")) {
+      const state = this.publications?.readerState(storyId, changes)
+      if (!state) throw new Error("invalid_target")
+      return { ...state, link: null }
+    }
     if (changes?.read === true) this.stories.markRead(storyId, ownerId, changes.revision)
     else if (changes?.read === false) this.stories.markUnread(storyId, ownerId)
     if (changes?.collected !== undefined)
@@ -302,6 +320,16 @@ export class GeneratedFeedStore {
   }
 
   private withReaderState(item: GeneratedStoryItem, ownerId: string): GeneratedStoryItem {
+    if (item.storyId.startsWith("cts_")) {
+      const state = this.publications?.readerState(item.storyId)
+      return {
+        ...item,
+        read: (state?.readRevision ?? 0) >= item.revision,
+        collected: state?.collected ?? false,
+        collectedAt: state?.collectedAt ?? null,
+        hasImportantUpdate: state?.hasImportantUpdate ?? false,
+      }
+    }
     const status = this.stories.readStatus(item.storyId, ownerId)
     const read = status.readSubstantiveRevision >= item.substantiveRevision
     return {

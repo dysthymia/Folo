@@ -1,4 +1,5 @@
 import type { ConditionSet } from "@follow/information-core"
+import { legacyProcessingRules } from "@follow/information-core"
 
 import type { AIConfigStore } from "./ai-config"
 import { expandXContexts } from "./content-identity"
@@ -96,6 +97,16 @@ export async function runProcessingWorker(options: ProcessingWorkerOptions, sign
   const { store } = options
   if (!store.ownerId || signal.aborted) return null
   if (!store.schedule.snapshot().config || !store.automation.releases().length) return null
+  // 三项新动作由独立执行器处理，不能因为总开关开启再唤醒整套旧模型流水线。
+  const active = store.automation.effective().config
+  const legacy = active ? legacyProcessingRules(active) : null
+  if (
+    active?.rules.some((rule) =>
+      rule.actions.some((action) => "engine" in action && action.engine === "content"),
+    ) &&
+    !legacy?.rules.some((rule) => rule.enabled)
+  )
+    return null
   // 零匹配也必须先发现新增订阅，不能被旧规则范围提前截断。
   const now = Date.now()
   const hasPendingTrigger = store.schedule.hasPendingTrigger()
@@ -103,7 +114,9 @@ export async function runProcessingWorker(options: ProcessingWorkerOptions, sign
   inventoryRefreshTimes.set(store, now)
   const inventory = await refreshSourceSnapshot(store, options.reader, signal)
   const ruleSources =
-    store.schedule.snapshot().config?.scope.mode === "rules" ? resolveAIRuleSourceKeys(store) : null
+    store.schedule.snapshot().config?.scope.mode === "rules"
+      ? resolveAIRuleSourceKeys(store, legacy)
+      : null
   // 规则停用或暂时没有匹配来源时，旧队列也不能重新触发模型。
   if (ruleSources?.length === 0) return null
   store.schedule.tick(new Date())
@@ -113,6 +126,17 @@ export async function runProcessingWorker(options: ProcessingWorkerOptions, sign
   if (ruleSources)
     trigger.sourceKeys = trigger.sourceKeys.filter((key) => ruleSources.includes(key))
   const lease = trigger.leaseToken
+  // 已排队的固定范围和手动批次也使用最新订阅可见性。
+  const hiddenSources = new Set(
+    inventory.sources.filter((source) => source.hideFromTimeline).map((source) => source.key),
+  )
+  if (trigger.sourceKeys.some((key) => hiddenSources.has(key))) {
+    trigger.sourceKeys = trigger.sourceKeys.filter((key) => !hiddenSources.has(key))
+    if (!trigger.sourceKeys.length) {
+      store.schedule.finish(trigger.id, lease, "cancelled", new Date())
+      return { id: trigger.id, status: "cancelled" as const }
+    }
+  }
   const listTargets = trigger.kind === "list_loaded" ? (trigger.targets ?? []) : undefined
   if (listTargets) {
     // 领取后重新验证开关、当前发布规则及来源；暂停或撤销规则不能被旧队列绕过。

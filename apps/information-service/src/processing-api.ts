@@ -15,6 +15,7 @@ import {
 import { z } from "zod"
 
 import { AutomationError } from "./automation-store"
+import { contentTagRequestSchema } from "./content-tags"
 import type { SourceEntry } from "./folo"
 import type { GeneratedFeedQuery } from "./generated-feeds"
 import { generatedFeedQuerySchema } from "./generated-feeds"
@@ -415,6 +416,71 @@ export function processingApi(
   path: string,
   body: unknown,
 ): object | undefined {
+  if (path === "/processing/content-stories/publications" && method === "GET") {
+    owner(store)
+    return store.reading.contentStoryPublications(generatedFeedQuerySchema.parse(body ?? {}))
+  }
+  const restoreContentSource =
+    /^\/processing\/content-stories\/(cts_[a-f0-9]+)\/sources\/([^/]+)\/restore$/.exec(path)
+  if (restoreContentSource && method === "POST") {
+    owner(store)
+    const input = z.object({ revision: positiveInteger }).strict().parse(body)
+    if (
+      !store.contentStoryPublications.restoreSource(
+        restoreContentSource[1]!,
+        decodeURIComponent(restoreContentSource[2]!),
+        input.revision,
+      )
+    )
+      throw new AutomationError("invalid_target")
+    return { restored: true }
+  }
+  const contentStoryPath = /^\/processing\/content-stories\/(cts_[a-f0-9]+)$/.exec(path)
+  if (contentStoryPath && method === "GET") {
+    owner(store)
+    const input = z.object({ revision: positiveInteger.optional() }).parse(body ?? {})
+    const digest = store.contentStoryPublications.digest(contentStoryPath[1]!, input.revision)
+    if (!digest) throw new AutomationError("invalid_target")
+    return digest
+  }
+  if (path === "/processing/content-dedupe/roles" && method === "GET") {
+    owner(store)
+    return { roles: store.contentDedupe.roles() }
+  }
+  const contentDuplicatePath =
+    /^\/processing\/content-dedupe\/entries\/(\d+)\/(duplicates|restore)$/.exec(path)
+  if (contentDuplicatePath) {
+    owner(store)
+    const seq = positiveInteger.parse(Number(contentDuplicatePath[1]))
+    if (contentDuplicatePath[2] === "restore" && method === "POST") {
+      const request = z
+        .object({ expectedFingerprint: z.string().regex(/^[a-f0-9]{64}$/u) })
+        .strict()
+        .parse(body)
+      return store.contentDedupe.restore(seq, request.expectedFingerprint)
+    }
+    if (contentDuplicatePath[2] === "duplicates" && (method === "GET" || method === "POST")) {
+      // 查看与分页保持纯读；恢复单独鉴权，不能共用只读票据。
+      const page = z
+        .object({
+          offset: revision.default(0),
+          limit: positiveInteger.max(50).default(20),
+          expectedFingerprint: z
+            .string()
+            .regex(/^[a-f0-9]{64}$/u)
+            .optional(),
+        })
+        .strict()
+        .parse(method === "POST" ? body : {})
+      return store.contentDedupe.group(seq, page)
+    }
+  }
+  if (path === "/processing/content-tags/query" && method === "POST") {
+    owner(store)
+    const request = contentTagRequestSchema.parse(body)
+    // 材料来自当前登录浏览器；旧自动化暂停后来源清单可能过期，不为标签同步重启来源扫描。
+    return { entries: store.contentTags.enqueue(request.entries) }
+  }
   const events = processingEventApi(store, method, path, body)
   if (events !== undefined) return events
   const semantics = processingSemanticApi(store, method, path, body)
@@ -436,7 +502,7 @@ export function processingApi(
     const input = z
       .object({
         entryId: z.string().min(1).max(300).optional(),
-        storyId: z.uuid().optional(),
+        storyId: z.union([z.uuid(), z.string().regex(/^cts_[a-f0-9]+$/u)]).optional(),
         query: generatedFeedQuerySchema,
       })
       .strict()

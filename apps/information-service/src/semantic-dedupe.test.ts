@@ -40,6 +40,76 @@ function entry(
 const base = Date.parse("2026-01-10T00:00:00.000Z")
 const at = (hours: number) => new Date(base + hours * 60 * 60 * 1000).toISOString()
 
+it("按条目 ID 决定包含方向，完整稿附有独有原句才可折叠短讯", () => {
+  const common = "Cursor 正式更名为 Grok Build。"
+  const additional = "桌面端重写后响应速度提升三倍。"
+  const short = { ...entry("short", "Cursor 更名", at(0)), content: `<p>${common}</p>` }
+  const full = {
+    ...entry("full", "Cursor 更名", at(1)),
+    content: `<p>${common}</p><p>${additional}</p>`,
+  }
+  const [candidate] = getSemanticDuplicateCandidates([short, full])
+  const answer = {
+    pairKey: candidate!.pairKey,
+    relation: "contains" as const,
+    coveringEntryId: full.itemId,
+    confidence: 0.99,
+    reason: "长文覆盖更名短讯并有补充。",
+    uniqueFacts: [{ entryId: full.itemId, quote: additional }],
+  }
+  // 发布时只让模型提供一个方向，保留与隐藏 ID 由真实候选推导。
+  expect(createSemanticDuplicatePrompt([candidate!], "entry-id")).not.toContain('"keepEntryId"')
+  expect(normalizeSemanticDuplicateOutput([candidate!], { results: [answer] })[0]).toMatchObject({
+    status: "decided",
+    duplicate: true,
+    keepEntryId: full.itemId,
+    hideEntryId: short.itemId,
+  })
+  const wrong = {
+    ...answer,
+    coveringEntryId: short.itemId,
+    uniqueFacts: [{ entryId: short.itemId, quote: additional }],
+  }
+  expect(normalizeSemanticDuplicateOutput([candidate!], { results: [wrong] })[0]).toMatchObject({
+    status: "invalid_result",
+    duplicate: false,
+    hideEntryId: null,
+  })
+})
+
+it("明确生效日期是独有信息，旧格式省略日期时保留双方", () => {
+  const title = "Cursor 更名为 Grok Build"
+  const extra = "支持自选模型。"
+  const hidden = { ...entry("a", title, at(0)), content: `${title}。自 12 月 7 日起改用 @Build。` }
+  const kept = { ...entry("b", title, at(1)), content: `${title}。${extra}` }
+  const [candidate] = getSemanticDuplicateCandidates([hidden, kept])
+  const output = {
+    results: [
+      {
+        pairKey: candidate!.pairKey,
+        relation: "contains" as const,
+        coveringEntryId: kept.itemId,
+        confidence: 0.99,
+        reason: null,
+        uniqueFacts: [{ entryId: kept.itemId, quote: extra }],
+      },
+    ],
+  }
+  expect(normalizeSemanticDuplicateOutput([candidate!], output)[0]).toMatchObject({
+    status: "uncertain",
+    duplicate: false,
+    hideEntryId: null,
+  })
+  // 同一天用 ISO 日期表述时仍可通过日期校验，不影响其余正文比较要求。
+  kept.content += "2026-12-07 开始改用 @Build。"
+  const [covered] = getSemanticDuplicateCandidates([hidden, kept])
+  expect(normalizeSemanticDuplicateOutput([covered!], output)[0]).toMatchObject({
+    status: "decided",
+    duplicate: true,
+    hideEntryId: hidden.itemId,
+  })
+})
+
 it("事件并集每批为文本预留名额，模型提示仅包含原全文比较证据", () => {
   const samples = Array.from({ length: 5 }, (_, i) => entry(`text-${i}`, "相同文本新闻", at(i)))
   for (let i = 0; i < 12; i++) {
@@ -652,7 +722,7 @@ describe("语义去重判定归一化", () => {
       hide: "newer",
     },
   ] as const)("单向完整包含始终保留完整篇：$verdict", async (comparison) => {
-    // 故意让模型选反保留方向，归一化仍必须按事实覆盖关系保留完整篇。
+    // 未指定 ID 时，按材料索引和覆盖方向补齐。
     const result = {
       results: [
         {
@@ -664,8 +734,8 @@ describe("语义去重判定归一化", () => {
           },
           duplicate: true,
           confidence: 0.99,
-          keepEntryId: comparison.hide,
-          hideEntryId: comparison.keep,
+          keepEntryId: null,
+          hideEntryId: null,
           reason: "完整报道覆盖简版全部信息",
         },
       ],
@@ -684,6 +754,108 @@ describe("语义去重判定归一化", () => {
       hideEntryId: comparison.hide,
     })
     expect(run.evaluations[0]!.reason).toContain("覆盖另一条的全部信息")
+  })
+
+  it("同标题长短报道以材料顺序核对独有事实，默认保留方向不能掩盖模型矛盾", () => {
+    const title = "跨链桥恢复运行，覆盖五条主网"
+    const shared = "跨链桥现已恢复十四条路线，且全部通过主网测试。"
+    const extra = "通往及来自 Cyber L2 的跨链路线仍处于暂停状态。"
+    const short = { ...entry("short", title, at(0)), content: `<p>${shared}</p>` }
+    const long = {
+      ...entry("long", title, at(1)),
+      content: `<p>${shared}</p><p>所有交易必须获得四个验证网络签名，其中 LayerZero Labs 和 Canary 为必选。</p><p>${extra}</p>`,
+    }
+    // 默认 keeper 是短讯且位于材料数组第二项，不能误当成第一篇。
+    const candidate: SemanticDuplicateCandidate = {
+      pairKey: semanticDuplicatePairKey(short.itemId, long.itemId),
+      keepEntryId: short.itemId,
+      testEntryId: long.itemId,
+      similarity: 1,
+      entries: [long, short],
+    }
+    const answer = {
+      pairKey: candidate.pairKey,
+      duplicate: true,
+      confidence: 0.99,
+      keepEntryId: long.itemId,
+      hideEntryId: short.itemId,
+      reason: "完整报道覆盖简版并补充路线限制。",
+      factComparison: {
+        verdict: "first_contains_second" as const,
+        onlyInFirst: [extra],
+        onlyInSecond: [],
+      },
+    }
+    const normalize = (result: typeof answer) =>
+      normalizeSemanticDuplicateOutput([candidate], { results: [result] })[0]
+    expect(normalize(answer)).toMatchObject({
+      duplicate: true,
+      status: "decided",
+      keepEntryId: long.itemId,
+      hideEntryId: short.itemId,
+    })
+    // 即使只提供一个反向 ID，也不能擅自采用另一个方向。
+    for (const ids of [
+      { keepEntryId: short.itemId, hideEntryId: null },
+      { keepEntryId: null, hideEntryId: long.itemId },
+      { keepEntryId: short.itemId, hideEntryId: long.itemId },
+    ])
+      expect(
+        normalizeSemanticDuplicateOutput([candidate], { results: [{ ...answer, ...ids }] })[0],
+      ).toMatchObject({
+        duplicate: false,
+        status: "invalid_result",
+        keepEntryId: null,
+        hideEntryId: null,
+      })
+    const wrongSide = normalizeSemanticDuplicateOutput([candidate], {
+      results: [
+        {
+          ...answer,
+          keepEntryId: short.itemId,
+          hideEntryId: long.itemId,
+          factComparison: {
+            verdict: "second_contains_first",
+            onlyInFirst: [],
+            onlyInSecond: [extra],
+          },
+        },
+      ],
+    })[0]
+    expect(wrongSide).toMatchObject({
+      duplicate: false,
+      status: "invalid_result",
+      keepEntryId: null,
+      hideEntryId: null,
+      reason: expect.stringContaining("独有引文只出现在另一篇正文"),
+    })
+    // 实体原文只在第二篇时，即使 ID 均为空，也不能把独有证据归给第一篇。
+    const wrongSideWithoutIds = normalizeSemanticDuplicateOutput(
+      [{ ...candidate, entries: [short, long] }],
+      {
+        results: [
+          {
+            ...answer,
+            keepEntryId: null,
+            hideEntryId: null,
+            factComparison: { ...answer.factComparison, onlyInFirst: ["LayerZero Labs"] },
+          },
+        ],
+      },
+    )[0]
+    expect(wrongSideWithoutIds).toMatchObject({
+      duplicate: false,
+      status: "invalid_result",
+      keepEntryId: null,
+      hideEntryId: null,
+      reason: expect.stringContaining("独有引文只出现在另一篇正文"),
+    })
+    expect(
+      normalize({
+        ...answer,
+        factComparison: { ...answer.factComparison, onlyInFirst: ["Cyber L2 双向桥接尚未重启。"] },
+      }),
+    ).toMatchObject({ duplicate: true, keepEntryId: long.itemId, hideEntryId: short.itemId })
   })
 
   it("结构化输出必须包含逐侧事实比较，不能只提交重复布尔值", () => {
@@ -923,8 +1095,8 @@ it.each(["equivalent", "first_contains_second", "second_contains_first"] as cons
           pairKey: candidate.pairKey,
           duplicate: true,
           confidence: 0.99,
-          keepEntryId: "B",
-          hideEntryId: "A",
+          keepEntryId: verdict === "first_contains_second" ? "A" : "B",
+          hideEntryId: verdict === "first_contains_second" ? "B" : "A",
           reason: "正文覆盖核验",
           factComparison: {
             verdict,

@@ -153,7 +153,7 @@ export type DedupeDecisionView = {
 const inputKey = (sourceKey: string, itemId: string) => `${sourceKey}\u0000${itemId}`
 
 // 仅有附件数量或获取失败不能证明信息完整；缺失的媒体和引用也属于未核验事实。
-function incompleteDedupeContext(entry: SourceEntry) {
+export function incompleteDedupeContext(entry: SourceEntry) {
   return (
     ((entry.imageCount ?? 0) > 0 && entry.context?.images !== "complete") ||
     (entry.mediaLength ?? 0) > (entry.imageCount ?? 0) ||

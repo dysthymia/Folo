@@ -7,6 +7,7 @@ import { compileInstructions, matchConditions } from "@follow/information-core"
 
 import type { AutomationStore, ProcessingInput } from "./automation-store"
 import { contentIdentity } from "./content-identity"
+import type { ContentStoryPublicationStore } from "./content-story-publications"
 import type { Source, SourceEntry } from "./folo"
 import type {
   GeneratedFeedQuery,
@@ -20,6 +21,7 @@ import {
   GeneratedFeedStore,
   matchesGeneratedItem,
 } from "./generated-feeds"
+import { readRevision } from "./processing-cache-revision"
 import { processingRuleInput } from "./processing-context"
 import type { ProcessingDecision, PublishedDecision } from "./processing-decision"
 import type { ProcessingDedupeStore } from "./processing-dedupe"
@@ -308,6 +310,7 @@ export class ProcessingReadingStore {
       "sourceKeys" | "historySince"
     > | null,
     private readonly contextStore?: Pick<Store, "sourceSync" | "sources" | "subscriptionTags">,
+    private readonly publications?: ContentStoryPublicationStore,
   ) {
     db.exec(`
       CREATE INDEX IF NOT EXISTS processing_dedupe_decisions_keep_seq
@@ -389,6 +392,7 @@ export class ProcessingReadingStore {
       stories,
       (query) => this.generatedProjection(query),
       (item) => this.generatedLiveState(item),
+      publications,
     )
     // 早期快照表没有 pending 占位状态；迁移只追加列，不修改已固定成员。
     const columns = new Set(
@@ -406,6 +410,53 @@ export class ProcessingReadingStore {
     return { feeds: [generatedEventsFeed] }
   }
 
+  // 新发布投影只读轻量索引；原文覆盖依据成功修订，不能按同标签直接隐藏。
+  contentStoryPublications(query: GeneratedFeedScope) {
+    this.requireOwner()
+    const sources = new Map(
+      this.contextStore?.sources().map((source) => [source.key, source]) ?? [],
+    )
+    const scoped = (key: string) => {
+      const source = sources.get(key)
+      if (query.sourceKeys && !query.sourceKeys.includes(key)) return false
+      if (
+        query.category &&
+        (!source ||
+          source.category !== query.category.name ||
+          (query.category.view !== "all" && source.view !== query.category.view))
+      )
+        return false
+      if (
+        !query.sourceKeys &&
+        !query.category &&
+        typeof query.view === "number" &&
+        source?.view !== query.view
+      )
+        return false
+      return this.sourceAvailable(key)
+    }
+    const available = (this.publications?.publishedItems() ?? []).filter((item) =>
+      item.sourceKeys.some(scoped),
+    )
+    // 私人读态过滤不能让读过综述的原文重新挤满未读列表。
+    const coveredStories = new Set(
+      available
+        .filter((item) =>
+          matchesGeneratedItem(item, { ...query, unreadOnly: false, collectedOnly: false }),
+        )
+        .map((item) => item.storyId),
+    )
+    return {
+      items: available.filter(
+        (item) =>
+          matchesGeneratedItem(item, query) && (query.mode !== "collections" || item.collected),
+      ),
+      coverage: (this.publications?.coverage() ?? []).filter(
+        (item) => coveredStories.has(item.storyId) && scoped(item.sourceKey),
+      ),
+    }
+  }
+
   // 私人生成源统计直接读取当前安全投影，不创建阅读快照或把虚拟来源交给官方 API。
   generatedStats() {
     const owner = this.requireOwner()
@@ -417,12 +468,7 @@ export class ProcessingReadingStore {
       if (row) {
         if (Date.now() - Date.parse(String(row.built_at)) >= GENERATED_STATS_TTL_MS)
           this.scheduleProjectionRefresh()
-        return JSON.parse(String(row.body)) as {
-          feedId: string
-          total: number
-          unread: number
-          collected: number
-        }
+        return this.withContentStoryStats(JSON.parse(String(row.body)))
       }
     }
     return this.rebuildGeneratedStats()
@@ -431,7 +477,7 @@ export class ProcessingReadingStore {
   /** 重建生成源角标统计；由 CLI 与首次读取调用。 */
   rebuildGeneratedStats() {
     const owner = this.requireOwner()
-    const projection = this.generatedProjection({
+    const projection = this.computeGeneratedProjection({
       mode: "stories",
       unreadOnly: false,
       collectedOnly: false,
@@ -445,7 +491,26 @@ export class ProcessingReadingStore {
     this.db
       .prepare("INSERT OR REPLACE INTO processing_generated_stats VALUES(?,?,?)")
       .run(owner, JSON.stringify(stats), new Date().toISOString())
-    return stats
+    return this.withContentStoryStats(stats)
+  }
+
+  private withContentStoryStats(stats: {
+    feedId: string
+    total: number
+    unread: number
+    collected: number
+  }) {
+    const items = this.contentStoryPublications({
+      mode: "stories",
+      unreadOnly: false,
+      collectedOnly: false,
+    }).items
+    return {
+      ...stats,
+      total: stats.total + items.length,
+      unread: stats.unread + items.filter((item) => !item.read).length,
+      collected: stats.collected + items.filter((item) => item.collected).length,
+    }
   }
 
   generatedPage(query: GeneratedFeedQuery) {
@@ -589,6 +654,17 @@ export class ProcessingReadingStore {
   // 快照资格只受显式纠错或来源撤回影响；后台模型新决定不能改变已经固定的行。
   private generatedLiveState(item: GeneratedReaderItem) {
     if (item.kind === "story") {
+      if (item.storyId.startsWith("cts_")) {
+        // 冻结列表也须尊重当前规则；历史正文可直链读取，但范围外不能继续占列表。
+        const digest = this.publications?.isPublishedAllowed(item.storyId, item.revision)
+        const state = this.publications?.readerState(item.storyId)
+        return {
+          allowed: Boolean(digest && item.sourceKeys.some((key) => this.sourceAvailable(key))),
+          restored: false,
+          read: (state?.readRevision ?? 0) >= item.revision,
+          collected: state?.collected ?? false,
+        }
+      }
       const revision = this.stories.currentSnapshot(item.storyId)
       const frozen = this.stories.revision(item.storyId, item.revision)
       return {
@@ -653,23 +729,34 @@ export class ProcessingReadingStore {
 
   // 原文与 Story 在同一个范围内排序、过滤和折叠，不在浏览器拼接两个分页结果。
   private generatedProjection(query: GeneratedFeedScope): GeneratedReaderProjection {
-    const version = JSON.stringify([
-      this.requireOwner(),
-      this.db.prepare("SELECT total_changes() AS count").get()?.count,
-      this.db.prepare("PRAGMA data_version").get()?.data_version,
-    ])
+    const version = readRevision(this.db, this.requireOwner())
     const key = JSON.stringify(query)
     const cached = this.generatedProjections
-    if (!this.db.isTransaction && cached?.version === version && cached.pages.has(key))
-      return cached.pages.get(key)!
-    const projection = this.computeGeneratedProjection(query)
-    // 事务内不复用；本连接写入、外部写入和账号变化均立即使旧投影失效。
-    if (!this.db.isTransaction) {
-      const pages = cached?.version === version ? cached.pages : new Map()
-      if (pages.size >= 8) pages.delete(pages.keys().next().value!)
-      pages.set(key, projection)
-      this.generatedProjections = { version, pages }
+    let legacy =
+      !this.db.isTransaction && cached?.version === version ? cached.pages.get(key) : undefined
+    if (!legacy) {
+      legacy = this.computeGeneratedProjection(query)
+      // 只缓存旧引擎投影；新综述按自己的修订轻量合并，付费后台更新不会重扫旧库。
+      if (!this.db.isTransaction) {
+        const pages = cached?.version === version ? cached.pages : new Map()
+        if (pages.size >= 8) pages.delete(pages.keys().next().value!)
+        pages.set(key, legacy)
+        this.generatedProjections = { version, pages }
+      }
     }
+    const published = this.contentStoryPublications(query).items
+    // 冻结前排序两个完整库存；同一时间使用稳定的 ID 正序，不随时间方向翻转。
+    const timeDirection = query.sortOrder === "asc" ? 1 : -1
+    const timestamp = (item: GeneratedReaderItem) =>
+      Date.parse((query.mode === "collections" ? item.collectedAt : null) ?? item.publishedAt)
+    const compare = (a: GeneratedReaderItem, b: GeneratedReaderItem) =>
+      timeDirection * (timestamp(a) - timestamp(b)) || a.id.localeCompare(b.id)
+    const projection = {
+      ...legacy,
+      items: [...legacy.items, ...published].sort(compare),
+      reservoir: [...(legacy.reservoir ?? legacy.items), ...published].sort(compare),
+    }
+
     return projection
   }
 

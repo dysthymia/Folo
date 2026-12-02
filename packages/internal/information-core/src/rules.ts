@@ -132,6 +132,8 @@ export const actionSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("ai_classify"),
+      // 只有显式标记才进入内容标签引擎，旧动作继续按原协议执行。
+      engine: z.literal("content").optional(),
       // 上限随稳定标签清单扩展，每个标签只能申请一次。
       tagIds: z
         .array(semanticTagIdSchema)
@@ -153,6 +155,8 @@ export const actionSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("ai_aggregate"),
+      // 只有显式标记才进入内容标签引擎，旧动作继续按原协议执行。
+      engine: z.literal("content").optional(),
       createPrompt: z.string().min(1).max(30000),
       updatePrompt: z.string().max(30000),
       scope: conditionSetSchema,
@@ -166,6 +170,8 @@ export const actionSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("ai_dedupe"),
+      // 只有显式标记才进入内容标签引擎，旧动作继续按原协议执行。
+      engine: z.literal("content").optional(),
       // 判重标准是固定的保守分类器，用户只决定参与范围，不撰写 Prompt。
       scope: conditionSetSchema,
     })
@@ -463,7 +469,7 @@ export const ruleRequiresSemantics = (rule: Pick<AutomationRule, "when" | "actio
 export function requiredSemanticTagIds(ruleSet: RuleSet, input?: RuleInput): SemanticTagId[] {
   const ids = new Set<SemanticTagId>()
   const presemanticInput = input ? { ...input, entry_tag: null } : undefined
-  for (const rule of ruleSet.rules) {
+  for (const rule of legacyProcessingRules(ruleSet).rules) {
     if (
       !rule.enabled ||
       (presemanticInput && matchConditions(rule.when, presemanticInput).state === "no_match")
@@ -488,8 +494,21 @@ export function visibleLength(text: string | null | undefined, complete: boolean
   return [...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(visible)].length
 }
 
+// 新标签引擎拥有独立执行器，不能再次编译成旧语义分类、去重或聚合请求。
+export function legacyProcessingRules(ruleSet: RuleSet): RuleSet {
+  return {
+    ...ruleSet,
+    rules: ruleSet.rules.flatMap((rule) => {
+      const actions = rule.actions.filter(
+        (action) => !("engine" in action && action.engine === "content"),
+      )
+      return actions.length ? [{ ...rule, actions }] : []
+    }),
+  }
+}
+
 export function compileInstructions(ruleSet: RuleSet, input: RuleInput) {
-  const parsed = ruleSetSchema.parse(ruleSet)
+  const parsed = legacyProcessingRules(ruleSetSchema.parse(ruleSet))
   const matched: AutomationRule[] = []
   const pending: AutomationRule[] = []
   const matches = parsed.rules

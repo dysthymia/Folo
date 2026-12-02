@@ -271,6 +271,20 @@ describe("FoloReader", () => {
     expect(detail.context?.images).toBeUndefined()
   })
 
+  it("只用官方逐条已读接口提交明确的邮箱条目，不写整订阅读态", async () => {
+    const { reader, fetch } = mockReader([{ body: { code: 0, lastSyncId: 123 } }])
+    const signal = new AbortController().signal
+    await expect(reader.markEntriesRead(["101", "102"], true, signal)).resolves.toBeUndefined()
+    const [url, init] = fetch.mock.calls[0]!
+    expect(url).toBe(`${apiUrl}/reads`)
+    expect(init?.method).toBe("POST")
+    expect(JSON.parse(String(init?.body))).toEqual({ entryIds: ["101", "102"], isInbox: true })
+    await expect(reader.markEntriesRead(["generated:123"], false, signal)).rejects.toMatchObject({
+      code: "invalid-input",
+    })
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
   it("验证身份并只返回 ownerId 与有效期", async () => {
     const { reader, fetch } = mockReader([
       {
@@ -332,7 +346,7 @@ describe("FoloReader", () => {
     await expect(reader.session()).rejects.toMatchObject({ code: "invalid-response" })
   })
 
-  it("读取三类订阅且剥离邮箱 secret 与用户字段", async () => {
+  it("读取三类订阅，保留时间线隐藏状态并剥离邮箱 secret 与用户字段", async () => {
     const { reader, fetch } = mockReader([
       {
         body: {
@@ -348,6 +362,7 @@ describe("FoloReader", () => {
               },
               view: 0,
               category: "研究",
+              hideFromTimeline: true,
             },
             { listId: "l1", lists: { id: "l1", title: "List" }, view: 1, title: "自定义" },
             {
@@ -369,6 +384,7 @@ describe("FoloReader", () => {
         title: "Feed",
         view: 0,
         category: "研究",
+        hideFromTimeline: true,
         siteUrl: "https://feed.example.test",
         feedUrl: "https://feed.example.test/rss.xml",
         platform: null,
@@ -380,6 +396,7 @@ describe("FoloReader", () => {
         title: "List",
         view: 1,
         category: null,
+        hideFromTimeline: false,
         siteUrl: null,
         feedUrl: null,
         platform: null,
@@ -391,6 +408,7 @@ describe("FoloReader", () => {
         title: "Inbox",
         view: 0,
         category: null,
+        hideFromTimeline: false,
         siteUrl: null,
         feedUrl: null,
         platform: null,
@@ -491,6 +509,33 @@ describe("FoloReader", () => {
       collected: true,
       mediaLength: 0,
       attachmentsDuration: 0,
+    })
+  })
+
+  it("预取多来源未读从官方正序分页，保留原始来源身份", async () => {
+    const other = { ...source, id: "f2", key: "feed/f2" }
+    const { reader, fetch } = mockReader([
+      {
+        body: {
+          code: 0,
+          data: [{ ...row("101"), read: false, feeds: { id: "f2", type: "feed" } }],
+        },
+      },
+    ])
+    const cursor = "2026-09-01T09:00:00.000Z"
+    const result = await reader.unreadPage([source, other], {
+      cursor,
+      limit: 40,
+      signal: new AbortController().signal,
+    })
+    expect(result[0]).toMatchObject({ id: "101", sourceKey: other.key, read: false })
+    expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({
+      read: false,
+      limit: 40,
+      sortOrder: "asc",
+      publishedBefore: cursor,
+      feedIdList: ["f1", "f2"],
+      view: 0,
     })
   })
 

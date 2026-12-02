@@ -14,6 +14,7 @@ import { automationApi } from "./automation-api"
 import { AutomationError } from "./automation-store"
 import type { FoloChat } from "./chat"
 import { ChatInputError } from "./chat"
+import { contentTagRefsSchema } from "./content-tags"
 import { ExportStoreError } from "./export-store"
 import { ExternalApiError } from "./external-api"
 import { ExternalConfigError } from "./external-config"
@@ -195,6 +196,35 @@ export function createInformationServer(
                 : await readJson(request, 1024 * 1024)
           // 外接服务复用同一登录与同源校验，只有对应的显式操作才触发网络请求。
           const path = url.pathname.slice("/information/v1".length)
+          // GET 查询参数只传给对应的只读入口，恢复原文仍走正常写入认证。
+          if (
+            method === "GET" &&
+            (path === "/processing/content-stories/publications" ||
+              /^\/processing\/content-stories\/cts_[a-f0-9]+$/.test(path))
+          ) {
+            const input = path.endsWith("/publications")
+              ? JSON.parse(url.searchParams.get("query") ?? "{}")
+              : {
+                  revision: url.searchParams.has("revision")
+                    ? Number(url.searchParams.get("revision"))
+                    : undefined,
+                }
+            return json(response, 200, automationApi(store, method, path, input))
+          }
+          if (path === "/processing/content-stories" && method === "GET") {
+            // 批量状态读取不排队、不触发模型；综述只由独立后台通道自动推进。
+            const refs = contentTagRefsSchema.parse(
+              JSON.parse(url.searchParams.get("entries") ?? "[]"),
+            )
+            return json(response, 200, { entries: store.contentStories.query(refs) })
+          }
+          if (path === "/processing/content-tags" && method === "GET") {
+            // 只读票据只能查状态，排队调用模型的POST仍要求正常登录认证。
+            const refs = contentTagRefsSchema.parse(
+              JSON.parse(url.searchParams.get("entries") ?? "[]"),
+            )
+            return json(response, 200, { entries: store.contentTags.query(refs) })
+          }
           // 收藏的本地分页直接读缓存，不能借由原生同步处理器偷偷触发官方抓取。
           if (localRead && path === "/processing/generated-feed/items")
             return json(response, 200, automationApi(store, method, path, body))
