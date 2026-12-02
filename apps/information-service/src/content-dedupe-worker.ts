@@ -1,9 +1,11 @@
 import type { AIConfigStore } from "./ai-config"
+import type { runCodexJson } from "./codex"
 import type { ContentDedupeItem, ContentDedupePair } from "./content-dedupe"
 import {
   contentDedupeEvidence as evidence,
   contentDedupeNeedsFullText,
 } from "./content-dedupe-evidence"
+import { ContentModelDeferred } from "./content-model-backoff"
 import type { FoloReader, Source, SourceEntry } from "./folo"
 import { inspectMaterialContext, missingMaterialContext } from "./material-context"
 import type {
@@ -66,11 +68,15 @@ export async function runContentDedupeWorker(options: {
   reader: () => Promise<FoloReader>
   runtimeDir: string
   signal: AbortSignal
+  canStart?: () => boolean
+  execute?: typeof runCodexJson
   evaluate?: typeof evaluateSemanticDuplicateCandidates
 }) {
   const { store, signal } = options
   if (signal.aborted) return null
   store.contentDedupe.plan()
+  // 暂停模型期间仍更新本地候选索引，保留尚未提交的比较。
+  if (options.canStart?.() === false) return null
   const pairs = store.contentDedupe.claim()
   if (!pairs.length) return null
   const hydrated = new Map<number, ContentDedupeItem>()
@@ -200,28 +206,69 @@ export async function runContentDedupeWorker(options: {
       const currentPaid = paid.filter((_, index) => allowed[index])
       if (!currentPaid.length) return { processed: pairs.length, modelPairs: 0 }
       modelPairs = currentPaid.length
-      const response = await (options.evaluate ?? evaluateSemanticDuplicateCandidates)({
-        candidates: currentPaid,
+      const evaluate = options.evaluate ?? evaluateSemanticDuplicateCandidates
+      const evaluationOptions = {
         requireAllResults: true,
-        // 只要求模型返回覆盖篇 ID，程序统一推导保留和隐藏方向。
-        factIdentity: "entry-id",
+        factIdentity: "entry-id" as const,
         concurrencyLimit: 5,
         aiConfig: config,
         runtimeDir: options.runtimeDir,
         signal,
         qianwen: execution,
-      })
-      for (const pair of paidPairs) {
-        const matches = response.evaluations.filter((result) => result.pairKey === pair.key)
-        store.contentDedupe.finish(
-          pair,
-          matches.length === 1 ? contentDedupeReadingPolicy(pair, matches[0]!) : null,
-        )
+        execute: options.execute,
+      }
+      const response = await evaluate({ ...evaluationOptions, candidates: currentPaid })
+      const review: Array<{
+        pair: ContentDedupePair
+        candidate: SemanticDuplicateCandidate
+        initial: SemanticDuplicateEvaluation
+      }> = []
+      const resultFor = (pair: ContentDedupePair, evaluations: SemanticDuplicateEvaluation[]) => {
+        const matches = evaluations.filter((result) => result.pairKey === pair.key)
+        return matches.length === 1 ? contentDedupeReadingPolicy(pair, matches[0]!) : null
+      }
+      for (const [index, pair] of paidPairs.entries()) {
+        if (!allowed[index]) continue
+        const result = resultFor(pair, response.evaluations)
+        if (result?.status === "invalid_result" && result.reviewableConflict) {
+          review.push({ pair, candidate: paid[index]!, initial: result })
+        } else {
+          store.contentDedupe.finish(pair, result)
+        }
       }
       store.contentDedupe.recordRun(currentPaid.length, "completed", response)
+      // 只补判身份或证据冲突的候选，复用已获取正文，补判仍冲突时按无效结论保存。
+      const reviewing = review.filter((job) => {
+        if (!signal.aborted && store.contentDedupe.permitted(job.pair)) return true
+        store.contentDedupe.finish(job.pair, job.initial)
+        return false
+      })
+      if (reviewing.length) {
+        modelPairs += reviewing.length
+        try {
+          const reviewed = await evaluate({
+            ...evaluationOptions,
+            candidates: reviewing.map((job) => job.candidate),
+            review: true,
+          })
+          for (const job of reviewing) {
+            const result = resultFor(job.pair, reviewed.evaluations)
+            store.contentDedupe.finish(job.pair, result ?? job.initial)
+          }
+          store.contentDedupe.recordRun(reviewing.length, "completed", reviewed)
+        } catch (error) {
+          for (const job of reviewing) store.contentDedupe.finish(job.pair, job.initial)
+          if (!(error instanceof ContentModelDeferred))
+            store.contentDedupe.recordRun(reviewing.length, "failed")
+        }
+      }
     }
     return { processed: pairs.length, modelPairs }
-  } catch {
+  } catch (error) {
+    if (error instanceof ContentModelDeferred) {
+      for (const pair of pairs) store.contentDedupe.defer(pair)
+      return { processed: 0, deferred: pairs.length }
+    }
     for (const pair of pairs) store.contentDedupe.finish(pair, null)
     store.contentDedupe.recordRun(pairs.length, "failed")
     return { processed: 0, failed: pairs.length }

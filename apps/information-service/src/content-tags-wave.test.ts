@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { AIConfigStore } from "./ai-config"
 import type { CodexJsonOptions } from "./codex"
+import { ContentModelDeferred } from "./content-model-backoff"
 import type { ContentTagEntry } from "./content-tags"
 import { ContentTagStore } from "./content-tags"
 import type { ContentTagReviewLabel } from "./content-tags-worker"
@@ -74,6 +75,28 @@ afterEach(() => {
 })
 
 describe("五批标签波次", () => {
+  it("退避拒绝的未发送任务保留原入队时间和待处理状态", async () => {
+    const { tags, entries, db, aiConfig } = setup(9)
+    const before = db
+      .prepare("SELECT item_id,updated_at FROM content_tag_items ORDER BY item_id")
+      .all()
+    const report = await runContentTagWorker({
+      tags,
+      aiConfig,
+      runtimeDir: "/tmp/unused-folo-backoff",
+      signal: new AbortController().signal,
+      execute: async () => {
+        throw new ContentModelDeferred()
+      },
+    })
+    expect(report).toEqual({ processed: 0, failed: 0, deferred: 9 })
+    expect(tags.query(entries).map(({ status }) => status)).toEqual(entries.map(() => "pending"))
+    expect(
+      db.prepare("SELECT item_id,updated_at FROM content_tag_items ORDER BY item_id").all(),
+    ).toEqual(before)
+    expect(db.prepare("SELECT count(*) AS n FROM content_tag_runs").get()?.n).toBe(0)
+  })
+
   it("生成与跨批整理都按指标命名快讯，保持ETF和交易所口径分开", () => {
     // 两个阶段都保留快讯指标命名例外，避免跨批整理撤销初次生成的短标签。
     for (const prompt of [contentTagsPrompt([], []), contentTagReconciliationPrompt([], [], [])]) {

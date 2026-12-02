@@ -2,6 +2,7 @@ import { z } from "zod"
 
 import type { AIConfigStore } from "./ai-config"
 import { runCodexJson } from "./codex"
+import { ContentModelDeferred } from "./content-model-backoff"
 import type { ContentTag, ContentTagJob, ContentTagStore } from "./content-tags"
 import { CONTENT_TAG_WAVE_BATCHES } from "./content-tags"
 import { sourceText } from "./service"
@@ -124,6 +125,7 @@ export async function runContentTagWorker(options: {
   let staged: StagedItem[] = jobs.map((job) => ({ job, labels: null }))
   let generationStarted = false
   const batchPhases = new Map<ContentTagJob[], TagPhase>()
+  const deferred = new Set<ContentTagJob>()
   let calibration: TagPhase | undefined
   try {
     const config = await options.aiConfig.read()
@@ -181,7 +183,11 @@ export async function runContentTagWorker(options: {
               response,
             )
             return items
-          } catch {
+          } catch (error) {
+            if (error instanceof ContentModelDeferred) {
+              for (const job of batch) deferred.add(job)
+              return batch.map((job) => ({ job, labels: null }))
+            }
             if (!batchPhases.has(batch))
               batchPhases.set(batch, { submittedAt, returnedAt: Date.now() })
             options.tags.recordRun(batch[0]!.owner, batch.length, "failed")
@@ -274,10 +280,12 @@ export async function runContentTagWorker(options: {
             response,
           )
         }
-      } catch {
-        calibration ??= { submittedAt, returnedAt: Date.now() }
-        // 保留五批已付费输出，精确同名交由存储层统一；不伪称语义审阅成功或重发生成。
-        options.tags.recordRun(jobs[0]!.owner, reviewedCount, "reconciliation_failed")
+      } catch (error) {
+        // 保留已付费输出，精确同名交给存储层统一；只统计实际提交后的校准失败。
+        if (!(error instanceof ContentModelDeferred)) {
+          calibration ??= { submittedAt, returnedAt: Date.now() }
+          options.tags.recordRun(jobs[0]!.owner, reviewedCount, "reconciliation_failed")
+        }
       }
     }
   } catch {
@@ -292,7 +300,8 @@ export async function runContentTagWorker(options: {
       )
     }
   }
-  options.tags.finishWave(staged)
+  for (const job of deferred) options.tags.defer(job)
+  options.tags.finishWave(staged.filter(({ job }) => !deferred.has(job)))
   // 仅记录处理时间和条目身份，正文、提示词和模型输出不进入时效日志。
   options.reportTiming?.({
     batches: [...batchPhases].map(([batch, phase]) => ({
@@ -308,7 +317,11 @@ export async function runContentTagWorker(options: {
     publishedAt: Date.now(),
   })
   const processed = staged.filter((item) => item.labels?.length).length
-  return { processed, failed: jobs.length - processed }
+  return {
+    processed,
+    failed: jobs.length - processed - deferred.size,
+    ...(deferred.size ? { deferred: deferred.size } : {}),
+  }
 }
 
 // 生成和跨批整理共用指标快讯命名口径，避免后一步又把来源和统计数字写回标签。

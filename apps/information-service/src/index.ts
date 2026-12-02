@@ -10,6 +10,7 @@ import { aiReasoningEffort } from "./ai-reasoning"
 import { FoloChat } from "./chat"
 import { runContentDedupeWorker } from "./content-dedupe-worker"
 import { xPostId } from "./content-identity"
+import { ContentModelBackoff } from "./content-model-backoff"
 import { runContentStoryWorker } from "./content-stories-worker"
 import { runContentTagWorker } from "./content-tags-worker"
 import { ContentUnreadPrefetch } from "./content-unread-prefetch"
@@ -237,6 +238,9 @@ async function main() {
         const unreadPrefetch = new ContentUnreadPrefetch(store, reader, (timing) =>
           print({ unreadPrefetchTiming: timing }),
         )
+        const modelBackoff = new ContentModelBackoff((status, delayMs) =>
+          print({ contentModelBackoff: { at: new Date().toISOString(), status, delayMs } }),
+        )
         let contentTagWaveRunning = false
         let nextRuleSourceRefresh = 0
         let ruleSourcesReady = false
@@ -308,11 +312,13 @@ async function main() {
                 if (!ruleSourcesReady) return
                 const prefetched = await unreadPrefetch.run(signal)
                 if (prefetched) print({ oldestUnreadPrefetch: prefetched })
+                if (!modelBackoff.canStart()) return
                 const result = await runContentTagWorker({
                   tags: store.contentTags,
                   aiConfig,
                   runtimeDir: join(dataDir, "runtime"),
                   signal,
+                  execute: modelBackoff.execute,
                   reportTiming: (timing) => print({ contentTagTiming: timing }),
                 })
                 if (result) print({ contentTags: result })
@@ -328,6 +334,8 @@ async function main() {
                 reader,
                 runtimeDir: join(dataDir, "runtime"),
                 signal,
+                canStart: () => modelBackoff.canStart(),
+                execute: modelBackoff.execute,
               })
               if (result) print({ contentDedupe: result })
             },
@@ -355,13 +363,15 @@ async function main() {
             },
             async (signal) => {
               // 五批标签尚未统一发布时先等待，避免对不完整材料集付费生成旧综述。
-              if (!ruleSourcesReady || contentTagWaveRunning) return
+              if (!ruleSourcesReady || contentTagWaveRunning || !modelBackoff.canStart()) return
               const result = await runContentStoryWorker({
                 store,
                 aiConfig,
                 reader,
                 runtimeDir: join(dataDir, "runtime"),
                 signal,
+                canStart: () => modelBackoff.canStart(),
+                execute: modelBackoff.execute,
                 plan: false,
                 reportTiming: (timing) => print({ contentStoryTiming: timing }),
               })

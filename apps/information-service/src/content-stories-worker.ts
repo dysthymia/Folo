@@ -74,6 +74,7 @@ export async function runContentStoryWorker(options: {
   runtimeDir: string
   signal: AbortSignal
   execute?: typeof runCodexJson
+  canStart?: () => boolean
   plan?: false
   reportTiming?: (event: {
     id: string
@@ -143,7 +144,8 @@ export async function runContentStoryWorker(options: {
       qianwen: execution,
     }
     // 配置读取也是异步操作，最后一次核验紧邻真正模型发送。
-    if (!stories.beginWrite(prepared)) {
+    // 退避时先归还尚未发送的工作，不能占用同一材料签名。
+    if (options.canStart?.() === false || !stories.beginWrite(prepared)) {
       stories.deferUnsent(prepared)
       return { processed: 0, deferred: 1, modelCalls: 0 }
     }
@@ -163,7 +165,13 @@ export async function runContentStoryWorker(options: {
       const audit = checkContentStoryFacts(checked.data, prepared.materials)
       const room = 18 - result.sentences.length
       // 漏写才补一次。补写只追加有出处的句子，沿用原有事实清单和候选范围。
-      if (audit?.missing.length && room > 0 && !signal.aborted && stories.permitted(prepared)) {
+      if (
+        audit?.missing.length &&
+        room > 0 &&
+        !signal.aborted &&
+        options.canStart?.() !== false &&
+        stories.permitted(prepared)
+      ) {
         const excerpts = new Map(
           prepared.materials.map(({ item, spans }) => [item.entry.id, spans]),
         )

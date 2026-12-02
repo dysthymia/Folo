@@ -549,6 +549,23 @@ export class ContentTagStore {
     return jobs
   }
 
+  // 退避拒绝的是尚未发送的批次，归还领取资格并保留原来排队时间。
+  defer(job: ContentTagJob) {
+    if (this.ownerId() !== job.owner) return
+    this.db
+      .prepare(
+        "UPDATE content_tag_items SET status='pending',attempt=NULL,updated_at=? WHERE owner_id=? AND source_key=? AND item_id=? AND fingerprint=? AND status='running' AND attempt=?",
+      )
+      .run(
+        job.queuedAt ?? Date.now(),
+        job.owner,
+        job.entry.sourceKey,
+        job.entry.id,
+        job.fingerprint,
+        job.attempt,
+      )
+  }
+
   private setMembers(owner: string, entry: ContentTagEntry, labels: readonly ContentTag[]) {
     this.db
       .prepare("DELETE FROM content_tag_members WHERE owner_id=? AND source_key=? AND item_id=?")
