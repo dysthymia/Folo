@@ -88,6 +88,8 @@ export interface CodexJsonOptions<T> {
   model: string
   reasoningEffort?: ReasoningEffort
   runtimeDir: string
+  // 仅显式后台引擎共享槽位；省略时继续独占同一 runtime。
+  concurrencyLimit?: number
   timeoutMs?: number
   signal?: AbortSignal
   command?: string
@@ -423,8 +425,11 @@ export async function runCodexJson<T>(options: CodexJsonOptions<T>) {
   const queuedAt = Date.now()
   const requestId = randomUUID()
   try {
-    return await runSerialized(options.runtimeDir, options.signal, () =>
-      runCodexJsonUnlocked(options, queuedAt, requestId),
+    return await runSerialized(
+      options.runtimeDir,
+      options.signal,
+      () => runCodexJsonUnlocked(options, queuedAt, requestId),
+      options.concurrencyLimit,
     )
   } catch (error) {
     if (error instanceof CodexExecutionQueueError) throw new CodexRunError("ABORTED")

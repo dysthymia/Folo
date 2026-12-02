@@ -7,6 +7,91 @@ import { describe, expect, it, vi } from "vitest"
 import { runWorkerLoop, serviceRoles, workerReleaseChanged } from "./worker-lifecycle"
 
 describe("independent web and worker lifecycle", () => {
+  it("慢综述不阻塞标签通道，发布切换会等待所有在途通道提交", async () => {
+    let changed = false
+    let finishStory!: () => void
+    let labels = 0
+    const story = vi.fn(async () => {
+      await new Promise<void>((resolve) => {
+        finishStory = resolve
+      })
+    })
+    const loop = runWorkerLoop({
+      signal: new AbortController().signal,
+      recover: () => {},
+      runJob: async () => {},
+      runProcessing: async () => {},
+      shouldReload: () => changed,
+      idleMs: 0,
+      lanes: [
+        async () => {
+          labels++
+          if (labels === 3) changed = true
+        },
+        story,
+      ],
+    })
+    await vi.waitFor(() => expect(labels).toBe(3))
+    expect(story).toHaveBeenCalledOnce()
+    let stopped = false
+    void loop.then(() => {
+      stopped = true
+    })
+    await Promise.resolve()
+    expect(stopped).toBe(false)
+    finishStory()
+    await loop
+    expect(stopped).toBe(true)
+  })
+
+  it("单通道失败不会遗留领取循环，也不会取消其他已开始调用", async () => {
+    let finish!: () => void
+    const running = vi.fn(async (signal: AbortSignal) => {
+      await new Promise<void>((resolve) => {
+        finish = resolve
+      })
+      expect(signal.aborted).toBe(false)
+    })
+    const failure = new Error("lane failed")
+    const loop = runWorkerLoop({
+      signal: new AbortController().signal,
+      recover: () => {},
+      runJob: async () => {},
+      runProcessing: async () => {},
+      shouldReload: () => false,
+      idleMs: 0,
+      lanes: [
+        running,
+        async () => {
+          throw failure
+        },
+      ],
+    })
+    const rejection = expect(loop).rejects.toBe(failure)
+    await vi.waitFor(() => expect(running).toHaveBeenCalledOnce())
+    finish()
+    await rejection
+  })
+
+  it("单次命令按标签、去重、综述的依赖顺序各执行一次", async () => {
+    const order: string[] = []
+    await runWorkerLoop({
+      signal: new AbortController().signal,
+      recover: () => {},
+      runJob: async () => {
+        order.push("job")
+      },
+      runProcessing: async () => {
+        order.push("legacy")
+      },
+      shouldReload: () => false,
+      once: true,
+      lanes: ["tags", "dedupe", "stories"].map((name) => async () => {
+        order.push(name)
+      }),
+    })
+    expect(order).toEqual(["job", "legacy", "tags", "dedupe", "stories"])
+  })
   it("keeps queue recovery and execution out of the web role", () => {
     expect(serviceRoles("serve-web")).toEqual({ web: true, worker: false, once: false })
     expect(serviceRoles("worker")).toEqual({ web: false, worker: true, once: false })

@@ -35,17 +35,44 @@ export async function runWorkerLoop(options: {
   recover: () => void
   runJob: (signal: AbortSignal) => Promise<void>
   runProcessing: (signal: AbortSignal) => Promise<void>
+  // 新标签、去重和综述各自等待自己的批次，共享模型队列限制总并发。
+  lanes?: Array<(signal: AbortSignal) => Promise<void>>
   shouldReload: () => boolean
   once?: boolean
   idleMs?: number
 }) {
   options.recover()
-  // 安装新版只改变发布指针，不取消模型调用；每个完整作业或规则批次结束后再切换。
-  while (!options.signal.aborted && !options.shouldReload()) {
-    await options.runJob(options.signal)
-    if (options.signal.aborted || options.shouldReload()) break
-    await options.runProcessing(options.signal)
-    if (options.once || options.signal.aborted || options.shouldReload()) break
-    await setTimeout(options.idleMs ?? 1000, undefined, { signal: options.signal }).catch(() => {})
+  let failed = false
+  const stopped = () => failed || options.signal.aborted || options.shouldReload()
+  const legacy = async (signal: AbortSignal) => {
+    await options.runJob(signal)
+    if (!stopped()) await options.runProcessing(signal)
   }
+  // 单次命令按依赖顺序各做一轮，便于离线核验标签发布后的下游结果。
+  if (options.once) {
+    for (const run of [legacy, ...(options.lanes ?? [])]) {
+      if (stopped()) break
+      await run(options.signal)
+    }
+    return
+  }
+  const loop = async (run: (signal: AbortSignal) => Promise<void>) => {
+    try {
+      while (!stopped()) {
+        await run(options.signal)
+        if (stopped()) break
+        await setTimeout(options.idleMs ?? 1000, undefined, { signal: options.signal }).catch(
+          () => {},
+        )
+      }
+    } catch (error) {
+      // 一条通道失败后停止领取新任务，其余已付费调用完成提交后再一起退出。
+      failed = true
+      throw error
+    }
+  }
+  // 发布切换也等待所有在途批次完成，不让慢综述阻塞下一波标签。
+  const results = await Promise.allSettled([legacy, ...(options.lanes ?? [])].map(loop))
+  const error = results.find((result) => result.status === "rejected")
+  if (error?.status === "rejected") throw error.reason
 }

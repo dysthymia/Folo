@@ -105,3 +105,109 @@ describe("Codex runtime 执行队列", () => {
     expect(executed).toBe(false)
   })
 })
+
+describe("显式后台并发槽位", () => {
+  it("五个任务真正并发，第六个等待，且队首独占任务不会被绕过", async () => {
+    const gates = Array.from({ length: 5 }, () => deferred<void>())
+    const started: string[] = []
+    const tasks = gates.map((gate, index) =>
+      runSerialized(
+        "/tmp/folo-shared-five",
+        undefined,
+        async () => {
+          started.push(String(index))
+          await gate.promise
+        },
+        5,
+      ),
+    )
+    const exclusiveGate = deferred<void>()
+    const exclusive = runSerialized("/tmp/folo-shared-five", undefined, async () => {
+      started.push("exclusive")
+      await exclusiveGate.promise
+    })
+    const sixth = runSerialized(
+      "/tmp/folo-shared-five",
+      undefined,
+      async () => {
+        started.push("sixth")
+      },
+      5,
+    )
+    await Promise.resolve()
+    expect(started).toEqual(["0", "1", "2", "3", "4"])
+    gates[0]!.resolve()
+    await tasks[0]
+    await Promise.resolve()
+    expect(started).toHaveLength(5)
+    for (const gate of gates.slice(1)) gate.resolve()
+    await Promise.all(tasks)
+    await Promise.resolve()
+    expect(started).toHaveLength(6)
+    expect(started.at(-1)).toBe("exclusive")
+    exclusiveGate.resolve()
+    await Promise.all([exclusive, sixth])
+    expect(started.at(-1)).toBe("sixth")
+  })
+
+  it("取消排队中的独占任务会立即放行后续共享任务，同步异常释放槽位", async () => {
+    const gate = deferred<void>()
+    const controller = new AbortController()
+    const first = runSerialized("/tmp/folo-shared-abort", undefined, () => gate.promise, 5)
+    const canceled = runSerialized(
+      "/tmp/folo-shared-abort",
+      controller.signal,
+      async () => undefined,
+    )
+    const failed = runSerialized(
+      "/tmp/folo-shared-abort",
+      undefined,
+      () => {
+        throw new Error("sync_failure")
+      },
+      5,
+    )
+    const next = runSerialized("/tmp/folo-shared-abort", undefined, async () => "ok", 5)
+    controller.abort()
+    await expect(canceled).rejects.toBeInstanceOf(CodexExecutionQueueError)
+    await expect(failed).rejects.toThrow("sync_failure")
+    await expect(next).resolves.toBe("ok")
+    gate.resolve()
+    await first
+  })
+
+  it("运行中取消由执行器结束后释放槽位，上限强制不超过五", async () => {
+    const controller = new AbortController()
+    const gates = Array.from({ length: 5 }, () => deferred<void>())
+    const tasks = gates.map((gate, index) =>
+      runSerialized(
+        "/tmp/folo-shared-active-abort",
+        index === 0 ? controller.signal : undefined,
+        () =>
+          index === 0
+            ? new Promise<void>((resolve) => {
+                controller.signal.addEventListener("abort", () => resolve(), { once: true })
+              })
+            : gate.promise,
+        100,
+      ),
+    )
+    let sixthStarted = false
+    const sixth = runSerialized(
+      "/tmp/folo-shared-active-abort",
+      undefined,
+      async () => {
+        sixthStarted = true
+      },
+      100,
+    )
+    await Promise.resolve()
+    expect(sixthStarted).toBe(false)
+    controller.abort()
+    await tasks[0]
+    await sixth
+    expect(sixthStarted).toBe(true)
+    for (const gate of gates) gate.resolve()
+    await Promise.all(tasks)
+  })
+})
