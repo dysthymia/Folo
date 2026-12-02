@@ -14,6 +14,7 @@ const VERSION = 2
 const WINDOW = 48 * 60 * 60 * 1000
 const FRESH_WINDOW = 2 * 60 * 60 * 1000
 const OLD_STORIES_PER_FRESH = 3
+export const CONTENT_STORY_CONCURRENCY = 5
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 export const contentStoryText = (value: string) =>
   value.normalize("NFKC").replaceAll(/\s+/gu, " ").trim()
@@ -857,16 +858,20 @@ export class ContentStoryStore {
     return planned
   }
 
-  claim(dedupe: Pick<ContentDedupeStore, "roles">, now = Date.now()): ContentStoryJob | null {
+  claim(
+    dedupe: Pick<ContentDedupeStore, "roles">,
+    now = Date.now(),
+    maxConcurrent = 1,
+  ): ContentStoryJob | null {
     const owner = this.ownerId()
     if (!owner) return null
-    // 单独的综述通道一次只允许一个模型请求。
-    if (
-      this.db
-        .prepare("SELECT 1 FROM content_stories WHERE owner_id=? AND status='running' LIMIT 1")
-        .get(owner)
-    )
-      return null
+    const limit = Math.max(1, Math.min(CONTENT_STORY_CONCURRENCY, maxConcurrent))
+    const running = this.db
+      .prepare(
+        "SELECT count(*) AS count FROM content_stories WHERE owner_id=? AND status='running'",
+      )
+      .get(owner)
+    if (Number(running?.count) >= limit) return null
     const reserveFresh = this.queueSlot === OLD_STORIES_PER_FRESH
     const reserveOverdue = this.queueSlot === OLD_STORIES_PER_FRESH - 1
     const rows = this.db
@@ -913,9 +918,13 @@ export class ContentStoryStore {
       const attempt = randomUUID()
       const claimed = this.db
         .prepare(
-          "UPDATE content_stories SET status='running',attempt=?,updated_at=? WHERE id=? AND status='pending'",
+          // 同一个主题只有一个待处理记录，原子领取时也校验本轮剩余名额。
+          `UPDATE content_stories SET status='running',attempt=?,updated_at=?
+          WHERE id=? AND owner_id=? AND status='pending' AND (
+            SELECT count(*) FROM content_stories WHERE owner_id=? AND status='running'
+          ) < ?`,
         )
-        .run(attempt, now, row.id!)
+        .run(attempt, now, row.id!, owner, owner, limit)
       if (!claimed.changes) continue
       // 每四次各留一次给久等及近期入库的主题。该通道无候选时照常按最早未读走。
       this.queueSlot = (this.queueSlot + 1) % (OLD_STORIES_PER_FRESH + 1)

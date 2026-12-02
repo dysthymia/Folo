@@ -11,6 +11,7 @@ import { FoloChat } from "./chat"
 import { runContentDedupeWorker } from "./content-dedupe-worker"
 import { xPostId } from "./content-identity"
 import { ContentModelBackoff } from "./content-model-backoff"
+import { CONTENT_STORY_CONCURRENCY } from "./content-stories"
 import { runContentStoryWorker } from "./content-stories-worker"
 import { runContentTagWorker } from "./content-tags-worker"
 import { ContentUnreadPrefetch } from "./content-unread-prefetch"
@@ -242,6 +243,7 @@ async function main() {
           print({ contentModelBackoff: { at: new Date().toISOString(), status, delayMs } }),
         )
         let contentTagWaveRunning = false
+        let contentDedupeBatchRunning = false
         let nextRuleSourceRefresh = 0
         let ruleSourcesReady = false
         let nextContentStoryPlan = 0
@@ -293,26 +295,26 @@ async function main() {
           // 三个后台通道独立推进，模型请求统一受同一runtime的五槽位限制。
           lanes: [
             async (signal) => {
+              // 只有新规则时旧执行器会跳过同步；这里独立定期更新订阅的隐藏状态。
+              if (Date.now() >= nextRuleSourceRefresh) {
+                if (!store.ownerId || !store.schedule.snapshot().config?.enabled) return
+                const current = await refreshSourceSnapshot(store, reader, signal)
+                ruleSourcesReady =
+                  current.snapshot === "fresh" ||
+                  current.sources.every(
+                    (source) =>
+                      source.kind === "x_search" || typeof source.hideFromTimeline === "boolean",
+                  )
+                nextRuleSourceRefresh =
+                  Date.now() + (current.snapshot === "fresh" ? 5 * 60_000 : 60_000)
+              }
+              // 升级前的订阅快照缺少隐藏状态，刷新成功后再领取模型任务。
+              if (!ruleSourcesReady) return
+              const prefetched = await unreadPrefetch.run(signal)
+              if (prefetched) print({ oldestUnreadPrefetch: prefetched })
+              if (!modelBackoff.canStart()) return
               contentTagWaveRunning = true
               try {
-                // 只有新规则时旧执行器会跳过同步；这里独立定期更新订阅的隐藏状态。
-                if (Date.now() >= nextRuleSourceRefresh) {
-                  if (!store.ownerId || !store.schedule.snapshot().config?.enabled) return
-                  const current = await refreshSourceSnapshot(store, reader, signal)
-                  ruleSourcesReady =
-                    current.snapshot === "fresh" ||
-                    current.sources.every(
-                      (source) =>
-                        source.kind === "x_search" || typeof source.hideFromTimeline === "boolean",
-                    )
-                  nextRuleSourceRefresh =
-                    Date.now() + (current.snapshot === "fresh" ? 5 * 60_000 : 60_000)
-                }
-                // 升级前的订阅快照缺少隐藏状态，刷新成功后再领取模型任务。
-                if (!ruleSourcesReady) return
-                const prefetched = await unreadPrefetch.run(signal)
-                if (prefetched) print({ oldestUnreadPrefetch: prefetched })
-                if (!modelBackoff.canStart()) return
                 const result = await runContentTagWorker({
                   tags: store.contentTags,
                   aiConfig,
@@ -328,16 +330,21 @@ async function main() {
             },
             async (signal) => {
               if (!ruleSourcesReady) return
-              const result = await runContentDedupeWorker({
-                store,
-                aiConfig,
-                reader,
-                runtimeDir: join(dataDir, "runtime"),
-                signal,
-                canStart: () => modelBackoff.canStart(),
-                execute: modelBackoff.execute,
-              })
-              if (result) print({ contentDedupe: result })
+              contentDedupeBatchRunning = true
+              try {
+                const result = await runContentDedupeWorker({
+                  store,
+                  aiConfig,
+                  reader,
+                  runtimeDir: join(dataDir, "runtime"),
+                  signal,
+                  canStart: () => modelBackoff.canStart(),
+                  execute: modelBackoff.execute,
+                })
+                if (result) print({ contentDedupe: result })
+              } finally {
+                contentDedupeBatchRunning = false
+              }
             },
             async (signal) => {
               const now = Date.now()
@@ -361,22 +368,31 @@ async function main() {
               if (queued)
                 print({ contentStoryPlan: { at: new Date(now).toISOString(), queued, versions } })
             },
-            async (signal) => {
-              // 五批标签尚未统一发布时先等待，避免对不完整材料集付费生成旧综述。
-              if (!ruleSourcesReady || contentTagWaveRunning || !modelBackoff.canStart()) return
-              const result = await runContentStoryWorker({
-                store,
-                aiConfig,
-                reader,
-                runtimeDir: join(dataDir, "runtime"),
-                signal,
-                canStart: () => modelBackoff.canStart(),
-                execute: modelBackoff.execute,
-                plan: false,
-                reportTiming: (timing) => print({ contentStoryTiming: timing }),
-              })
-              if (result) print({ contentStories: result })
-            },
+            ...Array.from(
+              { length: roles.once ? 1 : CONTENT_STORY_CONCURRENCY },
+              () => async (signal: AbortSignal) => {
+                if (!ruleSourcesReady || !modelBackoff.canStart()) return
+                // 标签和去重有批次时各预留一格，空闲时由不同主题的综述填满。
+                // 同一主题仍须等待自己的标签与去重落定，发布时重新核对材料。
+                const maxConcurrent =
+                  CONTENT_STORY_CONCURRENCY -
+                  Number(contentTagWaveRunning) -
+                  Number(contentDedupeBatchRunning)
+                const result = await runContentStoryWorker({
+                  store,
+                  aiConfig,
+                  reader,
+                  runtimeDir: join(dataDir, "runtime"),
+                  signal,
+                  canStart: () => modelBackoff.canStart(),
+                  execute: modelBackoff.execute,
+                  plan: false,
+                  maxConcurrent,
+                  reportTiming: (timing) => print({ contentStoryTiming: timing }),
+                })
+                if (result) print({ contentStories: result })
+              },
+            ),
             async (signal) => {
               // 查找新隐藏原文与发送读态分开，官方扫描慢时既有队列仍能同步。
               const now = Date.now()

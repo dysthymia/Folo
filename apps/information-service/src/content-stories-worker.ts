@@ -77,6 +77,7 @@ export async function runContentStoryWorker(options: {
   execute?: typeof runCodexJson
   canStart?: () => boolean
   plan?: false
+  maxConcurrent?: number
   reportTiming?: (event: {
     id: string
     signature: string
@@ -96,7 +97,7 @@ export async function runContentStoryWorker(options: {
   if (signal.aborted) return null
   // 常驻执行器另有本地筛选定时循环，等待写作模型时也能继续整理候选。
   if (options.plan !== false) stories.plan(dedupe)
-  const job = stories.claim(dedupe)
+  const job = stories.claim(dedupe, undefined, options.maxConcurrent)
   if (!job) return null
   let prepared: ContentStoryPrepared | null = null
   let modelCalls = 0

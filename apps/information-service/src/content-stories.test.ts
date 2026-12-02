@@ -247,6 +247,66 @@ describe("独立标签综述", () => {
     expect(execute).not.toHaveBeenCalled()
   })
 
+  it("按剩余名额并行生成不同主题，释放后领取下一组并沿用高推理档位", async () => {
+    const { db, tag, dedupe, stories, settle } = setup()
+    for (let group = 0; group < 6; group++) {
+      tag(entry(`a-${group}`), `主题${group}发布`)
+      tag(entry(`b-${group}`), `主题${group}发布`)
+    }
+    settle()
+    settle()
+    expect(stories.plan(dedupe, now)).toBe(6)
+    vi.useFakeTimers().setSystemTime(now)
+    const resume: Array<() => void> = []
+    const execute = vi.fn(async (request: CodexJsonOptions<unknown>) => {
+      expect(request.reasoningEffort).toBe("high")
+      await new Promise<void>((resolve) => resume.push(resolve))
+      return {
+        result: {
+          coherent: false,
+          title: "",
+          coherence: "文章暂无补充事实",
+          sentences: [],
+          facts: [],
+          assessments: [],
+        },
+      }
+    })
+    const options = {
+      store: { contentStories: stories, contentDedupe: dedupe },
+      aiConfig: {
+        read: vi
+          .fn()
+          .mockResolvedValue({ provider: "codex", model: "test", reasoningEffort: "high" }),
+        execution: vi.fn().mockResolvedValue(undefined),
+      } as unknown as AIConfigStore,
+      reader: vi.fn(),
+      runtimeDir: "/tmp/content-stories-test",
+      signal: new AbortController().signal,
+      plan: false as const,
+      execute: execute as unknown as typeof import("./codex").runCodexJson,
+    }
+    // 标签和去重同时运行时剩三格，空出来后可再领取两组。
+    const workers = Array.from({ length: 3 }, () =>
+      runContentStoryWorker({ ...options, maxConcurrent: 3 }),
+    )
+    expect(await runContentStoryWorker({ ...options, maxConcurrent: 3 })).toBeNull()
+    for (let index = 0; index < 2; index++)
+      workers.push(runContentStoryWorker({ ...options, maxConcurrent: 5 }))
+    expect(await runContentStoryWorker({ ...options, maxConcurrent: 5 })).toBeNull()
+    await vi.waitFor(() => expect(resume).toHaveLength(5))
+    const inProgress = db
+      .prepare("SELECT label_id FROM content_stories WHERE status='running'")
+      .all()
+    expect(new Set(inProgress.map((row) => row.label_id)).size).toBe(5)
+    resume.shift()!()
+    expect(await workers[0]).toMatchObject({ processed: 1, modelCalls: 1 })
+    workers.push(runContentStoryWorker({ ...options, maxConcurrent: 5 }))
+    await vi.waitFor(() => expect(execute).toHaveBeenCalledTimes(6))
+    for (const finish of resume) finish()
+    expect((await Promise.all(workers)).every((result) => result?.processed === 1)).toBe(true)
+  })
+
   it("成功修订稳定保存，重开、读态和跨来源重复文章不再付费", () => {
     const { tag, settle, ready, stories, tags, dedupe } = setup()
     tag(entry("a"))
