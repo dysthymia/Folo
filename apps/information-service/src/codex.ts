@@ -229,6 +229,7 @@ const execute = ({
   timeoutMs,
   signal,
   environment,
+  reportReconnect,
 }: {
   args: string[]
   command: string
@@ -237,6 +238,7 @@ const execute = ({
   timeoutMs: number
   signal?: AbortSignal
   environment?: NodeJS.ProcessEnv
+  reportReconnect: () => void
 }): Promise<{
   usage: CodexUsage | null
   toolCalls: number
@@ -262,6 +264,7 @@ const execute = ({
     let outputBytes = 0
     let pendingLine = ""
     let turnCompleted = false
+    let reconnecting = false
     let usage: CodexUsage | null = null
     let outputText: string | undefined
     let toolCalls = 0
@@ -271,6 +274,7 @@ const execute = ({
     const finish = () => {
       if (!closed || killTimer) return
       if (failure) rejectRun(new CodexRunError(failure.code, usage))
+      else if (reconnecting && !turnCompleted) rejectRun(new CodexRunError("CONNECTION", usage))
       else if (exitCode !== 0 && !completionCleanup)
         rejectRun(new CodexRunError("PROCESS_FAILED", usage))
       else if (!turnCompleted) rejectRun(new CodexRunError("INCOMPLETE_TURN", usage))
@@ -316,6 +320,16 @@ const execute = ({
         stop("INVALID_JSONL")
         return
       }
+      // CLI 把同一次调用内的有界重连通知也发成 error；只等待它自己的终态，不新开请求。
+      if (
+        event.type === "error" &&
+        typeof event.message === "string" &&
+        /^Reconnecting\.\.\. [1-9]\d*\/[1-9]\d*(?:\s*\(|\s*$)/u.test(event.message)
+      ) {
+        reconnecting = true
+        reportReconnect()
+        return
+      }
       if (event.type === "error" || event.type === "turn.failed") {
         stop(classifyProcessFailure(event))
         return
@@ -338,6 +352,15 @@ const execute = ({
           return
         }
         if (event.item.type === "error") {
+          // CLI 自动切换传输方式后仍会给出最终成功或失败事件。
+          if (
+            typeof event.item.message === "string" &&
+            event.item.message.startsWith("Falling back from WebSockets to HTTPS transport.")
+          ) {
+            reconnecting = true
+            reportReconnect()
+            return
+          }
           stop(classifyProcessFailure(event.item))
           return
         }
@@ -454,6 +477,7 @@ const runCodexJsonUnlocked = async <T>(
   let resultCode: string = "succeeded"
   let completionCleanup = false
   let resultSource: "file" | "jsonl" | null = null
+  let reconnectNotices = 0
   let bridge: Awaited<ReturnType<typeof startQianwenResponsesBridge>> | undefined
   try {
     await writeFile(schemaPath, JSON.stringify(schema), { mode: 0o600 })
@@ -541,6 +565,9 @@ const runCodexJsonUnlocked = async <T>(
       prompt,
       timeoutMs,
       signal,
+      reportReconnect: () => {
+        reconnectNotices++
+      },
     })
     completionCleanup = execution.completionCleanup
     recordedUsage = bridge ? bridge.getUsage() : execution.usage
@@ -605,6 +632,7 @@ const runCodexJsonUnlocked = async <T>(
             timeoutMs,
             completionCleanup,
             resultSource,
+            reconnectNotices,
             promptChars: prompt.length,
             schemaChars: JSON.stringify(schema).length,
             triggerId: telemetry?.triggerId ?? null,

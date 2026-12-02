@@ -246,6 +246,29 @@ test("classifies CLI error items as failures rather than tool activity", async (
   await assert.rejects(f.run(), hasCode("PROCESS_FAILED"))
 })
 
+test("有界重连和传输切换后接受同一次调用完成的结构化结果", async () => {
+  // 同一 CLI 先报告重连，随后回包，不能提前结束或再次启动进程。
+  const f = await fixture(`
+emit({type:"error",message:"Reconnecting... 2/5 (stream disconnected before completion)"});
+emit({type:"item.completed",item:{type:"error",message:"Falling back from WebSockets to HTTPS transport."}});
+setTimeout(() => { result({summary:"恢复"}); emit({type:"turn.completed"}); }, 100);
+`)
+  assert.deepEqual((await f.run()).result, { summary: "恢复" })
+  const lines = (await readFile(join(f.runtimeDir, "codex-usage.jsonl"), "utf8")).trim().split("\n")
+  assert.equal(lines.length, 1)
+  assert.equal(JSON.parse(lines[0]!).reconnectNotices, 2)
+})
+
+test("重连后的终态失败仍拒绝，退出前没有终态也不能接受结果", async () => {
+  const retry = 'emit({type:"error",message:"Reconnecting... 2/5 (stream disconnected)"});'
+  const failed = await fixture(
+    `${retry}emit({type:"turn.failed",error:{message:"rate_limit_exceeded"}});`,
+  )
+  await assert.rejects(failed.run(), hasCode("RATE_LIMIT"))
+  const incomplete = await fixture(`${retry}result({summary:"未通过"});`)
+  await assert.rejects(incomplete.run(), hasCode("CONNECTION"))
+})
+
 test("classifies upstream schema, auth and transient failures without exposing raw messages", async () => {
   const cases = [
     ["invalid_json_schema", 400, "INVALID_SCHEMA"],
