@@ -47,6 +47,11 @@ describe("原生时间线精简提示", () => {
     await act(() => root.render(<NativeReaderFilters />))
     expect(host.innerHTML).toBe("")
   })
+  it("后台有更新时不增加常驻区域高度", async () => {
+    mocks.reader.page.latestAvailable = true
+    await act(() => root.render(<NativeReaderFilters />))
+    expect(host.innerHTML).toBe("")
+  })
   it("空态保留原因和查看原始条目的入口", async () => {
     mocks.reader.page.total = 0
     await act(() => root.render(<NativeReaderFilters />))
@@ -68,14 +73,14 @@ describe("原生时间线精简提示", () => {
     )
     expect(host.innerHTML).toBe("")
   })
-  it("原生双流列表保留重试与应用更新，但不出现返回原始内容", async () => {
+  it("原生双流列表保留重试，更新提示不插入列表上方", async () => {
     mocks.reader.nativeTimeline = true
     mocks.reader.failed = true
     mocks.reader.page.total = 0
     mocks.reader.page.latestAvailable = true
     await act(() => root.render(<NativeReaderFilters />))
     expect(host.querySelector('[role="alert"]')).not.toBeNull()
-    expect(host.textContent).toContain("processing.generated.apply_updates")
+    expect(host.textContent).not.toContain("processing.generated.apply_updates")
     expect(host.textContent).not.toContain("processing.timeline_mode_original")
     expect(host.querySelector('[role="status"]')).toBeNull()
   })

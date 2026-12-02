@@ -56,9 +56,12 @@ describe("EntriesProvider", () => {
 
     useEntriesByViewMock.mockReturnValue({
       type: "remote",
+      rawEntryIds: [],
+      isEntryHidden: () => false,
       entriesIds: [],
       groupedCounts: undefined,
       paginationBoundary: undefined,
+      paginationPageCount: 0,
       hasNextPage: false,
       isFetchingNextPage: false,
       isFetchNextPageError: false,

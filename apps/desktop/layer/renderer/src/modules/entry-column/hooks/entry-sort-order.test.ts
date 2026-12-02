@@ -19,7 +19,6 @@ describe("desktop entry sort scope", () => {
 
   test.each([
     ["all-content", { feedId: "feed-1", unreadOnly: false }],
-    ["inbox", { inboxId: "inbox-1", unreadOnly: true }],
     ["collection", { feedId: "collections", isCollection: true, unreadOnly: true }],
     ["preview", { feedId: "feed-1", isPreview: true, unreadOnly: true }],
   ] as const)("forces %s sources to newest-first", (_name, scope) => {
@@ -33,21 +32,21 @@ describe("desktop entry sort scope", () => {
 
   test("shows the control only for non-preview timeline scopes", () => {
     expect(isTimelineEntrySortScope({ feedId: "list-list-1" })).toBe(true)
-    expect(isTimelineEntrySortScope({ inboxId: "inbox-1" })).toBe(false)
+    expect(isTimelineEntrySortScope({ inboxId: "inbox-1" })).toBe(true)
     expect(isTimelineEntrySortScope({ isCollection: true })).toBe(false)
     expect(isTimelineEntrySortScope({ feedId: "feed-1", isPreview: true })).toBe(false)
   })
 })
 
-// 聚合邮件和双流固定倒序，指定订阅与非邮件视图仍保留正序能力。
+// 聚合邮件与原文、综述双流都支持未读正序。
 describe("desktop aggregate pagination direction", () => {
   test.each([undefined, "all"])("normalizes aggregate feed %s", (feedId) => {
     for (const view of [FeedViewType.All, FeedViewType.Articles]) {
       const scope = { feedId, view, hasInboxSubscriptions: true }
-      expect(isTimelineEntrySortScope(scope)).toBe(false)
+      expect(isTimelineEntrySortScope(scope)).toBe(true)
       expect(
         getEffectiveRouteEntrySortOrder({ ...scope, sortOrder: "asc", unreadOnly: true }),
-      ).toBe("desc")
+      ).toBe("asc")
     }
   })
 
@@ -68,11 +67,11 @@ describe("desktop aggregate pagination direction", () => {
     ).toBe("asc")
   })
 
-  test("native timeline fixes both sorting and its control to descending", () => {
+  test("native timeline supports oldest-first unread sorting and its control", () => {
     const scope = { feedId: "feed-1", nativeTimeline: true }
-    expect(isTimelineEntrySortScope(scope)).toBe(false)
+    expect(isTimelineEntrySortScope(scope)).toBe(true)
     expect(getEffectiveRouteEntrySortOrder({ ...scope, sortOrder: "asc", unreadOnly: true })).toBe(
-      "desc",
+      "asc",
     )
   })
 })

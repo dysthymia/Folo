@@ -156,4 +156,38 @@ describe("普通时间线的双流时间水位", () => {
       }),
     ).toEqual([])
   })
+
+  it("正序先使用两个未耗尽流中较早的页尾，再释放缓冲原文和综述", () => {
+    const originals = [original("a", 3), original("z", 6), original("b", 6), original("c", 8)]
+    const direction = { sortOrder: "asc", originalHasNext: true, storyHasNext: true } as const
+    const first = mergeNativeTimelineItems({
+      ...direction,
+      originals,
+      stories: [story("first", 4)],
+    })
+    expect(keys(first)).toEqual(["entry:a", "story:first"])
+    const next = mergeNativeTimelineItems({
+      ...direction,
+      originals,
+      stories: [story("first", 4), story("same", 6), story("buffered", 9)],
+    })
+    expect(keys(next)).toEqual([...keys(first), "story:same", "entry:z", "entry:b", "entry:c"])
+  })
+
+  it("正序的隐藏原文页保留响应页尾，耗尽后释放余下综述", () => {
+    const options = {
+      sortOrder: "asc" as const,
+      originals: [],
+      originalBoundary: date(8),
+      stories: [story("covered", 7), story("buffered", 9)],
+      storyHasNext: false,
+    }
+    expect(keys(mergeNativeTimelineItems({ ...options, originalHasNext: true }))).toEqual([
+      "story:covered",
+    ])
+    expect(keys(mergeNativeTimelineItems({ ...options, originalHasNext: false }))).toEqual([
+      "story:covered",
+      "story:buffered",
+    ])
+  })
 })

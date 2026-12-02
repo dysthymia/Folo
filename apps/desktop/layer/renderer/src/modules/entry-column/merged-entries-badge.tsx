@@ -72,6 +72,7 @@ export const MergedEntriesBadge = ({
   const [duplicateHover, setDuplicateHover] = useState(false)
   const [overrideOpen, setOverrideOpen] = useState(false)
   const [overrideHover, setOverrideHover] = useState(false)
+  const [openingEngine, setOpeningEngine] = useState<"content-tags" | undefined>()
   const [openingInputSeq, setOpeningInputSeq] = useState<number | undefined>()
   useEffect(() => {
     setDuplicateOpen(false)
@@ -88,13 +89,15 @@ export const MergedEntriesBadge = ({
   const isStory = role?.kind === "story" && Boolean(role.storyId)
   const isHidden = role?.kind === "hidden"
   const isRestored = role?.kind === "restored"
+  // 新引擎不提供旧规则说明或自动模式覆盖，编号不能串用。
   const inputSeq = role?.inputSeq
+  const usesAutomation = role?.engine !== "content-tags"
   // 计数来自完整关系身份，浏览器尚未缓存的条目也应计入 +N。
   const memberIds = [...new Set(role?.relatedEntryIds ?? [])].filter((id) => id !== entryId)
   const duplicateCount = role?.kind === "keeper" ? memberIds.length : 0
   const cachedGroup = cachedDuplicateGroup(
     owner,
-    duplicateGroupCacheKey(inputSeq, entryId, memberIds, revision),
+    duplicateGroupCacheKey(inputSeq, entryId, memberIds, revision, role?.engine),
   )
 
   const openDigest = () => {
@@ -137,13 +140,15 @@ export const MergedEntriesBadge = ({
             ? t("processing.badge.restored_hint")
             : (role?.reason ?? t("processing.badge.hidden_hint"))}
         </p>
-        {inputSeq !== undefined && <ProcessingEntryExplanation inputSeq={inputSeq} />}
-        {processingResult && (
+        {usesAutomation && inputSeq !== undefined && (
+          <ProcessingEntryExplanation inputSeq={inputSeq} />
+        )}
+        {usesAutomation && processingResult && (
           <button type="button" className={processingButtonClass} onClick={openResult}>
             {t("processing.result.view")}
           </button>
         )}
-        {inputSeq !== undefined && (
+        {usesAutomation && inputSeq !== undefined && (
           <button
             type="button"
             className={processingButtonClass}
@@ -239,7 +244,10 @@ export const MergedEntriesBadge = ({
                 onClick={(event) => {
                   preventEntryNavigation(event)
                   setDuplicateHover(false)
-                  if (!duplicateOpen) setOpeningInputSeq(inputSeq)
+                  if (!duplicateOpen) {
+                    setOpeningInputSeq(inputSeq)
+                    setOpeningEngine(role?.engine)
+                  }
                   setDuplicateOpen(!duplicateOpen)
                 }}
               >
@@ -294,6 +302,7 @@ export const MergedEntriesBadge = ({
             <DuplicateEntriesPanel
               entryId={entryId}
               inputSeq={openingInputSeq}
+              engine={openingEngine}
               memberIds={memberIds}
               cachedEntries={mergedEntries}
             />

@@ -282,7 +282,7 @@ describe("entrySyncServices.fetchEntries", () => {
     expect(listEntriesMock.mock.calls[0]?.[0]).not.toHaveProperty("publishedBefore")
   })
 
-  it("forces inbox entries to newest first", async () => {
+  it("loads the complete unread inbox before paging oldest first", async () => {
     listInboxEntriesMock.mockResolvedValue({ data: [] })
 
     await entrySyncServices.fetchEntries({
@@ -294,10 +294,132 @@ describe("entrySyncServices.fetchEntries", () => {
 
     expect(listInboxEntriesMock.mock.calls[0]?.[0]).toMatchObject({
       inboxId: "inbox-1",
-      publishedAfter: "2026-03-01T00:00:00.000Z",
+      publishedAfter: undefined,
+      read: false,
+      limit: 40,
     })
     expect(listInboxEntriesMock.mock.calls[0]?.[0]).not.toHaveProperty("publishedBefore")
     expect(listInboxEntriesMock.mock.calls[0]?.[0]).not.toHaveProperty("sortOrder")
+  })
+
+  it("finds the earliest unread inbox beyond the first descending page, reuses it and refreshes explicitly", async () => {
+    const time = (n: number) => new Date(Date.UTC(2026, 0, n)).toISOString()
+    listInboxEntriesMock
+      .mockResolvedValueOnce({
+        data: Array.from({ length: 40 }, (_, i) =>
+          createInboxEntryResponseItem(`mail-${50 - i}`, time(50 - i)),
+        ),
+      })
+      .mockResolvedValueOnce({
+        data: [
+          createInboxEntryResponseItem("mail-1", time(1)),
+          createInboxEntryResponseItem("mail-2", time(2)),
+        ],
+      })
+    const request = { inboxId: "mailbox", read: false, sortOrder: "asc" as const, limit: 1 }
+    const first = await entrySyncServices.fetchEntries(request)
+    expect(first.data.map((item) => item.entries.id)).toEqual(["mail-1"])
+    expect(listInboxEntriesMock.mock.calls[1]?.[0].publishedAfter).toBe(
+      new Date(Date.parse(time(11)) + 1).toISOString(),
+    )
+    const next = await entrySyncServices.fetchEntries({ ...request, pageParam: time(1) })
+    expect(next.data.map((item) => item.entries.id)).toEqual(["mail-2"])
+    expect(listInboxEntriesMock).toHaveBeenCalledTimes(2)
+    entryActions.upsertManyInSession([{ ...useEntryStore.getState().data["mail-2"]!, read: true }])
+    const afterRead = await entrySyncServices.fetchEntries({ ...request, pageParam: time(1) })
+    expect(afterRead.data.map((item) => item.entries.id)).toEqual(["mail-11"])
+    expect(useEntryStore.getState().data["mail-2"]?.read).toBe(true)
+    listInboxEntriesMock.mockResolvedValueOnce({
+      data: [createInboxEntryResponseItem("mail-new", time(55))],
+    })
+    expect((await entrySyncServices.fetchEntries(request)).data[0]?.entries.id).toBe("mail-new")
+    expect(listInboxEntriesMock).toHaveBeenCalledTimes(3)
+  })
+
+  it("merges oldest unread feeds and inbox across pages without reversing a recent page", async () => {
+    useInboxStore.setState({
+      inboxes: { mailbox: { id: "mailbox", title: "Mailbox", secret: "secret", type: "inbox" } },
+    })
+    listInboxEntriesMock.mockResolvedValue({
+      data: [
+        createInboxEntryResponseItem("mail-2", "2026-03-02T00:00:00.000Z"),
+        createInboxEntryResponseItem("mail-4", "2026-03-04T00:00:00.000Z"),
+      ],
+    })
+    listEntriesMock.mockResolvedValueOnce({
+      data: [
+        createEntryResponseItem("feed-1", "2026-03-01T00:00:00.000Z"),
+        createEntryResponseItem("feed-3", "2026-03-03T00:00:00.000Z"),
+      ],
+    })
+    const request = { view: FeedViewType.All, read: false, sortOrder: "asc" as const, limit: 2 }
+    expect(
+      (await entrySyncServices.fetchEntries(request)).data.map((item) => item.entries.id),
+    ).toEqual(["feed-1", "mail-2"])
+    listEntriesMock.mockResolvedValueOnce({
+      data: [createEntryResponseItem("feed-3", "2026-03-03T00:00:00.000Z")],
+    })
+    expect(
+      (
+        await entrySyncServices.fetchEntries({ ...request, pageParam: "2026-03-02T00:00:00.000Z" })
+      ).data.map((item) => item.entries.id),
+    ).toEqual(["feed-3", "mail-4"])
+    expect(listInboxEntriesMock).toHaveBeenCalledTimes(1)
+    expect(listEntriesMock.mock.calls[1]?.[0]).toMatchObject({
+      sortOrder: "asc",
+      publishedBefore: "2026-03-02T00:00:00.000Z",
+    })
+  })
+
+  it("keeps all inbox and feed entries at a page timestamp boundary", async () => {
+    useInboxStore.setState({
+      inboxes: { mailbox: { id: "mailbox", title: "Mailbox", secret: "secret", type: "inbox" } },
+    })
+    const time = "2026-03-01T00:00:00.000Z"
+    listInboxEntriesMock.mockResolvedValue({
+      data: [
+        createInboxEntryResponseItem("mail-a", time),
+        createInboxEntryResponseItem("mail-b", time),
+      ],
+    })
+    listEntriesMock.mockResolvedValue({ data: [createEntryResponseItem("feed", time)] })
+    const response = await entrySyncServices.fetchEntries({
+      view: FeedViewType.All,
+      read: false,
+      sortOrder: "asc",
+      limit: 1,
+    })
+    expect(response.data.map((item) => item.entries.id)).toEqual(["feed", "mail-a", "mail-b"])
+  })
+
+  it("does not resurrect an unseen inbox entry after marking the mailbox as read", async () => {
+    listInboxEntriesMock.mockResolvedValue({
+      data: [
+        createInboxEntryResponseItem("early", "2026-03-01T00:00:00.000Z"),
+        createInboxEntryResponseItem("later", "2026-03-02T00:00:00.000Z"),
+      ],
+    })
+    const request = { inboxId: "mailbox", read: false, sortOrder: "asc" as const, limit: 1 }
+    await entrySyncServices.fetchEntries(request)
+    expect(useEntryStore.getState().data.later).toBeUndefined()
+    entryActions.markEntryReadStatusInSession({ ids: ["mailbox"], read: true })
+    expect(
+      (await entrySyncServices.fetchEntries({ ...request, pageParam: "2026-03-01T00:00:00.000Z" }))
+        .data,
+    ).toEqual([])
+    expect(listInboxEntriesMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("stops an inbox cursor that does not advance instead of hiding an unknown older range", async () => {
+    listInboxEntriesMock.mockResolvedValue({
+      data: Array.from({ length: 40 }, (_, i) =>
+        createInboxEntryResponseItem(`mail-${i}`, "2026-03-01T00:00:00.000Z"),
+      ),
+    })
+    await expect(
+      entrySyncServices.fetchEntries({ inboxId: "mailbox", read: false, sortOrder: "asc" }),
+    ).rejects.toThrow("邮件分页没有推进")
+    expect(listInboxEntriesMock).toHaveBeenCalledTimes(2)
   })
 
   it("uses the backward cursor when inbox entries are sorted newest first", async () => {

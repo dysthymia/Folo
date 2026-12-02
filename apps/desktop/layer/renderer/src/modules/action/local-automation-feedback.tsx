@@ -22,10 +22,14 @@ export function LocalAutomationFeedback({
   ownerId,
   editor,
   ruleId,
+  contentOnly = false,
+  publishedContentOnly = false,
 }: {
   ownerId: string
   editor: ProcessingEditor
   ruleId?: string
+  contentOnly?: boolean
+  publishedContentOnly?: boolean
 }) {
   const { t, i18n } = useTranslation("app")
   const showSettings = useSettingModal()
@@ -118,31 +122,49 @@ export function LocalAutomationFeedback({
       {status && (
         <>
           <p className="text-sm">{t("automation.feedback.coverage", status.sourceInventory)}</p>
-          <p className="text-xs text-text-secondary">
-            {t("automation.feedback.counts", status.counts)}
-          </p>
-          <p className="text-xs text-text-secondary">
-            {status.scheduleEnabled
-              ? nextRun
-                ? t("automation.feedback.next_run", {
-                    time: nextRun,
-                    interpolation: reactTextInterpolation,
-                  })
-                : t("automation.feedback.next_unknown")
-              : t("automation.feedback.schedule_off")}
-          </p>
+          {/* 新内容流程不写入旧批次表，不能用旧记录或计划时刻表示当前进度。 */}
+          {publishedContentOnly ? (
+            <p className="text-xs text-text-secondary">
+              {t("automation.feedback.content_progress_hint")}
+            </p>
+          ) : (
+            <>
+              <p className="text-xs text-text-secondary">
+                {t("automation.feedback.counts", status.counts)}
+              </p>
+              <p className="text-xs text-text-secondary">
+                {status.scheduleEnabled
+                  ? nextRun
+                    ? t("automation.feedback.next_run", {
+                        time: nextRun,
+                        interpolation: reactTextInterpolation,
+                      })
+                    : t("automation.feedback.next_unknown")
+                  : t("automation.feedback.schedule_off")}
+              </p>
+            </>
+          )}
           {ruleId && (
             <p className="text-xs text-text-secondary">
               {feedback
-                ? t("automation.feedback.rule_coverage", {
-                    interpolation: reactTextInterpolation,
-                    count: feedback.sourceKeys.length,
-                    unknown: feedback.unknownSourceKeys.length,
-                    processed: feedback.processed,
-                    time: feedback.lastProcessedAt
-                      ? date(feedback.lastProcessedAt)
-                      : t("processing.report.not_collected"),
-                  })
+                ? t(
+                    contentOnly
+                      ? "automation.feedback.content_rule_coverage"
+                      : "automation.feedback.rule_coverage",
+                    {
+                      interpolation: reactTextInterpolation,
+                      count: feedback.sourceKeys.length,
+                      unknown: feedback.unknownSourceKeys.length,
+                      ...(!contentOnly
+                        ? {
+                            processed: feedback.processed,
+                            time: feedback.lastProcessedAt
+                              ? date(feedback.lastProcessedAt)
+                              : t("processing.report.not_collected"),
+                          }
+                        : {}),
+                    },
+                  )
                 : t("automation.feedback.rule_unpublished")}
             </p>
           )}

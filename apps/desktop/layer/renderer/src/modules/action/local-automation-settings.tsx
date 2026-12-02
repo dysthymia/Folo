@@ -52,6 +52,11 @@ import { useUnSavedBlocker } from "./use-unsaved-blocker"
 const client = createProcessingClient(getOneTimeToken)
 type Selection = { rule: AutomationRule; baseline: string; legacy?: LocalActionMigrationTarget }
 
+// 空规则不代表已接入内容引擎，混合动作继续展示旧批次统计。
+const usesOnlyContentActions = (rule: AutomationRule) =>
+  !!rule.actions.length &&
+  rule.actions.every((action) => "engine" in action && action.engine === "content")
+
 // 版本不符保留为独立状态；重新读取数据无法更新已打开标签页中的旧 JS。
 const editorRequestError = (cause: unknown) =>
   cause instanceof ProcessingRequestError && (cause.kind === "conflict" || cause.kind === "version")
@@ -354,6 +359,8 @@ export function LocalAutomationSettings() {
     })
   }
   const rule = selection?.rule
+  // 内容引擎沿用后台生成模型设置；隐藏旧选择器但保留回滚字段。
+  const contentOnly = !!rule && usesOnlyContentActions(rule)
   const dedupePreview = useMemo(
     () =>
       rule && editor && rule.actions.some((action) => action.type === "ai_dedupe")
@@ -374,6 +381,8 @@ export function LocalAutomationSettings() {
   const activeRules = [...(effective?.config?.rules ?? [])].sort(
     (left, right) => left.order - right.order || left.id.localeCompare(right.id),
   )
+  const enabledRules = activeRules.filter((rule) => rule.enabled)
+  const publishedContentOnly = !!enabledRules.length && enabledRules.every(usesOnlyContentActions)
   const activeIndex = activeRules.findIndex((item) => item.id === rule?.id)
   const publicationLabel = (item: AutomationRule) => {
     const published = effective?.config?.rules.find((rule) => rule.id === item.id)
@@ -552,6 +561,8 @@ export function LocalAutomationSettings() {
           ownerId={ownerId}
           editor={editor}
           ruleId={rule?.id}
+          contentOnly={contentOnly}
+          publishedContentOnly={publishedContentOnly}
         />
       )}
       {editor && panel === "templates" && (
@@ -592,17 +603,7 @@ export function LocalAutomationSettings() {
             className="max-h-56 overflow-auto rounded-xl border border-fill-secondary md:max-h-none md:w-60 md:shrink-0"
             aria-label={t("automation.editor.rules")}
           >
-            {/* 完全同文是去重规则共用的固定前置步骤；不参与用户规则之间的优先级裁决。 */}
-            {editor.config.rules.some((item) =>
-              item.actions.some((action) => action.type === "ai_dedupe"),
-            ) && (
-              <div className="flex flex-col gap-1 border-b border-fill-secondary bg-fill-quinary p-3">
-                <span className="text-sm font-medium">{t("automation.editor.exact_dedupe")}</span>
-                <span className="text-xs text-text-secondary">
-                  {t("automation.editor.exact_dedupe_hint")}
-                </span>
-              </div>
-            )}
+            {/* 这里只展示可配置规则，完全同文判断保留在去重流程内部。 */}
             {[...editor.config.rules]
               .sort((left, right) => left.order - right.order || left.id.localeCompare(right.id))
               .map((item) => (
@@ -763,36 +764,44 @@ export function LocalAutomationSettings() {
                       {t("automation.feedback.enable_on_save")}
                     </label>
                   </div>
-                  <section className="space-y-2 rounded-lg border border-fill-secondary p-3">
-                    <label className="block space-y-2 text-sm">
-                      <span>{t("automation.rule_model.label")}</span>
-                      <select
-                        className={processingInputClass}
-                        aria-label={t("automation.rule_model.label")}
-                        value={rule.decisionModel ?? "inherit"}
-                        onChange={(event) => {
-                          const { decisionModel: _old, ...rest } = rule
-                          const value = event.target.value
-                          setSelection({
-                            ...selection,
-                            rule: {
-                              ...rest,
-                              ...(value === "generation" || value === "decisions"
-                                ? { decisionModel: value }
-                                : {}),
-                            },
-                          } as Selection)
-                        }}
-                      >
-                        <option value="inherit">{t("automation.rule_model.inherit")}</option>
-                        <option value="generation">{t("automation.rule_model.generation")}</option>
-                        <option value="decisions">{t("automation.rule_model.decisions")}</option>
-                      </select>
-                    </label>
-                    <p className="text-xs leading-relaxed text-text-secondary">
-                      {t("automation.rule_model.boundary")}
+                  {contentOnly ? (
+                    <p className="text-sm text-text-secondary">
+                      {t("processing.content_model_hint")}
                     </p>
-                  </section>
+                  ) : (
+                    <section className="space-y-2 rounded-lg border border-fill-secondary p-3">
+                      <label className="block space-y-2 text-sm">
+                        <span>{t("automation.rule_model.label")}</span>
+                        <select
+                          className={processingInputClass}
+                          aria-label={t("automation.rule_model.label")}
+                          value={rule.decisionModel ?? "inherit"}
+                          onChange={(event) => {
+                            const { decisionModel: _old, ...rest } = rule
+                            const value = event.target.value
+                            setSelection({
+                              ...selection,
+                              rule: {
+                                ...rest,
+                                ...(value === "generation" || value === "decisions"
+                                  ? { decisionModel: value }
+                                  : {}),
+                              },
+                            } as Selection)
+                          }}
+                        >
+                          <option value="inherit">{t("automation.rule_model.inherit")}</option>
+                          <option value="generation">
+                            {t("automation.rule_model.generation")}
+                          </option>
+                          <option value="decisions">{t("automation.rule_model.decisions")}</option>
+                        </select>
+                      </label>
+                      <p className="text-xs leading-relaxed text-text-secondary">
+                        {t("automation.rule_model.boundary")}
+                      </p>
+                    </section>
+                  )}
                   <section className="space-y-3">
                     <h3 className="font-medium">{t("automation.editor.when")}</h3>
                     <ProcessingConditionEditor

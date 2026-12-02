@@ -161,14 +161,15 @@ const render = () =>
   })
 
 describe("single local automation editor", () => {
-  it("去重规则之前显示固定的完全同文前置步骤", async () => {
+  it("去重列表只展示可配置规则，不单列完全同文卡片", async () => {
     const snapshot = editorSnapshot()
     snapshot.editor.config.rules[0]!.actions = [{ type: "ai_dedupe", scope: { all: true } }]
     mocks.client.loadEditor.mockResolvedValue(snapshot)
     await render()
     const list = container.querySelector('[aria-label="automation.editor.rules"]')!
-    expect(list.firstElementChild?.textContent).toContain("automation.editor.exact_dedupe")
-    expect(list.firstElementChild?.textContent).toContain("automation.editor.exact_dedupe_hint")
+    expect(list.textContent).not.toContain("automation.editor.exact_dedupe")
+    expect(list.textContent).not.toContain("automation.editor.exact_dedupe_hint")
+    expect(list.querySelector("button")?.textContent).toContain("First")
   })
 
   it("子面板发现版本变化时保留规则草稿，整页刷新前确认丢弃修改", async () => {
@@ -303,6 +304,31 @@ describe("single local automation editor", () => {
     expect(mocks.client.activateRule.mock.calls[0]![0].id).toBe("second")
     expect(mocks.client.activateRule.mock.calls[0]![1]).toBe(2)
     expect(mocks.disable).not.toHaveBeenCalled()
+  })
+  it("纯内容标签规则隐藏旧模型选择与边界说明，保存保留回滚模型字段", async () => {
+    const snapshot = editorSnapshot()
+    const contentRule: AutomationRule = {
+      ...snapshot.editor.config.rules[1]!,
+      decisionModel: "decisions",
+      actions: [{ type: "ai_classify", engine: "content", tagIds: ["topic:ai"] }],
+    }
+    snapshot.editor.config.formatVersion = 5
+    snapshot.effective.config.formatVersion = 5
+    snapshot.editor.config.rules[1] = contentRule
+    snapshot.effective.config.rules[1] = contentRule
+    mocks.client.loadEditor.mockResolvedValue(snapshot)
+    await render()
+    await selectRow("Second")
+    expect(container.querySelector('[aria-label="automation.rule_model.label"]')).toBeNull()
+    expect(container.textContent).not.toContain("automation.rule_model.boundary")
+    expect(container.textContent).toContain("processing.content_model_hint")
+    expect(container.textContent).toContain("processing.content_classify_hint")
+    await click("automation.editor.save")
+    expect(mocks.client.activateRule.mock.calls[0]![0]).toMatchObject({
+      id: "second",
+      decisionModel: "decisions",
+      actions: contentRule.actions,
+    })
   })
   it.each(["generation", "decisions"])(
     "persists %s on only the selected rule and restores it in a new editor",

@@ -23,11 +23,13 @@ import { useProcessingEntryOverride } from "./processing-entry-override"
 export function DuplicateEntriesPanel({
   entryId,
   inputSeq,
+  engine,
   memberIds,
   cachedEntries,
 }: {
   entryId: string
   inputSeq?: number
+  engine?: "content-tags"
   memberIds: string[]
   cachedEntries: EntryProcessingRelatedEntry[]
 }) {
@@ -42,9 +44,10 @@ export function DuplicateEntriesPanel({
   const localUrl = useEntry(entryId, (entry) => entry.url)
   // 本组投影才决定详情身份，避免全局轮询或其他条目发布结果触发重复读取。
   const revision = JSON.stringify([role, cachedEntries])
-  const active = role?.kind === "keeper" && role.inputSeq === inputSeq
+  // 面板绑定打开时的引擎，避免相同数字落到另一套条目身份。
+  const active = role?.kind === "keeper" && role.inputSeq === inputSeq && role.engine === engine
   const signature = active ? JSON.stringify([role.relatedEntryIds, revision]) : ""
-  const cacheKey = duplicateGroupCacheKey(inputSeq, entryId, memberIds, revision)
+  const cacheKey = duplicateGroupCacheKey(inputSeq, entryId, memberIds, revision, engine)
   const signatureRef = useRef(signature)
   signatureRef.current = signature
   const requestRef = useRef<AbortController | null>(null)
@@ -58,7 +61,7 @@ export function DuplicateEntriesPanel({
   const [loading, setLoading] = useState(false)
   const [failed, setFailed] = useState(false)
   const [restored, setRestored] = useState(false)
-  const { setMode, busy, failed: restoreFailed } = useProcessingEntryOverride()
+  const { setMode, restoreContent, busy, failed: restoreFailed } = useProcessingEntryOverride()
 
   const load = useCallback(
     async (previous?: DuplicateGroup) => {
@@ -85,6 +88,7 @@ export function DuplicateEntriesPanel({
                   expectedFingerprint: previous.fingerprint,
                 }
               : undefined,
+            engine,
           )
         } catch (error) {
           // 组关系在翻页期间改变时重新读首屏，不把旧成员追加到新组。
@@ -95,7 +99,7 @@ export function DuplicateEntriesPanel({
             !current()
           )
             throw error
-          next = await loadDuplicateGroup(inputSeq, controller.signal)
+          next = await loadDuplicateGroup(inputSeq, controller.signal, undefined, engine)
           previous = undefined
         }
         if (!current()) return
@@ -111,7 +115,7 @@ export function DuplicateEntriesPanel({
         if (current()) setLoading(false)
       }
     },
-    [cacheKey, entryId, inputSeq, openingOwner, owner, signature],
+    [cacheKey, engine, entryId, inputSeq, openingOwner, owner, signature],
   )
 
   useEffect(() => {
@@ -226,7 +230,7 @@ export function DuplicateEntriesPanel({
               )}
               {member.canRestore &&
                 member.inputSeq !== null &&
-                member.overrideRevision !== null && (
+                (engine === "content-tags" || member.overrideRevision !== null) && (
                   <button
                     type="button"
                     disabled={busy || loading}
@@ -238,11 +242,13 @@ export function DuplicateEntriesPanel({
                         ownerRef.current !== openingOwner
                       )
                         return
-                      const success = await setMode(
-                        member.inputSeq!,
-                        "restore",
-                        member.overrideRevision!,
-                      )
+                      // 内容标签使用组指纹恢复，绝不把独立编号交给旧覆盖接口。
+                      const success =
+                        engine === "content-tags" && group
+                          ? await restoreContent(member.inputSeq!, group.fingerprint)
+                          : engine !== "content-tags"
+                            ? await setMode(member.inputSeq!, "restore", member.overrideRevision!)
+                            : false
                       if (success && ownerRef.current === openingOwner) {
                         clearDuplicateGroupCache()
                         setRestored(true)

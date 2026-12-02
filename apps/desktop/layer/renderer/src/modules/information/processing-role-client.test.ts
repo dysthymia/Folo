@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { oneTimeToken } from "~/lib/auth"
 
 import {
+  applyContentDedupeRoles,
   loadProcessingEntryRoles,
   processingEntryRolesResponseSchema,
   refreshServiceProcessingRoles,
@@ -17,8 +18,10 @@ import {
 vi.mock("~/lib/auth", () => ({ oneTimeToken: { generate: vi.fn() } }))
 const account = vi.hoisted(() => ({
   owner: "owner",
+  local: false,
   listener: null as null | ((state: { whoami: { id: string } }) => void),
 }))
+vi.mock("~/modules/ai-chat/local-provider", () => ({ isLocalFoloHost: () => account.local }))
 vi.mock("@follow/store/user/store", () => ({
   useUserStore: {
     getState: () => ({ whoami: { id: account.owner } }),
@@ -51,6 +54,7 @@ const roles = [
 ]
 
 afterEach(() => {
+  account.local = false
   account.owner = "owner"
   account.listener?.({ whoami: { id: account.owner } })
   vi.clearAllMocks()
@@ -62,6 +66,54 @@ afterEach(() => {
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 describe("processing role client", () => {
+  it("恢复响应废弃旧轮询，晚到的合并决定不能覆盖已恢复角色", async () => {
+    vi.mocked(oneTimeToken.generate).mockResolvedValue({ data: { token: "once" } } as Awaited<
+      ReturnType<typeof oneTimeToken.generate>
+    >)
+    let settle!: (response: Response) => void
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            settle = resolve
+          }),
+      ),
+    )
+    const polling = syncServiceProcessingRoles()
+    await flush()
+    expect(
+      applyContentDedupeRoles(
+        [{ ...roles[1]!, kind: "restored", engine: "content-tags" }],
+        "owner",
+        new AbortController().signal,
+      ),
+    ).toBe(true)
+    settle(new Response(JSON.stringify({ roles })))
+    await polling
+    expect(resolveEntryProcessingRole("entry-c")).toMatchObject({
+      kind: "restored",
+      engine: "content-tags",
+    })
+  })
+  it("本地角色从独立内容标签端点加载并保留引擎身份", async () => {
+    account.local = true
+    vi.mocked(oneTimeToken.generate).mockResolvedValue({ data: { token: "once" } } as Awaited<
+      ReturnType<typeof oneTimeToken.generate>
+    >)
+    const response = { roles: [{ ...roles[1]!, kind: "restored", engine: "content-tags" }] }
+    const fetcher = vi.fn(
+      async (_input: RequestInfo | URL) => new Response(JSON.stringify(response)),
+    )
+    vi.stubGlobal("fetch", fetcher)
+    const loaded = await loadProcessingEntryRoles(new AbortController().signal)
+    expect(fetcher.mock.calls[0]?.[0]).toBe("/information/v1/processing/content-dedupe/roles")
+    entryProcessingRoleActions.replaceServiceRoles(toServiceProcessingRoles(loaded.roles))
+    expect(resolveEntryProcessingRole("entry-c")).toMatchObject({
+      engine: "content-tags",
+      kind: "restored",
+    })
+  })
   it("完整角色响应中的轻量预览可验证并传递给列表缓存", () => {
     const preview = {
       itemId: "entry-b",

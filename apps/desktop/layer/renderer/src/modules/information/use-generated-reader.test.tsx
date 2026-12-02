@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   owner: "owner-a",
   entryId: undefined as string | undefined,
   unreadOnly: false,
+  timelineSortOrder: "desc" as "asc" | "desc",
   page: vi.fn(),
   entryState: vi.fn(),
   story: vi.fn(),
@@ -87,9 +88,12 @@ vi.mock("~/hooks/biz/useRouteParams", async () => {
 })
 vi.mock("~/hooks/biz/useNavigateEntry", () => ({ navigateEntry: mocks.navigate }))
 vi.mock("~/atoms/settings/general", () => ({
-  useGeneralSettingKey: () => mocks.unreadOnly,
+  useGeneralSettingKey: (key: string) =>
+    key === "timelineSortOrder" ? mocks.timelineSortOrder : mocks.unreadOnly,
   setGeneralSetting: mocks.setting,
 }))
+// 新综述正文独立验证，本测试只检查阅读状态模型，避免初始化真实认证客户端。
+vi.mock("./ContentStoryArticle", () => ({ ContentStoryArticle: () => null }))
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }))
 vi.mock("~/hooks/biz/useRenderStyle", () => ({ useRenderStyle: () => ({}) }))
 vi.mock("~/components/common/Focusable", () => ({
@@ -219,6 +223,7 @@ describe("共享原生阅读查询与异步归属", () => {
     mocks.owner = "owner-a"
     mocks.entryId = undefined
     mocks.unreadOnly = false
+    mocks.timelineSortOrder = "desc"
     renderContent = false
     readerSession(null, "clear")
     mocks.page.mockResolvedValue(page([entry("one")]))
@@ -382,6 +387,39 @@ describe("共享原生阅读查询与异步归属", () => {
     expect(mocks.page.mock.calls.at(-1)?.[0]).toMatchObject({ unreadOnly: true })
     await act(async () => reader.setUnreadOnly(false))
     expect(mocks.setting).toHaveBeenCalledWith("unreadOnly", false)
+  })
+
+  it("普通未读综述从第一页开始请求正序，分页沿用方向与正序快照", async () => {
+    const renderTimeline = async (nativeTimeline = true) => {
+      await act(async () =>
+        root.render(
+          <MemoryRouter>
+            <Harness enabled nativeTimeline={nativeTimeline} scope={{ mode: "stories" }} />
+          </MemoryRouter>,
+        ),
+      )
+    }
+    mocks.timelineSortOrder = "asc"
+    await renderTimeline()
+    const latestQueryKey = reader.queryKey
+    expect(mocks.page.mock.calls.at(-1)?.[0]).not.toHaveProperty("sortOrder")
+
+    mocks.unreadOnly = true
+    mocks.page.mockResolvedValueOnce(page([entry("oldest")], "oldest-first", "next"))
+    await renderTimeline()
+    expect(reader.queryKey).not.toBe(latestQueryKey)
+    expect(mocks.page.mock.calls.at(-1)?.[0]).toMatchObject({ unreadOnly: true, sortOrder: "asc" })
+    mocks.page.mockResolvedValueOnce(page([entry("next-newer")], "oldest-first"))
+    await act(async () => reader.loadMore())
+    expect(mocks.page.mock.calls.at(-1)?.[0]).toMatchObject({
+      sortOrder: "asc",
+      snapshotId: "oldest-first",
+      cursor: "next",
+    })
+    expect(reader.items.map((item) => item.id)).toEqual(["oldest", "next-newer"])
+
+    await renderTimeline(false)
+    expect(mocks.page.mock.calls.at(-1)?.[0]).not.toHaveProperty("sortOrder")
   })
 
   it("原生收藏范围忽略未读偏好，已读且收藏的Story仍显示", async () => {

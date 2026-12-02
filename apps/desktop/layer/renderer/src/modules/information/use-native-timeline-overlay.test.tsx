@@ -4,10 +4,24 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
+import type { ContentStoryPublications } from "./content-story-publications-client"
 import type { GeneratedFeedQuery, GeneratedReaderItem } from "./generated-feed-client"
 import type { GeneratedReader } from "./use-generated-reader"
 import { useNativeTimelineOverlay } from "./use-native-timeline-overlay"
 
+const publications = vi.hoisted(() => ({
+  value: null as ContentStoryPublications | null,
+  mode: "processed",
+  correction: 0,
+  refresh: vi.fn(async () => null),
+}))
+vi.mock("./content-story-publications-client", () => ({
+  useContentStoryPublications: () => ({ ...publications, ready: true }),
+}))
+vi.mock("jotai", async (original) => ({
+  ...(await original<typeof import("jotai")>()),
+  useAtomValue: () => publications.mode,
+}))
 const stores = vi.hoisted(() => ({
   data: {} as Record<
     string,
@@ -72,6 +86,9 @@ function makeReader(overrides: Partial<GeneratedReader> = {}): GeneratedReader {
   return {
     active: true,
     nativeTimeline: true,
+    owner: "owner",
+    queryKey: "scope",
+    query: { mode: "stories" },
     scope: { mode: "stories" },
     items: [story],
     target: { kind: "entry", entryId: "sdk-new" },
@@ -120,7 +137,13 @@ const host = document.createElement("div")
 document.body.append(host)
 const root = createRoot(host)
 let projection: GeneratedReader | null = null
-function Probe({ reader, entries }: { reader: GeneratedReader | null; entries: UseEntriesReturn }) {
+function Probe({
+  reader,
+  entries,
+}: {
+  reader: GeneratedReader | null
+  entries: Parameters<typeof useNativeTimelineOverlay>[1]
+}) {
   projection = useNativeTimelineOverlay(reader, entries)
   return null
 }
@@ -146,12 +169,74 @@ async function render(reader = makeReader(), entries = makeEntries()) {
   return projection!
 }
 afterEach(async () => {
+  publications.value = null
+  publications.mode = "processed"
+  publications.correction = 0
+  publications.refresh.mockClear()
   await act(() => root.render(null))
   projection = null
 })
 
 // 混合时间线必须保留 SDK 全集及各自游标，不能从服务库存或失败状态推断官方全集。
 describe("原生时间线双流投影", () => {
+  it("新综述替代成功覆盖的原文，原始模式和恢复后保留原文", async () => {
+    const published = { ...story, id: "cts_new", storyId: "cts_new" }
+    publications.value = {
+      items: [published],
+      coverage: [
+        {
+          storyId: published.storyId,
+          revision: 1,
+          title: published.title,
+          itemId: "sdk-new",
+          sourceKey: "feed/source",
+          inputSeq: 1,
+        },
+      ],
+    }
+    await render()
+    expect(projection?.items.map((item) => item.id)).toEqual(["story-row", "cts_new", "sdk-old"])
+    publications.mode = "original"
+    await render()
+    expect(projection?.items.some((item) => item.id === "sdk-new")).toBe(true)
+    publications.mode = "processed"
+    publications.value = { items: [published], coverage: [] }
+    await render()
+    expect(projection?.items.some((item) => item.id === "sdk-new")).toBe(true)
+  })
+  it("仅未读过滤掉综述仍保留覆盖，同id不同来源不隐藏", async () => {
+    publications.value = {
+      items: [],
+      coverage: [
+        {
+          storyId: "cts_absent",
+          revision: 1,
+          title: "不可见综述",
+          itemId: "sdk-new",
+          sourceKey: "feed/source",
+          inputSeq: 1,
+        },
+      ],
+    }
+    await render()
+    expect(projection?.items.some((item) => item.id === "sdk-new")).toBe(false)
+    publications.correction++
+    publications.value = {
+      items: [{ ...story, id: "cts_new", storyId: "cts_new" }],
+      coverage: [
+        {
+          storyId: "cts_new",
+          revision: 1,
+          title: "另一来源",
+          itemId: "sdk-new",
+          sourceKey: "feed/other",
+          inputSeq: 1,
+        },
+      ],
+    }
+    await render()
+    expect(projection?.items.some((item) => item.id === "sdk-new")).toBe(true)
+  })
   it("服务未采集的 SDK 条目仍保留，并按时间插入 Story", async () => {
     const result = await render()
     expect(result.items.map((item) => item.id)).toEqual(["sdk-new", "story-row", "sdk-old"])
@@ -253,5 +338,474 @@ describe("原生时间线双流投影", () => {
     expect(entries.fetchNextPage).not.toHaveBeenCalled()
     expect(reader.loadMore).toHaveBeenCalledOnce()
     expect(result.hasNextPage).toBe(true)
+  })
+  it("新原文暂存，当前文章的综述发布、修订和覆盖立即更新", async () => {
+    const reader = makeReader()
+    const entries = makeEntries()
+    await render(reader, entries)
+    stores.data = {
+      ...stores.data,
+      head: { ...stores.data["sdk-old"]!, publishedAt: new Date(date(14)) },
+    }
+    const updated = { ...story, revision: 2, title: "后台新修订" }
+    publications.value = {
+      items: [
+        updated,
+        { ...story, id: "cts_head", storyId: "cts_head", publishedAt: date(13) },
+        { ...story, id: "cts_unrelated", storyId: "cts_unrelated", publishedAt: date(14) },
+      ],
+      coverage: [
+        {
+          storyId: "cts_head",
+          revision: 1,
+          title: "综述",
+          itemId: "sdk-old",
+          sourceKey: "feed/source",
+          inputSeq: 1,
+        },
+      ],
+    }
+    stores.data["sdk-old"] = { ...stores.data["sdk-old"]!, read: true }
+    stores.collections = { ...stores.collections, "sdk-old": { entryId: "sdk-old" } }
+    await act(() =>
+      root.render(
+        <Probe reader={reader} entries={{ ...entries, entriesIds: ["head", "sdk-new"] }} />,
+      ),
+    )
+    expect(projection!.items.map((item) => item.id)).toEqual(["cts_head", "sdk-new", "story-row"])
+    expect(projection!.items.find((item) => item.id === "story-row")).toMatchObject({
+      revision: 2,
+      title: "后台新修订",
+    })
+    expect(projection!.items.some((item) => item.id === "sdk-old")).toBe(false)
+    expect(projection!.updatesAvailable).toBe(true)
+    expect(projection!.loading).toBe(false)
+  })
+  it("主动刷新等待官方首屏与新综述快照，完成后才应用新成员", async () => {
+    let finish!: () => void
+    const refetch = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve
+        }),
+    )
+    const reader = makeReader()
+    const entries = makeEntries({ refetch })
+    await render(reader, entries)
+    const before = projection!.items.map((item) => item.id)
+    publications.value = {
+      items: [{ ...story, id: "cts_head", storyId: "cts_head", publishedAt: date(13) }],
+      coverage: [],
+    }
+    let pending!: Promise<void>
+    await act(() => {
+      pending = projection!.refresh() as Promise<void>
+    })
+    expect(reader.refresh).toHaveBeenCalledOnce()
+    expect(publications.refresh).toHaveBeenCalledOnce()
+    let done = false
+    void pending.then(() => {
+      done = true
+    })
+    await act(() => {
+      finish()
+    })
+    expect(done).toBe(false)
+    expect(projection!.items.map((item) => item.id)).toEqual(before)
+    await act(() =>
+      root.render(
+        <Probe
+          reader={{ ...reader, page: { ...reader.page!, snapshotId: "new-snapshot" } }}
+          entries={entries}
+        />,
+      ),
+    )
+    await pending
+    expect(done).toBe(true)
+    expect(projection!.items[0]!.id).toBe("cts_head")
+    expect(projection!.updatesAvailable).toBe(false)
+  })
+  it("翻页仅追加更早内容，不能夹带后台新头条", async () => {
+    const reader = makeReader()
+    const entries = makeEntries({ hasNextPage: true })
+    await render(reader, entries)
+    stores.data = {
+      ...stores.data,
+      head: { ...stores.data["sdk-old"]!, publishedAt: new Date(date(14)) },
+      tail: { ...stores.data["sdk-old"]!, publishedAt: new Date(date(8)) },
+    }
+    await act(() =>
+      root.render(
+        <Probe
+          reader={reader}
+          entries={{ ...entries, entriesIds: ["head", "sdk-new", "sdk-old", "tail"] }}
+        />,
+      ),
+    )
+    await act(async () => {
+      await projection!.loadMore()
+    })
+    expect(projection!.items.map((item) => item.id)).toEqual([
+      "sdk-new",
+      "story-row",
+      "sdk-old",
+      "tail",
+    ])
+    expect(projection!.updatesAvailable).toBe(true)
+  })
+  it("人工恢复已加载的隐藏原文即时生效，但不加入后台头条", async () => {
+    publications.value = {
+      items: [],
+      coverage: [
+        {
+          storyId: "cts_x",
+          revision: 1,
+          title: "综述",
+          itemId: "sdk-old",
+          sourceKey: "feed/source",
+          inputSeq: 1,
+        },
+      ],
+    }
+    const reader = makeReader()
+    const entries = makeEntries()
+    await render(reader, entries)
+    expect(projection!.items.map((item) => item.id)).toEqual(["sdk-new", "story-row"])
+    stores.data = {
+      ...stores.data,
+      head: { ...stores.data["sdk-old"]!, publishedAt: new Date(date(14)) },
+    }
+    publications.value = { items: [], coverage: [] }
+    publications.correction++
+    await act(() =>
+      root.render(
+        <Probe
+          reader={reader}
+          entries={{ ...entries, entriesIds: ["head", "sdk-new", "sdk-old"] }}
+        />,
+      ),
+    )
+    expect(projection!.items.map((item) => item.id)).toEqual(["sdk-new", "story-row", "sdk-old"])
+  })
+  it("切换账号或范围时不暴露旧快照", async () => {
+    await render()
+    await act(() =>
+      root.render(
+        <Probe
+          reader={makeReader({ owner: "other", loading: true, page: null })}
+          entries={makeEntries({ entriesIds: [], isLoading: true })}
+        />,
+      ),
+    )
+    expect(projection!.items).toEqual([])
+    expect(projection!.loading).toBe(true)
+  })
+  it("分页渲染晚于请求完成通知时仍追加旧文章", async () => {
+    const reader = makeReader()
+    const entries = { ...makeEntries({ hasNextPage: true }), paginationPageCount: 1 }
+    await render(reader, entries)
+    await act(async () => {
+      await projection!.loadMore()
+    })
+    stores.data = {
+      ...stores.data,
+      tail: { ...stores.data["sdk-old"]!, publishedAt: new Date(date(8)) },
+    }
+    await act(() =>
+      root.render(
+        <Probe
+          reader={reader}
+          entries={
+            {
+              ...entries,
+              entriesIds: ["sdk-new", "sdk-old", "tail"],
+              paginationPageCount: 2,
+            } as typeof entries
+          }
+        />,
+      ),
+    )
+    expect(projection!.items.map((item) => item.id)).toEqual([
+      "sdk-new",
+      "story-row",
+      "sdk-old",
+      "tail",
+    ])
+  })
+  it("正序仅释放双流共同覆盖范围，迟到的官方第二页不会带入后台新缓存", async () => {
+    const query = { mode: "stories", unreadOnly: true, sortOrder: "asc" } as const
+    const first = makeReader({
+      query,
+      hasNextPage: true,
+      page: { ...makeReader().page!, nextCursor: "story-next" },
+    })
+    const entries = {
+      ...makeEntries({ entriesIds: ["sdk-old", "sdk-new"], hasNextPage: true }),
+      paginationBoundary: date(12),
+      paginationPageCount: 1,
+    }
+    await render(first, entries)
+    expect(projection!.items.map((item) => item.id)).toEqual(["sdk-old", "story-row"])
+    await act(async () => projection!.loadMore())
+
+    // 快照中的原文先缓冲；晚到的综述页扩大共同范围而不接受后台提前出现的原文。
+    const nextStory = { ...story, id: "story-next", storyId: "story-next", publishedAt: date(13) }
+    const second = makeReader({ query, items: [story, nextStory] })
+    stores.data = {
+      ...stores.data,
+      head: { ...stores.data["sdk-old"]!, publishedAt: new Date(date(9)) },
+      tail: { ...stores.data["sdk-old"]!, publishedAt: new Date(date(13)) },
+    }
+    await act(() =>
+      root.render(
+        <Probe
+          reader={second}
+          entries={{ ...entries, entriesIds: ["head", "sdk-old", "sdk-new"] }}
+        />,
+      ),
+    )
+    expect(projection!.items.map((item) => item.id)).toEqual(["sdk-old", "story-row", "sdk-new"])
+    await act(() =>
+      root.render(
+        <Probe
+          reader={second}
+          entries={{
+            ...entries,
+            entriesIds: ["head", "sdk-old", "sdk-new", "tail"],
+            paginationBoundary: date(13),
+            paginationPageCount: 2,
+          }}
+        />,
+      ),
+    )
+    expect(projection!.items.map((item) => item.id)).toEqual([
+      "sdk-old",
+      "story-row",
+      "sdk-new",
+      "story-next",
+      "tail",
+    ])
+    expect(projection!.updatesAvailable).toBe(true)
+  })
+
+  it("正序处理更新保持已发布综述位置，原文恢复仍受共同页尾限制", async () => {
+    const hidden = new Set(["sdk-new"])
+    const query = { mode: "stories", unreadOnly: true, sortOrder: "asc" } as const
+    const reader = makeReader({
+      query,
+      hasNextPage: true,
+      page: { ...makeReader().page!, nextCursor: "story-next" },
+    })
+    const entries = {
+      ...makeEntries({ entriesIds: ["sdk-old"], hasNextPage: true }),
+      rawEntryIds: ["sdk-old", "sdk-new"],
+      paginationBoundary: date(12),
+      paginationPageCount: 1,
+      isEntryHidden: (id: string) => hidden.has(id),
+    }
+    await render(reader, entries)
+    expect(projection!.items.map((item) => item.id)).toEqual(["sdk-old", "story-row"])
+    const revised = { ...story, revision: 2, publishedAt: date(15), title: "原位更新" }
+    const related = { ...story, id: "cts_related", storyId: "cts_related", publishedAt: date(10) }
+    publications.value = {
+      items: [revised, related],
+      coverage: [
+        {
+          storyId: related.storyId,
+          revision: 1,
+          title: related.title,
+          itemId: "sdk-old",
+          sourceKey: "feed/source",
+          inputSeq: 1,
+        },
+      ],
+    }
+    hidden.clear()
+    await act(() =>
+      root.render(
+        <Probe reader={reader} entries={{ ...entries, entriesIds: entries.rawEntryIds }} />,
+      ),
+    )
+    expect(projection!.items.map((item) => item.id)).toEqual(["cts_related", "story-row"])
+    expect(projection!.items.at(-1)).toMatchObject({
+      revision: 2,
+      publishedAt: date(11),
+      title: "原位更新",
+    })
+    expect(projection!.updatesAvailable).toBe(false)
+
+    publications.value = {
+      ...publications.value,
+      items: [revised, { ...related, revision: 2, publishedAt: date(16), title: "关联综述新修订" }],
+    }
+    await act(() =>
+      root.render(
+        <Probe reader={reader} entries={{ ...entries, entriesIds: entries.rawEntryIds }} />,
+      ),
+    )
+    expect(projection!.items[0]).toMatchObject({
+      id: related.id,
+      revision: 2,
+      publishedAt: date(10),
+      title: "关联综述新修订",
+    })
+
+    publications.value = { items: [revised], coverage: [] }
+    await act(() =>
+      root.render(
+        <Probe
+          reader={makeReader({ query })}
+          entries={{ ...entries, entriesIds: entries.rawEntryIds }}
+        />,
+      ),
+    )
+    expect(projection!.items.map((item) => item.id)).toEqual(["sdk-old", "story-row", "sdk-new"])
+  })
+
+  it("正序全隐藏原文页只发起一次自动翻页，通知迟到时仍展示新页", async () => {
+    const reader = makeReader({ query: { mode: "stories", unreadOnly: true, sortOrder: "asc" } })
+    const entries = {
+      ...makeEntries({ entriesIds: [], hasNextPage: true }),
+      rawEntryIds: ["sdk-old"],
+      paginationBoundary: date(10),
+      paginationPageCount: 1,
+    }
+    await render(reader, entries)
+    expect(projection!.items).toEqual([])
+    expect(entries.fetchNextPage).toHaveBeenCalledOnce()
+
+    await act(() =>
+      root.render(
+        <Probe
+          reader={reader}
+          entries={{
+            ...entries,
+            entriesIds: ["sdk-new"],
+            rawEntryIds: ["sdk-old", "sdk-new"],
+            paginationBoundary: date(12),
+            paginationPageCount: 2,
+          }}
+        />,
+      ),
+    )
+    expect(projection!.items.map((item) => item.id)).toEqual(["story-row", "sdk-new"])
+    expect(entries.fetchNextPage).toHaveBeenCalledOnce()
+  })
+  it("去重即时隐藏与恢复已加载原文，不依赖远程缓存仍保有该文章", async () => {
+    const hidden = new Set<string>()
+    const entries = { ...makeEntries(), isEntryHidden: (id: string) => hidden.has(id) }
+    const reader = makeReader()
+    await render(reader, entries)
+    stores.data = {
+      ...stores.data,
+      head: { ...stores.data["sdk-old"]!, publishedAt: new Date(date(14)) },
+    }
+    const latest = { ...entries, entriesIds: ["head"] }
+    await act(() => root.render(<Probe reader={reader} entries={latest} />))
+    expect(projection!.items.map((item) => item.id)).toEqual(["sdk-new", "story-row", "sdk-old"])
+    hidden.add("sdk-old")
+    await act(() =>
+      root.render(
+        <Probe
+          reader={reader}
+          entries={{ ...latest, isEntryHidden: (id: string) => hidden.has(id) }}
+        />,
+      ),
+    )
+    expect(projection!.items.map((item) => item.id)).toEqual(["sdk-new", "story-row"])
+    hidden.clear()
+    await act(() =>
+      root.render(
+        <Probe
+          reader={reader}
+          entries={{ ...latest, isEntryHidden: (id: string) => hidden.has(id) }}
+        />,
+      ),
+    )
+    expect(projection!.items.map((item) => item.id)).toEqual(["sdk-new", "story-row", "sdk-old"])
+  })
+  it("仅去重或综述更新不提示待刷新；选中的综述采用新修订", async () => {
+    const reader = makeReader({ target: { kind: "story", storyId: story.storyId } })
+    const entries = makeEntries()
+    await render(reader, entries)
+    publications.value = { items: [{ ...story, revision: 2, title: "新修订" }], coverage: [] }
+    await act(() => root.render(<Probe reader={reader} entries={entries} />))
+    expect(projection!.selected).toMatchObject({ revision: 2, title: "新修订" })
+    expect(projection!.updatesAvailable).toBe(false)
+  })
+  it("原始模式保留原文；撤回已发布综述后恢复当前库存的来源", async () => {
+    const published = { ...story, id: "cts_live", storyId: "cts_live" }
+    const reader = makeReader()
+    const entries = makeEntries()
+    publications.value = {
+      items: [published],
+      coverage: [
+        {
+          storyId: published.storyId,
+          revision: 1,
+          title: published.title,
+          itemId: "sdk-old",
+          sourceKey: "feed/source",
+          inputSeq: 1,
+        },
+      ],
+    }
+    await render(reader, entries)
+    publications.value = { items: [], coverage: [] }
+    await act(() => root.render(<Probe reader={reader} entries={entries} />))
+    expect(projection!.items.map((item) => item.id)).toEqual(["sdk-new", "story-row", "sdk-old"])
+    expect(projection!.updatesAvailable).toBe(false)
+    publications.mode = "original"
+    publications.value = {
+      items: [published],
+      coverage: [
+        {
+          storyId: published.storyId,
+          revision: 1,
+          title: published.title,
+          itemId: "sdk-old",
+          sourceKey: "feed/source",
+          inputSeq: 1,
+        },
+      ],
+    }
+    await act(() => root.render(<Probe reader={reader} entries={entries} />))
+    expect(projection!.items.some((item) => item.id === "sdk-old")).toBe(true)
+  })
+  it("综述替代页尾原文后翻页，仍不放入后台新原文", async () => {
+    const reader = makeReader({ items: [] })
+    const entries = { ...makeEntries({ hasNextPage: true }), paginationPageCount: 1 }
+    publications.value = {
+      items: [{ ...story, id: "cts_live", storyId: "cts_live", publishedAt: date(15) }],
+      coverage: ["sdk-new", "sdk-old"].map((id) => ({
+        storyId: "cts_live",
+        revision: 1,
+        title: "综述",
+        itemId: id,
+        sourceKey: "feed/source",
+        inputSeq: 1,
+      })),
+    }
+    await render(reader, entries)
+    stores.data = {
+      ...stores.data,
+      head: { ...stores.data["sdk-old"]!, publishedAt: new Date(date(14)) },
+      tail: { ...stores.data["sdk-old"]!, publishedAt: new Date(date(8)) },
+    }
+    await act(() =>
+      root.render(
+        <Probe
+          reader={reader}
+          entries={
+            {
+              ...entries,
+              entriesIds: ["head", "sdk-new", "sdk-old", "tail"],
+              paginationPageCount: 2,
+            } as typeof entries
+          }
+        />,
+      ),
+    )
+    expect(projection!.items.map((item) => item.id)).toEqual(["cts_live", "tail"])
   })
 })

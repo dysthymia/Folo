@@ -22,6 +22,7 @@ import { useFeedQuery } from "~/queries/feed"
 import { useFeedHeaderTitle } from "~/store/feed/hooks"
 
 import { generatedItemKey } from "../information/generated-feed-identity"
+import { InformationReleaseNotice } from "../information/InformationReleaseNotice"
 import { useNativeReader } from "../information/native-reader-context"
 import { NativeReaderFilters } from "../information/NativeReaderFilters"
 import { NativeReaderRow } from "../information/NativeReaderRow"
@@ -39,7 +40,10 @@ import { useNavigateFirstEntry } from "./hooks/useNavigateFirstEntry"
 import { EntryListHeader } from "./layouts/EntryListHeader"
 import { EntryEmptyList, EntryList } from "./list"
 import { canFetchNextPage } from "./next-page"
-import { shouldScrollTimelineToTopOnRefreshStateChange } from "./refresh-reset"
+import {
+  shouldScrollTimelineToTopOnRefreshStateChange,
+  useManualTimelineRefresh,
+} from "./refresh-reset"
 import {
   shouldResetScrollOnTimelineIdentityChange,
   shouldSuspendMarkReadForScrollReset,
@@ -149,12 +153,15 @@ function EntryColumnContent() {
     unreadSyncService.markEntryAsRead(activeEntryId)
   }, [activeEntryId, entry?.feedId, isCollection, isPendingEntry, isLoggedIn, generated])
 
-  // 双流分页仍沿用原生分页语义，不能把加载下一页误认为刷新而清空滚动位置。
-  const isRefreshing = generated
-    ? reader.loading && !reader.isFetchingNextPage
-    : state.isFetching && !state.isFetchingNextPage
-  const isLoading = generated ? reader.loading && !reader.failed : state.isLoading
-  const refetch = generated ? reader.refresh : actions.refetch
+  // 已有内容时后台读取继续保留阅读界面；刷新按钮只跟随用户主动发起的操作。
+  const isLoading = generated
+    ? reader.loading && !reader.failed && reader.items.length === 0
+    : state.isLoading
+  const { refetch, isRefreshing: isManualRefreshing } = useManualTimelineRefresh(
+    generated ? reader.refresh : actions.refetch,
+    timelineIdentity,
+  )
+  const isRefreshing = isLoading || isManualRefreshing
   const pauseScrollMarkRead = useScrollMarkReadGracePeriod(
     isRefreshing,
     undefined,
@@ -321,6 +328,7 @@ function EntryColumnContent() {
         fetchedTime={state.fetchedTime}
       />
 
+      <InformationReleaseNotice />
       <NativeReaderFilters />
       <EntryColumnWrapper
         ref={(element) => {

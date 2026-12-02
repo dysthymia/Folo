@@ -3,6 +3,7 @@ import { z } from "zod"
 
 import { oneTimeToken } from "~/lib/auth"
 
+import type { ReadingRequestError } from "./processing-reader-client"
 import {
   loadReadingSnapshot,
   loadReadingSnapshotPage,
@@ -16,16 +17,48 @@ import {
   readingStorySchema,
   researchPackSchema,
 } from "./processing-reader-client"
+import { informationReleaseMismatchEvent } from "./request-init"
 
 vi.mock("~/lib/auth", () => ({ oneTimeToken: { generate: vi.fn() } }))
 
 afterEach(() => {
   vi.clearAllMocks()
   vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
   document.documentElement.removeAttribute("data-information-page")
 })
 
 describe("本机阅读无需官方一次性凭据", () => {
+  it("本机读取和正常凭据提交均将版本409保留为version，不误报生成失败", async () => {
+    const dispatchEvent = vi.fn()
+    vi.stubGlobal("window", { location: new URL("http://local.folo.is:3099"), dispatchEvent })
+    vi.stubEnv("VITE_FOLO_LOCAL_RELEASE_ID", "old-page")
+    document.documentElement.setAttribute("data-information-page", "")
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        Response.json(
+          { error: "local_release_mismatch" },
+          { status: 409, headers: { "X-Folo-Local-Release": "new-server" } },
+        ),
+      ),
+    )
+    vi.mocked(oneTimeToken.generate).mockResolvedValue({ data: { token: "official" } } as never)
+    for (const body of [undefined, { entries: [] }]) {
+      await expect(
+        readingRequest(
+          body ? "processing/content-tags/query" : "reading-snapshot",
+          z.object({}),
+          new AbortController().signal,
+          body,
+        ),
+      ).rejects.toMatchObject({ kind: "version" } satisfies Partial<ReadingRequestError>)
+    }
+    expect(
+      dispatchEvent.mock.calls.some(([event]) => event.type === informationReleaseMismatchEvent),
+    ).toBe(true)
+    expect(oneTimeToken.generate).toHaveBeenCalledTimes(1)
+  })
   it("读取本机快照不调用 generate，写入继续获取官方凭据", async () => {
     vi.stubGlobal("window", {
       location: new URL("http://local.folo.is:3011"),

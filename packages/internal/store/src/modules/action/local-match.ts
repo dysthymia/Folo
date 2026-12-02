@@ -303,3 +303,20 @@ export const getLocalActionSilenceEntryIds = (entryIds: string[]) =>
     const entry = getEntry(entryId)
     return entry && !entry.read && isEntrySilencedByLocalActions(entryId)
   })
+
+// 仅对启用后新进入的未读原文执行跨端同步，旧库存和虚化条目保持原读态。
+export const getNewBlockedEntryIds = (
+  entryIds: string[],
+  since: number,
+  queued: ReadonlySet<string>,
+) =>
+  entryIds.filter((id) => {
+    if (queued.has(id)) return false
+    const entry = getEntry(id)
+    return (
+      entry?.read === false &&
+      Boolean(entry.feedId || entry.inboxHandle) &&
+      +new Date(entry.insertedAt) >= since &&
+      isEntryBlockedByLocalActions(id)
+    )
+  })

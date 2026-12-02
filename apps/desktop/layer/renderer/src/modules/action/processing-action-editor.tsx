@@ -64,11 +64,20 @@ export function ProcessingActionEditor({
           )}
           {action.type === "ai_classify" && (
             <>
-              <p className="text-sm text-text-secondary">{t("processing.classify_hint")}</p>
-              <SemanticTagPicker
-                value={action.tagIds}
-                onChange={(tagIds) => update(index, { ...action, tagIds })}
-              />
+              {/* 内容标签自动生成，隐藏旧选择但原样保留其回滚字段。 */}
+              <p className="text-sm text-text-secondary">
+                {t(
+                  action.engine === "content"
+                    ? "processing.content_classify_hint"
+                    : "processing.classify_hint",
+                )}
+              </p>
+              {action.engine !== "content" && (
+                <SemanticTagPicker
+                  value={action.tagIds}
+                  onChange={(tagIds) => update(index, { ...action, tagIds })}
+                />
+              )}
             </>
           )}
           {action.type === "attention" && (
@@ -201,7 +210,13 @@ export function ProcessingActionEditor({
           )}
           {action.type === "ai_dedupe" && (
             <>
-              <p className="text-sm text-text-secondary">{t("processing.dedupe_hint")}</p>
+              <p className="text-sm text-text-secondary">
+                {t(
+                  action.engine === "content"
+                    ? "processing.content_dedupe_hint"
+                    : "processing.dedupe_hint",
+                )}
+              </p>
               {isInheritedScope(action.scope) && !expandedScopes[index] ? (
                 <div className="space-y-1">
                   <p className="text-sm font-medium">{t("processing.dedupe_scope")}</p>
@@ -245,6 +260,11 @@ export function ProcessingActionEditor({
           )}
           {action.type === "ai_aggregate" && (
             <>
+              {action.engine === "content" && (
+                <p className="text-sm text-text-secondary">
+                  {t("processing.content_aggregate_hint")}
+                </p>
+              )}
               <ProcessingPresetPicker
                 targets={["ai_aggregate.createPrompt", "topic"]}
                 initialTarget={action.mode === "topic" ? "topic" : "ai_aggregate.createPrompt"}
@@ -379,7 +399,10 @@ export function ProcessingActionEditor({
           className={processingButtonClass}
           disabled={actions.some((action) => action.type === "ai_classify")}
           onClick={() =>
-            onChange([...actions, { type: "ai_classify", tagIds: [...semanticTagIds] }])
+            onChange([
+              ...actions,
+              { type: "ai_classify", engine: "content", tagIds: [...semanticTagIds] },
+            ])
           }
         >
           {t("processing.add_classify")}
@@ -421,7 +444,9 @@ export function ProcessingActionEditor({
           type="button"
           className={processingButtonClass}
           disabled={actions.some((action) => action.type === "ai_dedupe")}
-          onClick={() => onChange([...actions, { type: "ai_dedupe", scope: { all: true } }])}
+          onClick={() =>
+            onChange([...actions, { type: "ai_dedupe", engine: "content", scope: { all: true } }])
+          }
         >
           {t("processing.add_dedupe")}
         </button>

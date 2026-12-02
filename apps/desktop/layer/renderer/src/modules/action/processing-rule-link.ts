@@ -181,6 +181,7 @@ export function prepareDedupeRule(
     version: 1,
     executionLocation: "processing_service",
     when: { anyOf: [{ allOf: [{ field: "source_id", operator: "in", value: sourceKeys }] }] },
-    actions: [{ type: "ai_dedupe", scope: { all: true } }],
+    // 新建草稿进入内容去重，已存在的旧规则按原样返回。
+    actions: [{ type: "ai_dedupe", engine: "content", scope: { all: true } }],
   }
 }

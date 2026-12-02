@@ -15,6 +15,7 @@ import { EntryContent } from "~/modules/entry-content/components/entry-content"
 import { EntryScrollingAndNavigationHandler } from "~/modules/entry-content/components/entry-content/EntryScrollingAndNavigationHandler"
 import { WrappedElementProvider } from "~/providers/wrapped-element-provider"
 
+import { ContentStoryArticle } from "./ContentStoryArticle"
 import { GeneratedEntryControls } from "./GeneratedEntryControls"
 import { InformationIntegration } from "./InformationIntegration"
 import { useNativeReader } from "./native-reader-context"
@@ -120,7 +121,13 @@ function NativeStoryContent({ className }: { className?: string }) {
             className={cn(readableContentMaxWidthClassName, "mx-auto mb-32 mt-20 px-4")}
             style={renderStyle}
           >
-            {link?.kind === "merged" ? (
+            {reader.storyId.startsWith("cts_") ? (
+              <ContentStoryArticle
+                storyId={reader.storyId}
+                revision={reader.selected?.kind === "story" ? reader.selected.revision : undefined}
+                onReady={confirmRead}
+              />
+            ) : link?.kind === "merged" ? (
               <Link
                 className="text-accent underline"
                 to={storyReaderLocation(pathname, params, link.mergedInto)}
@@ -144,12 +151,14 @@ function NativeStoryContent({ className }: { className?: string }) {
                 onReady={confirmRead}
               />
             )}
-            <button
-              className="mt-5 text-xs text-text-secondary"
-              onClick={() => setTools((previous) => !previous)}
-            >
-              {t("processing.generated.tools")}
-            </button>
+            {!reader.storyId.startsWith("cts_") && (
+              <button
+                className="mt-5 text-xs text-text-secondary"
+                onClick={() => setTools((previous) => !previous)}
+              >
+                {t("processing.generated.tools")}
+              </button>
+            )}
             {tools && (
               <div className="mt-3 space-y-4">
                 <InformationIntegration storyId={reader.storyId} />

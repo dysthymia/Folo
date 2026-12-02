@@ -5,12 +5,7 @@ import type { EntrySortOrder, UseEntriesReturn } from "./types"
 
 export function isTimelineEntriesSource({
   feedId,
-  inboxId,
   isCollection,
-  feedIdList,
-  listId,
-  view,
-  hasInboxSubscriptions = false,
 }: {
   feedId?: string
   inboxId?: string
@@ -20,16 +15,8 @@ export function isTimelineEntriesSource({
   view?: FeedViewType
   hasInboxSubscriptions?: boolean
 }) {
-  // 邮件接口没有正序分页；聚合邮件的完整时间线必须让显示顺序和游标统一降序。
-  const includesInboxTimeline =
-    hasInboxSubscriptions &&
-    !feedId &&
-    !feedIdList &&
-    !listId &&
-    (view === undefined || view === FeedViewType.All || view === FeedViewType.Articles)
-  return (
-    !inboxId && isCollection !== true && feedId !== FEED_COLLECTION_LIST && !includesInboxTimeline
-  )
+  // 邮件通过有界完整目录支持正序；收藏仍按收藏时间倒序展示。
+  return isCollection !== true && feedId !== FEED_COLLECTION_LIST
 }
 
 export function getEffectiveEntrySortOrder({
@@ -81,10 +68,14 @@ export const getEntryTitleDedupeKey = (title?: string | null) => {
 export const dedupeEntryIdsByTitle = ({
   entryIds,
   getTitle,
+  contentTagDedupeManaged = false,
 }: {
   entryIds: string[]
   getTitle: (entryId: string) => string | null | undefined
+  contentTagDedupeManaged?: boolean
 }) => {
+  // 内容标签引擎接管后只按内容关系折叠，保留同标题的不同文章。
+  if (contentTagDedupeManaged) return [...new Set(entryIds)]
   const seenTitleKeys = new Set<string>()
 
   return entryIds.filter((entryId) => {

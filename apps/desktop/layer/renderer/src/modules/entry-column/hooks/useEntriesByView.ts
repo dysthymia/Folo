@@ -57,6 +57,7 @@ const useRemoteEntries = (
   chronological = false,
 ): RemoteEntriesReturn & {
   paginationBoundary?: string
+  paginationPageCount: number
   loadedEntryRefs?: LoadedEntryRef[]
 } => {
   const { feedId, view, inboxId, listId, isCollection } = useRouteParams()
@@ -105,7 +106,7 @@ const useRemoteEntries = (
         aiTimelineEnabled &&
         aiEnabled &&
         effectiveSortOrder === "desc" && { aiSort: true }),
-      sortOrder: chronological ? "desc" : effectiveSortOrder,
+      sortOrder: effectiveSortOrder,
     }
 
     if (feedId && listId && isBizId(feedId)) {
@@ -153,19 +154,31 @@ const useRemoteEntries = (
   }, [aiSortError, setAiTimelineEnabled, t])
 
   // 首屏刷新成功的时间来自真实响应；翻页不能推进「标记上方已读」的插入边界。
-  const refetch = useCallback(async () => void query.refetch(), [query])
-  const fetchNextPage = useCallback(async () => void query.fetchNextPage(), [query])
+  const refetch = useCallback(async () => {
+    // 主动刷新必须等待远程响应，不能提前结束刷新按钮的状态。
+    await query.refetch()
+  }, [query])
+  const fetchNextPage = useCallback(async () => {
+    // 快照追加必须等待分页响应，不能在请求刚发出时就宣布完成。
+    await query.fetchNextPage()
+  }, [query])
 
   if (!query.data || query.isLoading) {
-    return getRemoteEntriesFallback(query, refetch)
+    return {
+      ...getRemoteEntriesFallback(query, refetch),
+      queryKey: query.queryKey,
+      paginationPageCount: 0,
+    }
   }
   return {
     entriesIds: query.entriesIds,
+    paginationPageCount: query.data.pages.length,
     hasNext: query.hasNextPage,
     refetch,
 
     fetchNextPage,
-    isLoading: query.isFetching,
+    // 已有列表的后台读取和分页不是首屏加载，不能让阅读界面进入刷新状态。
+    isLoading: query.isLoading,
     isRefetching: query.isRefetching,
     // A failed next page keeps the loaded pages usable; only a first page without data is not ready.
     isReady: Boolean(query.data),
@@ -186,7 +199,7 @@ function getEntryIdsFromMultiplePlace(...entryIds: Array<string[] | undefined | 
   return entryIds.find((ids) => ids?.length) ?? []
 }
 
-const useLocalEntries = (): UseEntriesReturn => {
+const useLocalEntries = (): UseEntriesReturn & { paginationPageCount: number } => {
   const { feedId, view, inboxId, listId, isCollection } = useRouteParams()
   const isPreview = useIsPreviewFeed()
   const unreadOnly = useGeneralSettingKey("unreadOnly")
@@ -338,6 +351,7 @@ const useLocalEntries = (): UseEntriesReturn => {
 
   return {
     entriesIds: entries,
+    paginationPageCount: page + 1,
     hasNext,
     refetch,
     fetchNextPage: fetchNextPage as () => Promise<void>,
@@ -353,6 +367,10 @@ const useLocalEntries = (): UseEntriesReturn => {
 }
 
 export const useEntriesByView = ({ onReset }: { onReset?: () => void }) => {
+  const onResetRef = useRef(onReset)
+  useEffect(() => {
+    onResetRef.current = onReset
+  }, [onReset])
   const { view, listId, isCollection } = useRouteParams()
   const isPreview = useIsPreviewFeed()
   const user = useWhoami()
@@ -397,33 +415,26 @@ export const useEntriesByView = ({ onReset }: { onReset?: () => void }) => {
   const processingRoleRevision = useEntryProcessingRolesRevision()
   // 「原始内容」只跳过这一处过滤：范围与排序不变，因此计数随之恢复（§6 场景一）。
   const timelineContentMode = useAtomValue(timelineContentModeAtom)
-  const entryIds = useMemo(() => {
-    void processingRoleRevision
-
-    // 收藏与预览仍是原文范围，不能因处理模式隐藏已收藏或尚未订阅的内容。
-    if (timelineContentMode === "original" || isCollection || isPreview) return rawEntryIds
-
-    return rawEntryIds.filter(
-      (entryId) => !isEntryHiddenByProcessingRole(entryId, { localDedupe: semanticDedupeEnabled }),
-    )
-  }, [
-    rawEntryIds,
-    semanticDedupeEnabled,
-    processingRoleRevision,
-    timelineContentMode,
-    isCollection,
-    isPreview,
-  ])
-
-  const isFetchingFirstPage = remoteQuery.isFetching && !remoteQuery.isFetchingNextPage
+  const isEntryHidden = useCallback(
+    (entryId: string) => {
+      void processingRoleRevision
+      // 已加载库存也复用同一角色判定；远程缓存缩减不能冒充去重隐藏。
+      if (timelineContentMode === "original" || isCollection || isPreview) return false
+      return isEntryHiddenByProcessingRole(entryId, { localDedupe: semanticDedupeEnabled })
+    },
+    [semanticDedupeEnabled, processingRoleRevision, timelineContentMode, isCollection, isPreview],
+  )
+  const entryIds = useMemo(
+    () => rawEntryIds.filter((id) => !isEntryHidden(id)),
+    [rawEntryIds, isEntryHidden],
+  )
 
   useEffect(() => {
-    if (isFetchingFirstPage) {
-      nextFrame(() => {
-        onReset?.()
-      })
-    }
-  }, [isFetchingFirstPage, query.queryKey])
+    // 仅切换查询范围时重置；SDK 的后台 refetch 不代表用户要求回到顶部。
+    return nextFrame(() => {
+      onResetRef.current?.()
+    })
+  }, [remoteQuery.queryKey])
 
   const groupByDate = useGeneralSettingKey("groupByDate")
   const groupedCounts: number[] | undefined = useMemo(() => {
@@ -471,8 +482,15 @@ export const useEntriesByView = ({ onReset }: { onReset?: () => void }) => {
       void unreadSyncService.refresh({ calibrate: true })
       return promise
     }, [localQuery, remoteQuery]),
+    // 阅读快照保留被处理规则隐藏的已加载原文，以便人工恢复时原位显示。
+    rawEntryIds,
+    isEntryHidden,
     entriesIds: entryIds,
     paginationBoundary: remoteQuery.isReady ? remoteQuery.paginationBoundary : undefined,
+    // 页数只随真正加载的页推进，用于识别晚于请求完成通知的分页渲染。
+    paginationPageCount: remoteQuery.isReady
+      ? remoteQuery.paginationPageCount
+      : localQuery.paginationPageCount,
     groupedCounts,
     isFetching: remoteQuery.isFetching,
     isFetchingNextPage: remoteQuery.isFetchingNextPage,

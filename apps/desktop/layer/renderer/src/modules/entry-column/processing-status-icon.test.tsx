@@ -84,13 +84,18 @@ describe("条目 AI 状态图标", () => {
     })
   })
 
-  it("尚未处理时保留状态提示，不提供失效的详情按钮", async () => {
-    mocks.processed = false
+  it.each([false, null])("未处理或状态未知时不显示旧规则图标（%s）", async (processed) => {
+    mocks.processed = processed
     await render()
     expect(container.querySelector("button")).toBeNull()
-    expect(container.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe(
-      "processing.status.no_completed_result",
-    )
+    expect(container.querySelector('[role="img"]')).toBeNull()
     expect(mocks.present).not.toHaveBeenCalled()
+  })
+
+  it("已确认完成的旧规则保留正向状态", async () => {
+    await render()
+    expect(container.querySelector('[role="img"]')?.getAttribute("aria-label")).toBe(
+      "processing.status.processed",
+    )
   })
 })

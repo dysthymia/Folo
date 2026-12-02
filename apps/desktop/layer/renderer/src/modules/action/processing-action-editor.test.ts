@@ -8,6 +8,7 @@ describe("processing action preset application", () => {
     const actions = [
       {
         type: "ai_aggregate" as const,
+        engine: "content" as const,
         mode: "same_event" as const,
         scope: { all: true as const },
         createPrompt: "原创建 Prompt",
@@ -21,6 +22,8 @@ describe("processing action preset application", () => {
 
     expect(applyPresetToAction(actions, 0, application)[0]).toMatchObject({
       type: "ai_aggregate",
+      engine: "content",
+      scope: { all: true },
       mode: "topic",
       createPrompt: expect.stringContaining("AI 产品"),
       updatePrompt: "原更新 Prompt",
@@ -35,6 +38,7 @@ describe("processing action preset application", () => {
 
     // 用户不必先手写两段 Prompt 才能保存：默认动作必须直接通过 schema 校验。
     expect(actionSchema.safeParse(action).success).toBe(true)
+    expect(action.engine).toBe("content")
     expect(action.mode).toBe("same_event")
     expect(action.scope).toEqual({ all: true })
     expect(action.createPrompt.length).toBeGreaterThan(0)

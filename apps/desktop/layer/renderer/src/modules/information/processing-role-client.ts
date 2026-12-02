@@ -11,6 +11,8 @@ import { readingRequest, ReadingRequestError } from "./processing-reader-client"
 
 const entryRoleSchema = z
   .object({
+    // 新引擎的序号属于独立命名空间，必须保留到交互层。
+    engine: z.literal("content-tags").optional(),
     itemId: z.string().min(1),
     inputSeq: z.number().int().positive(),
     // `keeper` 来自服务端的语义去重：它保留了内容，角标列出被并入的条目。
@@ -46,7 +48,11 @@ export const processingEntryRolesResponseSchema = z
 export type ProcessingEntryRole = z.infer<typeof entryRoleSchema>
 
 export const loadProcessingEntryRoles = (signal: AbortSignal) =>
-  readingRequest("processing/roles", processingEntryRolesResponseSchema, signal)
+  readingRequest(
+    isLocalFoloHost() ? "processing/content-dedupe/roles" : "processing/roles",
+    processingEntryRolesResponseSchema,
+    signal,
+  )
 
 /**
  * 服务端角色只是搬运：判定（隐藏、综述成员、同内容转载）全部由处理服务给出，
@@ -57,6 +63,7 @@ export function toServiceProcessingRoles(
 ): EntryProcessingServiceRole[] {
   return roles.map((role) => ({
     entryId: role.itemId,
+    ...(role.engine ? { engine: role.engine } : {}),
     kind: role.kind,
     reason: role.reason,
     relatedEntryIds: role.relatedEntryIds,
@@ -144,6 +151,25 @@ export async function refreshServiceProcessingRoles(signal?: AbortSignal): Promi
  * 轮询一次：间隔远大于一轮处理的耗时量级，代价是每分钟一个本机请求。
  */
 const ROLE_POLL_INTERVAL_MS = 60_000
+
+// 启动时即声明接管，首帧与离线期间也不能退回仅凭标题折叠。
+entryProcessingRoleActions.setContentTagDedupeManaged(isLocalFoloHost())
+
+/** 恢复响应立即生效，并废弃写入前已发起的轮询，避免旧结果覆盖人工决定。 */
+export function applyContentDedupeRoles(
+  roles: ProcessingEntryRole[],
+  owner: string,
+  signal: AbortSignal,
+) {
+  changeOwner(currentOwner())
+  if (signal.aborted || roleOwner !== owner) return false
+  ownerGeneration++
+  pendingController?.abort()
+  pendingController = null
+  pendingSync = null
+  entryProcessingRoleActions.replaceServiceRoles(toServiceProcessingRoles(roles))
+  return true
+}
 
 export function useServiceProcessingRoles() {
   const owner = useWhoami()?.id

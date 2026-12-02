@@ -1,6 +1,7 @@
 import { z } from "zod"
 
 import { readingRequest } from "~/modules/information/processing-reader-client"
+import { processingEntryRolesResponseSchema } from "~/modules/information/processing-role-client"
 
 const memberSchema = z
   .object({
@@ -35,10 +36,24 @@ export const loadDuplicateGroup = (
   inputSeq: number,
   signal: AbortSignal,
   page?: { offset: number; expectedFingerprint: string },
+  engine?: "content-tags",
 ) =>
   readingRequest(
-    `processing/entries/${inputSeq}/duplicates`,
+    `processing/${engine === "content-tags" ? "content-dedupe/" : ""}entries/${inputSeq}/duplicates`,
     duplicateGroupSchema,
     signal,
     page ? { ...page, limit: 20 } : undefined,
+  )
+
+/** 内容标签恢复使用组指纹，不查询或写入旧自动化覆盖。 */
+export const restoreContentDuplicate = (
+  memberId: number,
+  expectedFingerprint: string,
+  signal: AbortSignal,
+) =>
+  readingRequest(
+    `processing/content-dedupe/entries/${memberId}/restore`,
+    processingEntryRolesResponseSchema,
+    signal,
+    { expectedFingerprint },
   )

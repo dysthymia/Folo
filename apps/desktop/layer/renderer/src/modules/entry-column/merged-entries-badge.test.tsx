@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   cachedEntries: [] as EntryProcessingRelatedEntry[],
   load: vi.fn(),
   restore: vi.fn(),
+  restoreContent: vi.fn(),
   restoreFailed: false,
   navigate: vi.fn(),
   result: null as ProcessingEntryResult | null,
@@ -43,6 +44,7 @@ vi.mock("./processing-duplicates-client", () => ({ loadDuplicateGroup: mocks.loa
 vi.mock("./processing-entry-override", () => ({
   useProcessingEntryOverride: () => ({
     setMode: mocks.restore,
+    restoreContent: mocks.restoreContent,
     busy: false,
     failed: mocks.restoreFailed,
   }),
@@ -120,6 +122,7 @@ describe("重复角标与组明细", () => {
     }
     mocks.load.mockResolvedValue(group())
     mocks.restore.mockResolvedValue(true)
+    mocks.restoreContent.mockResolvedValue(true)
     container = document.createElement("div")
     document.body.append(container)
     root = createRoot(container)
@@ -289,7 +292,7 @@ describe("重复角标与组明细", () => {
     await click(container.querySelector("button")!)
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain("原文 b")
     expect(document.querySelectorAll("details")).toHaveLength(2)
-    expect(mocks.load).toHaveBeenCalledWith(1, expect.any(AbortSignal), undefined)
+    expect(mocks.load).toHaveBeenCalledWith(1, expect.any(AbortSignal), undefined, undefined)
     expect(mocks.navigate).not.toHaveBeenCalled()
     await click(document.querySelector("summary")!)
     expect(mocks.navigate).not.toHaveBeenCalled()
@@ -315,6 +318,35 @@ describe("重复角标与组明细", () => {
     await click(button("processing.duplicates.keep_separate"))
     expect(document.body.textContent).not.toContain("原文 b")
     expect(document.body.textContent).toContain("原文 c")
+  })
+
+  it("内容标签详情携带引擎，单篇恢复只用组指纹，缓存不会沿用旧引擎", async () => {
+    await open()
+    await click(container.querySelector("button")!)
+    mocks.role = { ...mocks.role!, engine: "content-tags" }
+    mocks.load.mockResolvedValue({
+      ...group(),
+      members: group().members.map((member) => ({ ...member, overrideRevision: null })),
+    })
+    await render()
+    await click(container.querySelector("button")!)
+    expect(mocks.load).toHaveBeenLastCalledWith(
+      1,
+      expect.any(AbortSignal),
+      undefined,
+      "content-tags",
+    )
+    await click(button("processing.duplicates.keep_separate"))
+    expect(mocks.restoreContent).toHaveBeenCalledWith(2, "a".repeat(64))
+    expect(mocks.restore).not.toHaveBeenCalled()
+  })
+
+  it("内容标签已恢复角标不提供旧自动化说明和操作", async () => {
+    mocks.role = { ...mocks.role!, kind: "restored", engine: "content-tags", relatedEntryIds: [] }
+    await open()
+    expect(document.body.textContent).toContain("processing.badge.restored_hint")
+    expect(button("processing.badge.back_to_automatic")).toBeUndefined()
+    expect(mocks.restore).not.toHaveBeenCalled()
   })
 
   it("手动保留标识可点击打开并就地恢复自动处理，不跳转文章", async () => {
@@ -363,10 +395,16 @@ describe("重复角标与组明细", () => {
       .mockRejectedValueOnce(new ReadingRequestError("conflict"))
       .mockResolvedValueOnce(group(["d"], "b".repeat(64)))
     await click(button("processing.duplicates.retry"))
-    expect(mocks.load).toHaveBeenNthCalledWith(3, 1, expect.any(AbortSignal), {
-      offset: 1,
-      expectedFingerprint: first.fingerprint,
-    })
+    expect(mocks.load).toHaveBeenNthCalledWith(
+      3,
+      1,
+      expect.any(AbortSignal),
+      {
+        offset: 1,
+        expectedFingerprint: first.fingerprint,
+      },
+      undefined,
+    )
     expect(document.body.textContent).toContain("原文 d")
     expect(document.body.textContent).not.toContain("原文 b")
   })

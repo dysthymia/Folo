@@ -27,8 +27,13 @@ import type {
   InsertedBeforeTimeRangeFilter,
   PublishAtTimeRangeFilter,
 } from "../unread/types"
-import { userActions } from "../user/store"
+import { userActions, useUserStore } from "../user/store"
 import { getEntry } from "./getter"
+import {
+  createInboxLoadBudget,
+  oldestInboxCache,
+  takeEntryPageWithTies,
+} from "./oldest-inbox-cache"
 import type {
   EntryModel,
   EntrySortOrder,
@@ -459,6 +464,21 @@ class EntryActions implements Hydratable, Resetable {
     read: boolean
     time?: PublishAtTimeRangeFilter | InsertedBeforeTimeRangeFilter
   }) {
+    // 同时更新未展示的邮件目录，批量已读不能只覆盖已加载的条目状态。
+    const selectedEntries = new Set(entryIds)
+    const selectedSources = new Set(ids)
+    oldestInboxCache.markRead((item) => {
+      if (!selectedEntries.has(item.entries.id) && !selectedSources.has(item.feeds.id)) return false
+      if (time && "startTime" in time) {
+        const publishedAt = Date.parse(item.entries.publishedAt)
+        if (publishedAt < time.startTime || publishedAt > time.endTime) return false
+      }
+      return (
+        !time ||
+        !("insertedBefore" in time) ||
+        Date.parse(item.entries.insertedAt) < time.insertedBefore
+      )
+    }, read)
     const affectedEntryIds = this.collectEntryIdsToMarkInSession({ entryIds, ids, read, time })
     if (affectedEntryIds.length === 0) return affectedEntryIds
 
@@ -566,6 +586,8 @@ class EntrySyncServices {
   }
 
   async fetchEntries(props: FetchEntriesProps) {
+    const requestClient = api()
+    const requestOwner = useUserStore.getState().whoami?.id
     const {
       feedId,
       inboxId,
@@ -612,6 +634,11 @@ class EntrySyncServices {
       read,
       sortOrder: effectiveSortOrder,
     })
+
+    // 两种来源全部返回后再次验证归属，防止聚合等待期间切换账户。
+    if (requestClient !== api() || requestOwner !== useUserStore.getState().whoami?.id) {
+      throw new Error("账户已切换，请重新加载文章")
+    }
 
     // Mark feed unread dirty, so re-fetch the unread data when view feed unread entires in the next time
     if (read === false) {
@@ -681,6 +708,9 @@ class EntrySyncServices {
     sortOrder?: EntrySortOrder
   }): Promise<EntryListLikeResponse> {
     if (params.inboxId) {
+      if (sortOrder === "asc" && read === false) {
+        return this.fetchOldestInbox(params.inboxId, pageParam, limit)
+      }
       return api().entries.inbox.list({
         publishedAfter: pageParam,
         read,
@@ -717,30 +747,82 @@ class EntrySyncServices {
       return entriesRequest
     }
 
-    const [entriesResponse, ...inboxResponses] = await Promise.all([
+    const [entriesResponse, inboxData] = await Promise.all([
       entriesRequest,
-      ...inboxIds.map((inboxId) =>
-        api().entries.inbox.list({
-          publishedAfter: pageParam,
-          read,
-          limit,
-          inboxId,
-        }),
-      ),
+      (async () => {
+        const budget = createInboxLoadBudget()
+        const data: InboxListEntry[] = []
+        // 全站共享预算并串行扫描邮箱，避免邮箱数放大并发和成本。
+        for (const inboxId of inboxIds) {
+          const response =
+            sortOrder === "asc" && read === false
+              ? await this.fetchOldestInbox(inboxId, pageParam, limit, budget)
+              : await api().entries.inbox.list({ publishedAfter: pageParam, read, limit, inboxId })
+          data.push(...response.data)
+        }
+        return data
+      })(),
     ])
 
-    const data = [
-      ...(entriesResponse.data ?? []),
-      ...inboxResponses.flatMap((response) => response.data ?? []),
-    ].sort(
+    const data = [...(entriesResponse.data ?? []), ...inboxData].sort(
       (left, right) =>
-        new Date(right.entries.publishedAt).getTime() -
-        new Date(left.entries.publishedAt).getTime(),
+        (sortOrder === "asc" ? 1 : -1) *
+          (Date.parse(left.entries.publishedAt) - Date.parse(right.entries.publishedAt)) ||
+        left.entries.id.localeCompare(right.entries.id),
     )
 
     return {
       ...entriesResponse,
-      data: typeof limit === "number" ? data.slice(0, limit) : data,
+      data:
+        typeof limit === "number"
+          ? sortOrder === "asc"
+            ? takeEntryPageWithTies(data, limit)
+            : data.slice(0, limit)
+          : data,
+    }
+  }
+
+  private async fetchOldestInbox(
+    inboxId: string,
+    pageParam?: string,
+    limit = 20,
+    budget = createInboxLoadBudget(),
+  ) {
+    const client = api()
+    const owner = useUserStore.getState().whoami?.id
+    const response = await oldestInboxCache.get({
+      client,
+      owner,
+      inboxId,
+      refresh: pageParam === undefined,
+      budget,
+      load: (cursor, pageSize, timeout) =>
+        client.entries.inbox.list(
+          {
+            inboxId,
+            read: false,
+            limit: pageSize,
+            publishedAfter: cursor,
+          },
+          { timeout, signal: AbortSignal.timeout(Math.max(1, timeout)) },
+        ),
+    })
+    if (client !== api() || owner !== useUserStore.getState().whoami?.id) {
+      throw new Error("账户已切换，请重新加载未读邮件")
+    }
+    return {
+      ...response,
+      // 翻页复用目录，同时尊重期间发生的已读变化，避免旧快照重新变成未读。
+      data: takeEntryPageWithTies(
+        response.data.filter(
+          (item) =>
+            !item.read &&
+            (!pageParam ||
+              (Date.parse(item.entries.publishedAt) > Date.parse(pageParam) &&
+                getEntry(item.entries.id)?.read !== true)),
+        ),
+        limit,
+      ),
     }
   }
 

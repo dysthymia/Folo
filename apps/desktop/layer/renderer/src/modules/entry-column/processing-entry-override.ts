@@ -6,7 +6,12 @@ import {
   mutationSchemas,
   readingRequest,
 } from "~/modules/information/processing-reader-client"
-import { refreshServiceProcessingRoles } from "~/modules/information/processing-role-client"
+import {
+  applyContentDedupeRoles,
+  refreshServiceProcessingRoles,
+} from "~/modules/information/processing-role-client"
+
+import { restoreContentDuplicate } from "./processing-duplicates-client"
 
 export type ProcessingEntryOverrideMode = "restore" | "hide" | "automatic"
 
@@ -71,5 +76,28 @@ export function useProcessingEntryOverride() {
     [owner],
   )
 
-  return { setMode, busy, failed }
+  // 新内容引擎只支持单篇恢复；直接应用响应，不经过旧自动化覆盖。
+  const restoreContent = useCallback(
+    async (memberId: number, fingerprint: string): Promise<boolean> => {
+      if (!owner) return false
+      requestRef.current?.abort()
+      const controller = new AbortController()
+      requestRef.current = controller
+      const current = () => !controller.signal.aborted && ownerRef.current === owner
+      setBusy(true)
+      setFailed(false)
+      try {
+        const response = await restoreContentDuplicate(memberId, fingerprint, controller.signal)
+        return current() && applyContentDedupeRoles(response.roles, owner, controller.signal)
+      } catch {
+        if (current()) setFailed(true)
+        return false
+      } finally {
+        if (current()) setBusy(false)
+      }
+    },
+    [owner],
+  )
+
+  return { setMode, restoreContent, busy, failed }
 }

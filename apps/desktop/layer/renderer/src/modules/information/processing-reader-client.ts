@@ -4,7 +4,11 @@ import { z } from "zod"
 import { oneTimeToken } from "~/lib/auth"
 
 import { LocalInformationReadError, tryLocalInformationRead } from "./local-read-access"
-import { informationRequestInit } from "./request-init"
+import {
+  InformationReleaseMismatch,
+  informationRequestInit,
+  verifyInformationRelease,
+} from "./request-init"
 import { getOneTimeToken, InformationLoadError } from "./session"
 
 const isoDateTime = z.iso.datetime({ offset: true })
@@ -506,7 +510,7 @@ export type ReadingMutation =
   | z.infer<typeof correctionSchema>
 
 export class ReadingRequestError extends Error {
-  constructor(readonly kind: "authorization" | "conflict" | "request") {
+  constructor(readonly kind: "authorization" | "conflict" | "request" | "version") {
     super(kind)
     this.name = "ReadingRequestError"
   }
@@ -526,10 +530,12 @@ export async function readingRequest<T>(
     body,
   ).catch((error: unknown) => {
     throw new ReadingRequestError(
-      error instanceof LocalInformationReadError &&
-        ["authorization", "account_mismatch"].includes(error.kind)
-        ? "authorization"
-        : "request",
+      error instanceof InformationReleaseMismatch
+        ? "version"
+        : error instanceof LocalInformationReadError &&
+            ["authorization", "account_mismatch"].includes(error.kind)
+          ? "authorization"
+          : "request",
     )
   })
   const response =
@@ -562,6 +568,13 @@ export async function readingRequest<T>(
         }),
       )
     })())
+  // 正常凭据提交也核对发布号，不能把旧页面的409当作生成失败或普通数据冲突。
+  try {
+    verifyInformationRelease(response)
+  } catch (error) {
+    if (error instanceof InformationReleaseMismatch) throw new ReadingRequestError("version")
+    throw error
+  }
   if (!response.ok)
     throw new ReadingRequestError(
       [401, 403].includes(response.status)

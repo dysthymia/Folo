@@ -299,7 +299,7 @@ describe("ProcessingSetting", () => {
           expect.objectContaining({
             actions: [
               { type: "ai_transform", prompt: "summarize" },
-              { type: "ai_dedupe", scope: { all: true } },
+              { type: "ai_dedupe", engine: "content", scope: { all: true } },
             ],
           }),
         ],

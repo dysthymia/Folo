@@ -12,6 +12,7 @@ import { useLocation, useNavigate, useSearchParams } from "react-router"
 import { setGeneralSetting, useGeneralSettingKey } from "~/atoms/settings/general"
 import { navigateEntry } from "~/hooks/biz/useNavigateEntry"
 import { useRouterRouteParams } from "~/hooks/biz/useRouteParams"
+import { getEffectiveRouteEntrySortOrder } from "~/modules/entry-column/hooks/entry-sort-order"
 
 import type {
   GeneratedEntryState,
@@ -68,6 +69,15 @@ export function useGeneratedReader({
   const { view } = route
   // 已读过滤直接消费原生偏好，AI 模式不再维护第二套 aiUnread 状态。
   const unreadOnly = useGeneralSettingKey("unreadOnly")
+  const timelineSortOrder = useGeneralSettingKey("timelineSortOrder")
+  const effectiveSortOrder = getEffectiveRouteEntrySortOrder({
+    sortOrder: timelineSortOrder,
+    unreadOnly,
+    feedId: route.feedId,
+    isCollection: route.isCollection || scope.mode === "collections",
+  })
+  // 原生范围已排除预览；综述沿用原文排序资格，倒序继续复用原有查询键。
+  const sortOrder = nativeTimeline && effectiveSortOrder === "asc" ? "asc" : undefined
   const [params, setParams] = useSearchParams()
   const navigate = useNavigate()
   const location = useLocation()
@@ -137,6 +147,7 @@ export function useGeneratedReader({
       search: nativeTimeline ? "" : search,
       topic: nativeTimeline ? "" : topic,
       unreadOnly: scope.mode === "collections" ? false : unreadOnly,
+      ...(sortOrder && { sortOrder }),
       collectedOnly:
         scope.mode === "collections" || scope.collectedOnly || (!nativeTimeline && collectedOnly),
       since: !nativeTimeline && since ? new Date(`${since}T00:00:00`).toISOString() : undefined,
@@ -146,7 +157,7 @@ export function useGeneratedReader({
           : undefined,
       limit: 30,
     }),
-    [scope, search, topic, unreadOnly, collectedOnly, since, until, nativeTimeline],
+    [scope, search, topic, unreadOnly, sortOrder, collectedOnly, since, until, nativeTimeline],
   )
   const queryKey = JSON.stringify(query)
   const target = readReaderTarget(route.entryId, params)
@@ -848,7 +859,7 @@ export function useGeneratedReader({
           kind: "story" as const,
           storyId,
           revision:
-            visibleDeepState.link.kind === "current"
+            visibleDeepState.link?.kind === "current"
               ? visibleDeepState.link.revision.revision
               : undefined,
         }
@@ -967,7 +978,8 @@ export function useGeneratedReader({
     syncOriginalState,
     locateTarget,
     loadMore,
-    refresh: () => {
+    updatesAvailable: pageVisible && page?.latestAvailable === true,
+    refresh: (): void | Promise<void> => {
       hydrationAttemptsRef.current.clear()
       setRefreshVersion((value) => value + 1)
     },

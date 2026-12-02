@@ -86,6 +86,7 @@ export type GeneratedFeedQuery = {
   search?: string
   topic?: string
   unreadOnly?: boolean
+  sortOrder?: "asc" | "desc"
   collectedOnly?: boolean
   since?: string
   until?: string
@@ -155,7 +156,7 @@ const readerStateSchema = z.object({
   read: z.boolean(),
   collected: z.boolean(),
   hasImportantUpdate: z.boolean(),
-  link: readingStorySchema,
+  link: readingStorySchema.nullable(),
 })
 export type GeneratedStoryState = z.infer<typeof readerStateSchema>
 export const loadGeneratedStoryState = (storyId: string, signal: AbortSignal) =>

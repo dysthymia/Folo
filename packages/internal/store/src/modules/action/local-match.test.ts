@@ -8,7 +8,11 @@ import type { EntryModel } from "../entry/types"
 import { useSubscriptionStore } from "../subscription/store"
 import type { SubscriptionModel } from "../subscription/types"
 import type { LocalActionEntryContext } from "./local-match"
-import { doesLocalActionRuleMatch, getLocalActionSilenceEntryIds } from "./local-match"
+import {
+  doesLocalActionRuleMatch,
+  getLocalActionSilenceEntryIds,
+  getNewBlockedEntryIds,
+} from "./local-match"
 import { useLocalActionStore } from "./local-store"
 import type { ActionItem } from "./store"
 
@@ -205,4 +209,23 @@ describe("doesLocalActionRuleMatch", () => {
       getLocalActionSilenceEntryIds([matchingEntry.id, alreadyReadEntry.id, nonMatchingEntry.id]),
     ).toEqual([matchingEntry.id])
   })
+})
+
+test("only selects unread items inserted after hidden-read synchronization began", () => {
+  const old = createEntry({ id: "old", title: "封锁主题" })
+  const blocked = {
+    ...createEntry({ id: "blocked", title: "封锁主题" }),
+    insertedAt: new Date("2026-01-03"),
+  }
+  const visible = { ...blocked, id: "visible", title: "正常文章" }
+  const read = { ...blocked, id: "read", read: true }
+  useEntryStore.setState({ data: { old, blocked, visible, read } })
+  useLocalActionStore.setState({
+    rules: [
+      createRule({ condition: [[{ field: "entry_title", operator: "contains", value: "封锁" }]] }),
+    ],
+  })
+  const ids = ["old", "blocked", "visible", "read"]
+  expect(getNewBlockedEntryIds(ids, Date.parse("2026-01-02"), new Set())).toEqual(["blocked"])
+  expect(getNewBlockedEntryIds(ids, Date.parse("2026-01-02"), new Set(["blocked"]))).toEqual([])
 })

@@ -24,6 +24,7 @@ import {
   getHasEntrySelector,
 } from "./getter"
 import { fetchNextPageAfterRefetch } from "./next-page"
+import { useEntryProcessingRoleStore } from "./processing-role"
 import { entrySyncServices, useEntryStore } from "./store"
 import type { EntryModel, FetchEntriesProps, FetchEntriesPropsSettings } from "./types"
 import {
@@ -347,6 +348,9 @@ export const useEntriesQuery = (
     [queryKey, queryRefetch],
   )
 
+  const contentTagDedupeManaged = useEntryProcessingRoleStore(
+    (state) => state.contentTagDedupeManaged,
+  )
   const fetchedEntryIds = useMemo(() => {
     // 分页失败仍保留已加载条目，让去重和本地规则继续处理同一份列表。
     if (!query.data || query.isLoading) {
@@ -368,6 +372,7 @@ export const useEntriesQuery = (
         .filter((id) => typeof id === "string") || []
 
     return dedupeEntryIdsByTitle({
+      contentTagDedupeManaged,
       entryIds: entryIds.filter(
         (entryId) =>
           !isEntryHiddenFromTimeline(entryId, {
@@ -376,7 +381,7 @@ export const useEntriesQuery = (
       ),
       getTitle: (entryId) => titleByEntryId.get(entryId),
     })
-  }, [query.data, query.isLoading, hidePrivateSubscriptionsInTimeline])
+  }, [query.data, query.isLoading, hidePrivateSubscriptionsInTimeline, contentTagDedupeManaged])
 
   useEffect(() => {
     void localActionRevision

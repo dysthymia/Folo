@@ -9,7 +9,8 @@ export const duplicateGroupCacheKey = (
   entryId: string,
   memberIds: readonly string[],
   revision: string,
-) => JSON.stringify([inputSeq, entryId, memberIds, revision])
+  engine?: "content-tags",
+) => JSON.stringify([engine ?? "automation", inputSeq, entryId, memberIds, revision])
 
 export const clearDuplicateGroupCache = () => groups.clear()
 

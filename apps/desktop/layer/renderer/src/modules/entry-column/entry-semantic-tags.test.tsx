@@ -5,12 +5,20 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
+import { isLocalFoloHost } from "~/modules/ai-chat/local-provider"
+import { useContentTags } from "~/modules/information/content-tags-client"
 import { useProcessingEntryResult } from "~/modules/information/processing-entry-result-client"
 
 import { EntrySemanticTagList, EntrySemanticTags } from "./entry-semantic-tags"
 
+vi.mock("./ContentStoryBadge", () => ({ ContentStoryBadge: () => null }))
 vi.mock("~/modules/information/processing-entry-result-client", () => ({
   useProcessingEntryResult: vi.fn(),
+}))
+vi.mock("~/modules/ai-chat/local-provider", () => ({ isLocalFoloHost: vi.fn(() => false) }))
+vi.mock("~/modules/information/content-tags-client", () => ({ useContentTags: vi.fn() }))
+vi.mock("react-intersection-observer", () => ({
+  useInView: () => ({ ref: vi.fn(), inView: true }),
 }))
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -53,9 +61,85 @@ async function render(element: React.ReactElement) {
 afterEach(async () => {
   for (const unmount of mounts.splice(0)) await unmount()
   vi.clearAllMocks()
+  vi.mocked(isLocalFoloHost).mockReturnValue(false)
 })
 
 describe("EntrySemanticTagList", () => {
+  it("规则范围排除不显示旧标签、排队或失败，仍保留可见性观察", async () => {
+    vi.mocked(isLocalFoloHost).mockReturnValue(true)
+    vi.mocked(useContentTags).mockReturnValue({
+      id: "entry",
+      sourceKey: "feed/source",
+      status: "excluded",
+      labels: [],
+    })
+    const host = await render(<EntrySemanticTags entryId="entry" />)
+    expect(host.textContent).toBe("")
+    expect(useContentTags).toHaveBeenCalledWith("entry", true)
+  })
+
+  it("本机只展示两个动态标签，不挂载旧评价请求且静态标签不伪装按钮", async () => {
+    vi.mocked(isLocalFoloHost).mockReturnValue(true)
+    vi.mocked(useContentTags).mockReturnValue({
+      id: "entry",
+      sourceKey: "feed/source",
+      status: "ready",
+      labels: [
+        { id: "ai", name: "人工智能" },
+        { id: "claude", name: "Claude" },
+      ],
+    })
+    const host = await render(<EntrySemanticTags entryId="entry" />)
+    expect(host.textContent).toBe("人工智能Claude")
+    expect(useProcessingEntryResult).not.toHaveBeenCalled()
+    expect(host.querySelector("button, [role=button], [aria-label]")).toBeNull()
+    expect(useContentTags).toHaveBeenCalledWith("entry", true)
+  })
+
+  it("本机在收到规则状态前保持安静，真实生成失败单独显示", async () => {
+    vi.mocked(isLocalFoloHost).mockReturnValue(true)
+    vi.mocked(useContentTags).mockReturnValue(null)
+    const unknown = await render(<EntrySemanticTags entryId="entry" />)
+    expect(unknown.textContent).toBe("")
+    expect(useContentTags).toHaveBeenCalledWith("entry", true)
+    vi.mocked(useContentTags).mockReturnValue({
+      id: "entry",
+      sourceKey: "feed/source",
+      status: "failed",
+      labels: [],
+    })
+    expect((await render(<EntrySemanticTags entryId="entry" />)).textContent).toBe(
+      "content_tags.failed",
+    )
+  })
+  it("本机排队与生成中明确区分，批间对齐继续显示生成中", async () => {
+    vi.mocked(isLocalFoloHost).mockReturnValue(true)
+    for (const status of ["pending", "running"] as const) {
+      vi.mocked(useContentTags).mockReturnValue({
+        id: "entry",
+        sourceKey: "feed/source",
+        status,
+        labels: [],
+      })
+      expect((await render(<EntrySemanticTags entryId="entry" />)).textContent).toBe(
+        status === "running" ? "content_tags.running" : "content_tags.waiting",
+      )
+    }
+  })
+  it("暂缺范围确认的请求失败不在条目行显示状态", async () => {
+    vi.mocked(isLocalFoloHost).mockReturnValue(true)
+    for (const issue of ["version", "authorization", "request"] as const) {
+      vi.mocked(useContentTags).mockReturnValue({
+        id: "entry",
+        sourceKey: "feed/source",
+        status: "unavailable",
+        labels: [],
+        issue,
+      })
+      const host = await render(<EntrySemanticTags entryId="entry" />)
+      expect(host.textContent).toBe("")
+    }
+  })
   it("组合领域产品并保留事件与完整实体名称", async () => {
     const host = await render(
       <EntrySemanticTagList

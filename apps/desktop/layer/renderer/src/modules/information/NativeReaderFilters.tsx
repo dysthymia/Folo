@@ -35,7 +35,7 @@ export function NativeReaderFilters() {
   // 原生双流列表的空态由 SDK 条目决定，Story 查询为空不代表整个列表为空。
   const showEmpty = !reader.nativeTimeline && !reader.loading && reader.page?.total === 0
   const showError = reader.failed || reader.page?.collectionSync?.status === "stale"
-  if (!showEmpty && !showError && !reader.page?.latestAvailable) return null
+  if (!showEmpty && !showError) return null
   return (
     <div className="space-y-1 px-5 py-2 text-xs" onClick={(event) => event.stopPropagation()}>
       {showEmpty && (
@@ -47,11 +47,6 @@ export function NativeReaderFilters() {
             </button>
           )}
         </p>
-      )}
-      {reader.page?.latestAvailable && (
-        <button className="text-accent" onClick={reader.refresh}>
-          {t("processing.generated.apply_updates")}
-        </button>
       )}
       {(reader.failed || reader.page?.collectionSync?.status === "stale") && (
         <div role="alert" className="flex flex-wrap items-center gap-2 text-red">

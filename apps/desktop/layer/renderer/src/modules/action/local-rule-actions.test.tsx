@@ -24,6 +24,22 @@ const render = (actions: AutomationRule["actions"]) =>
   )
 
 describe("LocalRuleActions", () => {
+  it("新增内容动作保留其他动作，分类隐藏旧选择并展示候选机制", () => {
+    const original: AutomationRule["actions"] = [{ type: "local_filter", mode: "dim" }]
+    const classified = addLocalRuleAction(original, "classify")
+    expect(classified[0]).toEqual(original[0])
+    expect(classified[1]).toMatchObject({ type: "ai_classify", engine: "content" })
+    expect(addLocalRuleAction(classified, "classify")).toBe(classified)
+    const next = addLocalRuleAction(addLocalRuleAction(classified, "dedupe"), "aggregate")
+    expect(next[2]).toEqual({ type: "ai_dedupe", engine: "content", scope: { all: true } })
+    expect(next[3]).toMatchObject({ type: "ai_aggregate", engine: "content" })
+    const markup = render(next)
+    expect(markup).toContain("processing.content_classify_hint")
+    expect(markup).toContain("processing.content_dedupe_hint")
+    expect(markup).toContain("processing.content_aggregate_hint")
+    expect(markup).not.toContain("processing.semantic_picker")
+  })
+
   it("attention保存明确级别与原因，不添加AI或强制独立展示策略", () => {
     const actions = addLocalRuleAction([], "attention")
     expect(actions).toEqual([

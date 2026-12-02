@@ -60,6 +60,18 @@ vi.mock(
 vi.mock("~/providers/wrapped-element-provider", () => ({
   WrappedElementProvider: ({ children }: PropsWithChildren) => <div>{children}</div>,
 }))
+vi.mock("./ContentStoryArticle", () => ({
+  ContentStoryArticle: ({
+    storyId,
+    onReady,
+  }: {
+    storyId: string
+    onReady?: (revision: number) => void
+  }) => {
+    mocks.digestReady = onReady ?? null
+    return <div data-content-story={storyId} />
+  },
+}))
 vi.mock("./StoryDigestPanel", () => ({
   StoryDigestPanel: ({
     storyId,
@@ -154,6 +166,26 @@ describe("统一原生正文", () => {
       ),
     )
     expect(mocks.original).toHaveBeenCalledWith("official-outside-first-page")
+  })
+  it("新综述标题目标直接打开阅读正文，并沿用独立读态", async () => {
+    mocks.reader.target = { kind: "story", storyId: "cts_123" }
+    mocks.reader.storyId = "cts_123"
+    mocks.reader.mutationTarget = { kind: "story", storyId: "cts_123", revision: 2 }
+    await act(() =>
+      root.render(
+        <MemoryRouter>
+          <NativeReaderContent entryId="" />
+        </MemoryRouter>,
+      ),
+    )
+    expect(host.querySelector('[data-content-story="cts_123"]')).not.toBeNull()
+    expect(mocks.original).not.toHaveBeenCalled()
+    expect(mocks.sdkEntry).not.toHaveBeenCalled()
+    await act(() => mocks.digestReady?.(2))
+    expect(mocks.reader.mutateItem).toHaveBeenCalledWith(
+      { kind: "story", storyId: "cts_123", revision: 2 },
+      { read: true },
+    )
   })
   it("私人Story不使用官方EntryContent", async () => {
     mocks.reader.target = { kind: "story", storyId: "private-story" }

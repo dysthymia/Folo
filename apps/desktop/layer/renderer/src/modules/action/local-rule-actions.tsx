@@ -1,5 +1,5 @@
 import type { AutomationRule } from "@follow/information-core"
-import { applyPreset } from "@follow/information-core"
+import { applyPreset, semanticTagIds } from "@follow/information-core"
 import { useTranslation } from "react-i18next"
 
 import { createSameEventAggregateAction } from "./processing-action-preset"
@@ -15,6 +15,7 @@ import { SemanticTagPicker } from "./semantic-tag-picker"
 type Action = AutomationRule["actions"][number]
 type NewAction =
   | "attention"
+  | "classify"
   | "block"
   | "silence"
   | "dim"
@@ -44,6 +45,11 @@ export const defaultLocalRulePrompts = {
 // 聚合需要允许材料参与综述；用户已经明确设定的拒绝和独立展示策略保持原样。
 export function addLocalRuleAction(actions: Action[], kind: NewAction): Action[] {
   switch (kind) {
+    // 新建分类使用内容标签；旧标签字段保留给旧执行链回滚。
+    case "classify":
+      return actions.some((action) => action.type === "ai_classify")
+        ? actions
+        : [...actions, { type: "ai_classify", engine: "content", tagIds: [...semanticTagIds] }]
     case "attention":
       return actions.some((action) => action.type === "attention")
         ? actions
@@ -75,7 +81,7 @@ export function addLocalRuleAction(actions: Action[], kind: NewAction): Action[]
     case "dedupe":
       return actions.some((action) => action.type === "ai_dedupe")
         ? actions
-        : [...actions, { type: "ai_dedupe", scope: { all: true } }]
+        : [...actions, { type: "ai_dedupe", engine: "content", scope: { all: true } }]
     case "aggregate": {
       if (actions.some((action) => action.type === "ai_aggregate")) return actions
       const presentationIndex = actions.findIndex((action) => action.type === "presentation")
@@ -152,14 +158,22 @@ export function LocalRuleActions({
           {action.type === "local_filter" && action.mode === "dim" && (
             <p className="text-sm text-text-secondary">{t("automation.action.dim_hint")}</p>
           )}
-          {/* 当前统一规则编辑器也使用同一多选入口，完整保留分类动作的其他字段。 */}
+          {/* 内容标签无需旧评价标签选择；保留动作原字段便于回滚。 */}
           {action.type === "ai_classify" && (
             <>
-              <p className="text-sm text-text-secondary">{t("processing.classify_hint")}</p>
-              <SemanticTagPicker
-                value={action.tagIds}
-                onChange={(tagIds) => update(index, { ...action, tagIds })}
-              />
+              <p className="text-sm text-text-secondary">
+                {t(
+                  action.engine === "content"
+                    ? "processing.content_classify_hint"
+                    : "processing.classify_hint",
+                )}
+              </p>
+              {action.engine !== "content" && (
+                <SemanticTagPicker
+                  value={action.tagIds}
+                  onChange={(tagIds) => update(index, { ...action, tagIds })}
+                />
+              )}
             </>
           )}
           {action.type === "attention" && (
@@ -178,11 +192,23 @@ export function LocalRuleActions({
             </label>
           )}
           {action.type === "ai_dedupe" && (
-            <p className="text-sm text-text-secondary">{t("automation.action.dedupe_hint")}</p>
+            <p className="text-sm text-text-secondary">
+              {t(
+                action.engine === "content"
+                  ? "processing.content_dedupe_hint"
+                  : "automation.action.dedupe_hint",
+              )}
+            </p>
           )}
           {action.type === "ai_aggregate" && (
             <>
-              <p className="text-sm text-text-secondary">{t("automation.action.aggregate_hint")}</p>
+              <p className="text-sm text-text-secondary">
+                {t(
+                  action.engine === "content"
+                    ? "processing.content_aggregate_hint"
+                    : "automation.action.aggregate_hint",
+                )}
+              </p>
               {policy?.type === "presentation" &&
                 (policy.policy.aggregation === "deny" || policy.policy.standalone === "always") && (
                   <p className="text-sm text-orange">
@@ -334,6 +360,12 @@ export function LocalRuleActions({
             disabled={actions.some((action) => action.type === "attention")}
           >
             {t("processing.attention.title")}
+          </option>
+          <option
+            value="classify"
+            disabled={actions.some((action) => action.type === "ai_classify")}
+          >
+            {t("processing.add_classify")}
           </option>
           <option value="block">{t("automation.action.block")}</option>
           <option value="silence">{t("automation.action.silence")}</option>

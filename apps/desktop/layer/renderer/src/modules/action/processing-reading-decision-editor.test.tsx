@@ -11,7 +11,7 @@ vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => k
 vi.mock("./processing-preset-picker", () => ({ ProcessingPresetPicker: () => null }))
 
 describe("reading decision editor", () => {
-  it("分类动作可单独添加并选择标签，不混入阅读或综述动作", async () => {
+  it("新增内容分类隐藏旧选择，旧动作仍可编辑标签", async () => {
     const container = document.createElement("div")
     document.body.append(container)
     const root = createRoot(container)
@@ -35,14 +35,22 @@ describe("reading decision editor", () => {
     await act(async () => add.click())
     const actions = onChange.mock.lastCall![0]
     expect(actions).toHaveLength(1)
-    expect(actions[0].type).toBe("ai_classify")
+    expect(actions[0]).toMatchObject({ type: "ai_classify", engine: "content" })
     expect(actions[0].tagIds).toEqual([...semanticTagIds])
     await render(actions)
+    expect(container.textContent).toContain("processing.content_classify_hint")
+    expect(container.querySelector('[aria-label="processing.semantic_picker.remove"]')).toBeNull()
+    // 未迁移的分类保持旧编辑方式，不在编辑过程中自动启用内容引擎。
+    const legacy = [{ type: "ai_classify" as const, tagIds: [...semanticTagIds] }]
+    await render(legacy)
     const remove = container.querySelector<HTMLButtonElement>(
       '[aria-label="processing.semantic_picker.remove"]',
     )!
     await act(async () => remove.click())
-    expect(onChange.mock.lastCall![0][0].tagIds).toEqual(semanticTagIds.slice(1))
+    expect(onChange.mock.lastCall![0][0]).toEqual({
+      type: "ai_classify",
+      tagIds: semanticTagIds.slice(1),
+    })
     await act(async () => root.unmount())
     container.remove()
   })

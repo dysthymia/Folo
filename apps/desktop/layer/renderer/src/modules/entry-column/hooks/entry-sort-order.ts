@@ -19,12 +19,10 @@ export const isTimelineEntrySortScope = ({
   inboxId,
   isCollection,
   isPreview,
-  nativeTimeline,
   ...scope
 }: EntrySortScope) =>
-  // 聚合邮件接口和原生双流都只支持倒序；路由占位符不能被当成指定订阅源。
+  // 原文、邮件与综述都支持未读正序，路由占位符不能被当成指定订阅源。
   !isPreview &&
-  !nativeTimeline &&
   isTimelineEntriesSource({
     ...scope,
     feedId: feedId === ROUTE_FEED_PENDING ? undefined : feedId,

@@ -56,6 +56,8 @@ export const EntryListHeader: FC<{
   fetchedTime?: number
 }> = ({ refetch, isRefreshing, onBeforeRefresh, fetchedTime }) => {
   const reader = useNativeReader()
+  // 更新只占用现有按钮，不在列表上方插入提示导致阅读位置偏移。
+  const updatesAvailable = reader?.updatesAvailable === true
   const routerParams = useRouteParams()
   const { t } = useTranslation()
 
@@ -250,7 +252,8 @@ export const EntryListHeader: FC<{
             </AppendTaildingDivider>
 
             {isOnline &&
-              (feed?.ownerUserId === user?.id &&
+              (!reader?.active &&
+              feed?.ownerUserId === user?.id &&
               isBizId(routerParams.feedId!) &&
               feed?.type === "feed" ? (
                 <ActionButton
@@ -264,16 +267,31 @@ export const EntryListHeader: FC<{
                 </ActionButton>
               ) : (
                 <ActionButton
-                  tooltip={t("entry_list_header.refetch")}
+                  className="relative"
+                  aria-label={t("entry_list_header.refetch")}
+                  tooltip={
+                    updatesAvailable
+                      ? t("processing.generated.apply_updates")
+                      : t("entry_list_header.refetch")
+                  }
                   onClick={() => {
                     refetch()
                   }}
                 >
                   <RotatingRefreshIcon isRefreshing={isRefreshing} />
+                  {updatesAvailable && (
+                    <span
+                      aria-hidden
+                      className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-blue"
+                    />
+                  )}
                 </ActionButton>
               ))}
+            {/* 用固定选项名称和按下状态表达当前顺序，切换时保留按钮焦点。 */}
             {showSortOrderButton && (
               <ActionButton
+                aria-label={t("entry_list_header.sort_oldest_first")}
+                aria-pressed={effectiveSortOrder === "asc"}
                 tooltip={
                   effectiveSortOrder === "desc"
                     ? t("entry_list_header.sort_oldest_first")

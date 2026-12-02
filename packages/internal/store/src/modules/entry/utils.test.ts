@@ -48,7 +48,7 @@ describe("isTimelineEntriesSource", () => {
   })
 
   test("excludes inbox and collection sources", () => {
-    expect(isTimelineEntriesSource({ inboxId: "inbox-1" })).toBe(false)
+    expect(isTimelineEntriesSource({ inboxId: "inbox-1" })).toBe(true)
     expect(isTimelineEntriesSource({ isCollection: true })).toBe(false)
     expect(isTimelineEntriesSource({ feedId: "collections" })).toBe(false)
   })
@@ -163,15 +163,15 @@ describe("trimTrailingEmptyPages", () => {
   })
 })
 
-// 聚合邮件时不允许客户端与服务端采用相反的分页方向，具体订阅仍保留正序能力。
+// 邮件完整目录和普通订阅都按相同方向分页。
 describe("邮件聚合时间线排序边界", () => {
-  test("完整 All/Articles 时间线有邮件订阅时统一降序", () => {
+  test("完整 All/Articles 时间线有邮件订阅时也支持正序", () => {
     for (const view of [FeedViewType.All, FeedViewType.Articles]) {
       const isTimelineSource = isTimelineEntriesSource({ view, hasInboxSubscriptions: true })
-      expect(isTimelineSource).toBe(false)
+      expect(isTimelineSource).toBe(true)
       expect(
         getEffectiveEntrySortOrder({ sortOrder: "asc", unreadOnly: true, isTimelineSource }),
-      ).toBe("desc")
+      ).toBe("asc")
     }
   })
 

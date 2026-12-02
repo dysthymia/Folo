@@ -30,6 +30,8 @@ export type EntryProcessingRoleKind = "hidden" | "merged" | "keeper" | "story" |
 export type EntryProcessingRoleSource = "service" | "local-dedupe"
 
 export interface EntryProcessingRole {
+  /** 独立内容标签引擎使用自己的条目编号，不能传给旧自动化接口。 */
+  engine?: "content-tags"
   kind: EntryProcessingRoleKind
   /**
    * - `hidden` points at nothing.
@@ -59,6 +61,8 @@ export interface EntryProcessingRole {
  * client only mirrors them so the timeline can read them synchronously.
  */
 export interface EntryProcessingServiceRole {
+  /** 保留服务端引擎身份，隔离旧自动化输入序号。 */
+  engine?: "content-tags"
   entryId: string
   kind: EntryProcessingRoleKind
   reason?: string | null
@@ -101,12 +105,15 @@ interface EntryProcessingRoleStore {
   serviceRoles: Record<string, EntryProcessingServiceRole>
   /** 当前部署与开关共同决定是否允许旧缓存参与，所有列表和角标读取同一口径。 */
   localDedupeAllowed: boolean
+  /** 本地部署由内容标签服务统一判断重复，标题相同不再提前隐藏。 */
+  contentTagDedupeManaged: boolean
 }
 
 const defaultState: EntryProcessingRoleStore = {
   revision: 0,
   serviceRoles: {},
   localDedupeAllowed: true,
+  contentTagDedupeManaged: false,
 }
 
 export const useEntryProcessingRoleStore = createZustandStore<EntryProcessingRoleStore>(
@@ -116,6 +123,11 @@ export const useEntryProcessingRoleStore = createZustandStore<EntryProcessingRol
 const set = createImmerSetter(useEntryProcessingRoleStore)
 
 export const entryProcessingRoleActions = {
+  setContentTagDedupeManaged: (managed: boolean) => {
+    set((state) => {
+      state.contentTagDedupeManaged = managed
+    })
+  },
   setLocalDedupeAllowed: (allowed: boolean) => {
     set((state) => {
       if (state.localDedupeAllowed === allowed) return
@@ -175,6 +187,7 @@ export const resolveEntryProcessingRole = (
   if (serviceRole) {
     return {
       kind: serviceRole.kind,
+      ...(serviceRole.engine ? { engine: serviceRole.engine } : {}),
       reason: serviceRole.reason ?? null,
       relatedEntryIds: serviceRole.relatedEntryIds ?? [],
       source: "service",

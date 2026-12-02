@@ -106,6 +106,8 @@ export const createSameEventAggregateAction = (): Action => {
     mode: "same_event",
     scope: { all: true },
     type: "ai_aggregate",
+    // 新建综述默认使用内容标签候选机制，应用预设时继续保留标识。
+    engine: "content",
     updatePrompt: "",
   }
   const withCreate = applyPresetToAction([base], 0, applyPreset("P06"))[0]!

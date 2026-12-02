@@ -67,6 +67,42 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 describe("实际覆盖反馈", () => {
+  it("纯内容流程保留真实来源和模型，隐藏旧进度与计划；旧规则仍可查看历史", async () => {
+    await act(async () =>
+      root.render(
+        <LocalAutomationFeedback
+          ownerId="owner"
+          editor={editor}
+          ruleId="rule"
+          contentOnly
+          publishedContentOnly
+        />,
+      ),
+    )
+    expect(container.textContent).toContain("automation.feedback.coverage")
+    expect(container.textContent).toContain("qianwen / actual")
+    expect(container.textContent).toContain("automation.feedback.content_rule_coverage")
+    expect(container.textContent).toContain("automation.feedback.content_progress_hint")
+    expect(container.textContent).toContain("实际来源")
+    expect(container.textContent).not.toContain("automation.feedback.counts")
+    expect(container.textContent).not.toContain("automation.feedback.next_run")
+    expect(container.textContent).not.toContain('"processed":3')
+    expect(container.textContent).not.toContain('"time":')
+    // 全局只运行内容规则时，仍能选中停用旧规则查看其历史处理记录。
+    await act(async () =>
+      root.render(
+        <LocalAutomationFeedback
+          ownerId="owner"
+          editor={editor}
+          ruleId="rule"
+          publishedContentOnly
+        />,
+      ),
+    )
+    expect(container.textContent).toContain("automation.feedback.rule_coverage")
+    expect(container.textContent).toContain('"processed":3')
+  })
+
   it("模型与运行日期以真实JSX文本呈现，HTML字符仍由React安全转义", async () => {
     // 使用真实 i18next 默认转义，避免简单 t mock 掩盖双重转义问题。
     const i18n = createInstance()

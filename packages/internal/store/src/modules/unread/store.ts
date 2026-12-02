@@ -16,6 +16,7 @@ import {
 } from "../../sync/sync-status"
 import { defineTransactionKind, transactionQueue } from "../../sync/transaction-queue"
 import { getEntry } from "../entry/getter"
+import { oldestInboxCache } from "../entry/oldest-inbox-cache"
 import { entryActions } from "../entry/store"
 import { setFeedUnreadDirty } from "../feed/hooks"
 import { getListFeedIds } from "../list/getters"
@@ -231,6 +232,8 @@ export const markAllReadTransaction = defineTransactionKind<
     }
   },
   async rollback(payload) {
+    // 未展示的邮件也可能参与批量标读，失败后清除目录中的乐观状态。
+    oldestInboxCache.clear()
     entryActions.markEntryReadStatusInSession({
       entryIds: payload.entryIds,
       read: false,

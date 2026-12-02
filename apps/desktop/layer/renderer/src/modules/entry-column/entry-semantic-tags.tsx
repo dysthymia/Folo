@@ -3,9 +3,14 @@ import type { SemanticEntity, SemanticTagId } from "@follow/information-core"
 import { buildSemanticTagGroups, semanticEntityId } from "@follow/information-core"
 import { cn } from "@follow/utils/utils"
 import { useTranslation } from "react-i18next"
+import { useInView } from "react-intersection-observer"
 
+import { isLocalFoloHost } from "~/modules/ai-chat/local-provider"
+import { useContentTags } from "~/modules/information/content-tags-client"
 import { useProcessingEntryResult } from "~/modules/information/processing-entry-result-client"
 import { ProcessingSignals } from "~/modules/information/ProcessingSignals"
+
+import { ContentStoryBadge } from "./ContentStoryBadge"
 
 const tagClass =
   "min-w-0 max-w-full whitespace-normal break-words rounded bg-fill-secondary px-1.5 py-0.5 text-[10px] font-normal leading-3 text-text-secondary"
@@ -19,7 +24,52 @@ const entityLabel = (entity: SemanticEntity) =>
     : entity.name
 
 // 标签与实体只读当前正文的批量投影；不触发单篇请求，也不按目录推断主题。
-export function EntrySemanticTags({
+export function EntrySemanticTags(props: {
+  entryId: string
+  className?: string
+  compact?: boolean
+  showAll?: boolean
+}) {
+  // 本机切换到独立标签链路，不再挂载旧评价信号和旧投影请求。
+  return isLocalFoloHost() ? (
+    <LocalEntryContentTags {...props} />
+  ) : (
+    <LegacyEntrySemanticTags {...props} />
+  )
+}
+
+function LocalEntryContentTags({ entryId, className }: { entryId: string; className?: string }) {
+  const { t } = useTranslation("app")
+  const { ref, inView } = useInView({ fallbackInView: true })
+  const result = useContentTags(entryId, inView)
+  return (
+    <span
+      ref={ref}
+      className={cn(
+        "inline-flex min-h-3 min-w-px max-w-full flex-wrap items-center gap-1",
+        className,
+      )}
+    >
+      {/* 只有后台确认的生成状态才显示；空区域保留批量查询的观察点与综述徽标。 */}
+      {result?.status === "ready" ? (
+        result.labels.slice(0, 2).map((label) => (
+          <span key={label.id} className={tagClass}>
+            {label.name}
+          </span>
+        ))
+      ) : result?.status === "failed" ? (
+        <span className="text-[10px] text-text-tertiary">{t("content_tags.failed")}</span>
+      ) : result?.status === "pending" || result?.status === "running" ? (
+        <span className="text-[10px] text-text-tertiary">
+          {t(result.status === "running" ? "content_tags.running" : "content_tags.waiting")}
+        </span>
+      ) : null}
+      <ContentStoryBadge entryId={entryId} visible={inView} />
+    </span>
+  )
+}
+
+function LegacyEntrySemanticTags({
   entryId,
   className,
   compact = false,
@@ -104,10 +154,7 @@ export function EntrySemanticTagList({
     </span>
   )
   return (
-    <span
-      className={cn("inline-flex min-w-0 max-w-full flex-wrap items-center gap-1", className)}
-      aria-label={t("semantic.tags.label")}
-    >
+    <span className={cn("inline-flex min-w-0 max-w-full flex-wrap items-center gap-1", className)}>
       {visible.map((label, index) =>
         renderLabel(label, label.entity ? index - Math.min(groups.length, 2) : index, !showAll),
       )}
