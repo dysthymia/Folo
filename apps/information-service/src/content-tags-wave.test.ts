@@ -97,16 +97,59 @@ describe("五批标签波次", () => {
     expect(db.prepare("SELECT count(*) AS n FROM content_tag_runs").get()?.n).toBe(0)
   })
 
-  it("生成与跨批整理都按指标命名快讯，保持ETF和交易所口径分开", () => {
-    // 两个阶段都保留快讯指标命名例外，避免跨批整理撤销初次生成的短标签。
+  it("生成与跨批整理均优先使用可复用主标签，并区分不同指标口径", () => {
+    // 两阶段共享约束，避免校准重新按一次金额或方向拆分主标签。
     for (const prompt of [contentTagsPrompt([], []), contentTagReconciliationPrompt([], [], [])]) {
-      expect(prompt).toContain("交易所BTC净流出1.7万枚→“比特币流出量”")
-      expect(prompt).toContain("比特币ETF资金流出另用“比特币ETF资金流出”")
-      expect(prompt).toContain("不同统计时段可共用指标标签，但不代表是同一条数据")
-      expect(prompt).toContain("“比特币流出量”配“Axel Adler谈BTC流出”")
-      expect(prompt).toContain("只有两者各有用处才都加")
-      expect(prompt).toContain("人物观点仍保留核心专名")
+      expect(prompt).toContain("第一个是主标签")
+      expect(prompt).toContain("美国现货比特币ETF资金流向")
+      expect(prompt).toContain("总流入、总流出和净流量要分清")
+      expect(prompt).toContain("不要用旧ID承载不同范围的新名字")
     }
+  })
+
+  it("逐篇校准主次位置，复用指标主标签并只给独立报告保留细标签", async () => {
+    const { tags, entries, aiConfig } = setup(1)
+    const oldName = "美国现货比特币ETF 11月净流出53.9亿美元"
+    tags.finish(tags.claim()[0]!, [{ id: null, name: oldName }])
+    const old = tags.query(entries)[0]!.labels[0]!
+    const next = [
+      { ...entry("flow-a"), title: "美国现货比特币ETF月度净流出57.8亿美元" },
+      { ...entry("flow-b"), title: "机构发布美国现货比特币ETF流向归因报告" },
+    ]
+    tags.enqueue(next)
+    const topic = { id: null, name: "美国现货比特币ETF资金流向" }
+    const detail = { id: null, name: "机构ETF流向归因报告" }
+    let calls = 0
+    await runContentTagWorker({
+      tags,
+      aiConfig,
+      runtimeDir: "/tmp/wave",
+      signal: new AbortController().signal,
+      execute: async <T>(options: CodexJsonOptions<T>) => {
+        // 初次返回两个相同的细名；校准需要分别处理两个位置，并保留原历史锚点。
+        if (++calls === 1) {
+          const fine = { id: null, name: old.name }
+          return response<T>({ items: ["0", "1"].map((key) => ({ key, labels: [fine, fine] })) })
+        }
+        const rows = reviewRows(options.prompt).filter(({ source }) => source === "generated")
+        expect(rows.map(({ role }) => role)).toEqual(["primary", "detail", "primary", "detail"])
+        return response<T>({
+          labels: rows.map(({ key, role, context }) => ({
+            key,
+            ...(role === "detail" && context?.title.includes("报告") ? detail : topic),
+          })),
+        })
+      },
+    })
+    // 第一篇两个位置被归一，第二篇保留独立报告；历史金额快讯仍指向原来的 ID。
+    expect(calls).toBe(2)
+    const [brief, report] = tags.query(next)
+    expect(brief!.labels).toEqual([{ id: expect.any(String), name: topic.name }])
+    expect(report!.labels).toEqual([
+      brief!.labels[0],
+      { id: expect.any(String), name: detail.name },
+    ])
+    expect(tags.query(entries)[0]!.labels).toEqual([old])
   })
 
   it("五批各八篇先并发，四十篇在跨批审阅后一次发布，第41篇留待下一波", async () => {
