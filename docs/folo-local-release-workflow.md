@@ -1,6 +1,6 @@
 # Folo 本机开发与发布
 
-`yangtao-dev` 是唯一正式集成、构建和发布来源。各任务从已核验的基线创建独立工作树，在本任务分支完成修改和测试，评审后再合并。发布归档分支只用于追溯和恢复。
+`yangtao-dev` 是唯一正式集成、构建和发布来源。单任务可从干净的正式工作树直接开发、测试并提交。多个并行任务使用独立工作树和临时分支，评审后再合并。发布归档分支只用于追溯和恢复。
 
 ## 开发和合并
 
@@ -11,7 +11,7 @@
 
 ## 构建和验收
 
-1. 发布协调人独占本机发布锁，覆盖选定提交、构建、安装、验收和回退。锁放在 FoloLocal 支持目录，所有工作树共用一把 `release-coordination.lock`（用 `fcntl.flock` 持有独占锁直到退出）。仓库脚本的 `out/local-release.lock` 只保护单个工作树。
+1. 一键发布和回退会持有 FoloLocal 支持目录的 `release-coordination.lock`。这把锁在所有工作树间共用，覆盖构建、安装和进程归属核验。单工作树另有构建锁 `out/local-release.lock`。
 2. 解析 `git rev-parse refs/heads/yangtao-dev`，在干净的临时 detached worktree 检出该提交。将所需本机环境从安全位置接入，不暂存。校验 `git rev-parse HEAD` 等于此次正式提交并核对 `git status --porcelain` 为空。
 3. 从这个工作树依次运行以下命令。构建期间分支发生变化则重新核对，安装须另有本机发布授权。
 
@@ -20,9 +20,11 @@
    pnpm --filter @follow/information-service check:local-release
    ```
 
-4. 安装前留下本地回执，记录完整 Git commit、分支、release ID、构建时间、三份产物清单、测试结果、上一版本及运行目录。源指纹和 release ID 在 `apps/information-service/dist/local-release.json`，Git commit 由协调人一并记入回执。已有清单若没有 Git commit，注明“历史构建未记录”，可另外标注经指纹核对的归档提交。
-5. 在同一把锁中用 `python3 apps/information-service/scripts/install-launch-agent.py` 安装已校验的那一份构建。安装器在切换前复核产物和任务状态。随后核对主站响应的 `X-Folo-Local-Release`、网页及 worker 的实际运行目录，再按这次验收范围验证正常阅读和后台自然处理。不要把健康检查 200 当作功能验收。
+   候选工作树使用 `python3 apps/information-service/scripts/local_release.py candidate-build` 与 `candidate-check`。候选清单不能安装。
+
+4. 安装前留下本地回执，记录完整 Git commit、分支、release ID、构建时间、三份产物清单、测试结果、上一版本及运行目录。源指纹和 release ID 在 `apps/information-service/dist/local-release.json`，新版清单同时包含 Git commit、来源指纹和发布类型。已有清单若没有 Git commit，注明“历史构建未记录”，可另外标注经指纹核对的归档提交。
+5. 已授权安装时，使用 `deploy:local` 将正式构建和安装放在同一把锁中。也可用 `python3 apps/information-service/scripts/install-launch-agent.py` 安装同一正式提交预先校验的构建。安装器在切换前复核产物和任务状态。随后核对主站响应的 `X-Folo-Local-Release`、网页及 worker 的实际运行目录，再按这次验收范围验证正常阅读和后台自然处理。不要把健康检查 200 当作功能验收。
 
 ## 回退
 
-保留上一版发布清单、Git 提交和完整运行目录。若安装或验收失败，由同一协调人在共享发布锁内对照 [本机运行手册](../scripts/local-folo/README.md) 执行回退。明确确认上一版与当前数据库兼容，等后台到安全交接点后使用已验证的完整上一版。回退后复查网页及 worker 的实体目录、响应版本和对应功能。保留数据库和已读状态，数据库恢复须单独评估和批准。
+保留上一版发布清单、Git 提交和完整运行目录。若安装或验收失败，由同一协调人在共享发布锁内执行 `python3 apps/information-service/scripts/install-launch-agent.py --rollback`，使用上一份完整运行发布。明确确认上一版与当前数据库兼容，等后台到安全交接点后使用已验证的完整上一版。回退后复查网页及 worker 的实体目录、响应版本和对应功能。保留数据库和已读状态，数据库恢复须单独评估和批准。

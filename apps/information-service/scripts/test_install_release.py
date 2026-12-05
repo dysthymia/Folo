@@ -2,6 +2,7 @@
 from contextlib import closing
 import hashlib
 import importlib.util
+import json
 import pathlib
 import plistlib
 import sqlite3
@@ -45,6 +46,7 @@ class InstallReleaseTest(unittest.TestCase):
             patch.object(installer.shutil, "which", return_value="/usr/local/bin/node"),
             patch.object(installer.subprocess, "run", side_effect=self.command),
             patch.object(installer, "validate_release", side_effect=lambda root: self.manifest),
+            patch.object(installer, "wait_for_worker"),
             patch.object(installer.urllib.request, "build_opener", return_value=self.opener),
         ]
         for item in patches:
@@ -245,6 +247,26 @@ class InstallReleaseTest(unittest.TestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(sleep.call_count, 2)
         self.assertTrue(self.runtime.is_symlink())
+
+    def test_rollback_validates_previous_artifacts_before_switch(self):
+        self.split()
+        release_id = "a" * 64
+        manifest = self.prepare_release(release_id)
+        previous = self.support / "information-releases" / f"{release_id}-mock"
+        for name in manifest["files"]:
+            path = previous / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(release_id + name)
+        (previous / "local-release.json").write_text(json.dumps(manifest))
+        (self.support / "information-runtime-previous").symlink_to(previous)
+        with patch.object(installer, "switch_installed") as switch:
+            installer.rollback(self.home)
+            switch.assert_called_once_with(manifest, previous, self.home)
+            (previous / "main-web/index.html").write_text("corrupt")
+            with self.assertRaisesRegex(ReleaseError, "安装文件校验失败"):
+                installer.rollback(self.home)
+            self.assertEqual(switch.call_count, 1)
+
 
 
 if __name__ == "__main__":

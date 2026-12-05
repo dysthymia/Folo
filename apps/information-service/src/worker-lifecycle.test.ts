@@ -159,8 +159,7 @@ describe("independent web and worker lifecycle", () => {
       expect(workerReleaseChanged(pointer, old)).toBe(false)
       await rm(pointer)
       await symlink(next, pointer)
-      expect(workerReleaseChanged(pointer, old)).toBe(false)
-      await writeFile(join(next, "local-release.json"), manifest("new-backend"))
+      // 即使后台文件相同，也必须完成三端同版本的切换。
       expect(workerReleaseChanged(pointer, old)).toBe(true)
       expect(workerReleaseChanged()).toBe(false)
     } finally {

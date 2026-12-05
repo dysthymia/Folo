@@ -11,6 +11,12 @@ This file provides concise, agent-focused guidance for working in this monorepo.
   - `apps/ssr` – Minimal SSR site for external sharing
 - Shared packages: `packages/internal` (components, atoms, hooks, store, utils, database, etc.).
 
+## Folo 本机集成与发布
+
+- 单任务可直接在干净的 `yangtao-dev` 工作树开发、测试并按范围提交。并行任务使用独立临时分支与 worktree，各自定向测试和提交。未完成改动留在任务分支，已验收改动按批次进入 `yangtao-dev`。
+- 正式构建与安装仅接受干净的 `yangtao-dev` 或检出相同提交的 detached worktree。候选验证使用 `local_release.py candidate-build` 和 `candidate-check`，安装器拒绝候选清单。发布清单保存 Git commit、来源指纹、release ID 和三份产物摘要。
+- 构建与安装使用项目发布脚本。跨工作树的发布与回退共用本机锁。安装确认网页、API 和 worker 归于同一发布目录后才算完成。涉及真实服务及业务数据的操作须在相应授权范围内执行。见 [本机发布流程](docs/folo-local-release-workflow.md)。
+
 ## Setup commands
 
 ```bash

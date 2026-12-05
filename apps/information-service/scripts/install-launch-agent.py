@@ -18,7 +18,9 @@ import time
 import urllib.error
 import urllib.request
 
-from local_release import ReleaseError, release_lock, validate_release, validate_runtime
+from local_release import (
+    ReleaseError, build_release, deployment_lock, release_lock, validate_release, validate_runtime,
+)
 
 WEB_LABEL = "is.folo.local.information"
 WORKER_LABEL = WEB_LABEL + ".worker"
@@ -173,12 +175,7 @@ def prepare_agent(home, support, logs, node, environment, worker):
     return plist, ((pending_wrapper, wrapper), (temporary, plist))
 
 
-def install(manifest, package=None, home=None, checkpoint=False):
-    package = package or pathlib.Path(__file__).resolve().parents[1]
-    home = home or pathlib.Path.home()
-    node = shutil.which("node")
-    if not node:
-        raise SystemExit("请先安装 Node。")
+def launch_state(home):
     support = home / "Library/Application Support/FoloLocal"
     logs = home / "Library/Logs/FoloInformation"
     domain = f"gui/{os.getuid()}"
@@ -191,6 +188,13 @@ def install(manifest, package=None, home=None, checkpoint=False):
     worker_installed = worker_existing.get("EnvironmentVariables", {}).get("FOLO_INFORMATION_PROCESS_ROLE") == "worker"
     split = existing.get("EnvironmentVariables", {}).get("FOLO_INFORMATION_PROCESS_ROLE") == "web" and (worker_registered or worker_installed)
     database = pathlib.Path(os.environ.get("FOLO_INFORMATION_DATA_DIR", str(home / ".local/share/folo-information-p0"))) / "information.sqlite"
+    return support, logs, domain, database, split, worker_registered
+
+
+def install(manifest, package=None, home=None, checkpoint=False):
+    package = package or pathlib.Path(__file__).resolve().parents[1]
+    home = home or pathlib.Path.home()
+    support, logs, _, database, split, _ = launch_state(home)
     # 首次检查点交接先准备产物，冻结后的复核才决定能否停止；准备耗时不能错过空闲窗口。
     if not checkpoint or split:
         check_running(database, split)
@@ -219,6 +223,34 @@ def install(manifest, package=None, home=None, checkpoint=False):
     finally:
         if staging.exists():
             shutil.rmtree(staging)
+    switch_installed(manifest, release, home, checkpoint)
+
+
+def wait_for_worker(domain, database, release):
+    # LaunchAgent 旧进程会到批次结束才退出。确认新 PID 已取得 worker 锁且位于同一个发布目录。
+    deadline = time.monotonic() + 300
+    while True:
+        match = re.search(r"^\s*pid = (\d+)$", registered(domain, WORKER_LABEL).stdout, re.MULTILINE)
+        if match:
+            pid = match.group(1)
+            try:
+                active_pid = database.with_name("worker.lock").read_text().strip()
+                location = subprocess.run(["lsof", "-a", "-p", pid, "-d", "cwd", "-Fn"],
+                                          capture_output=True, text=True)
+                if active_pid == pid and f"n{release}" in location.stdout.splitlines():
+                    return
+            except OSError:
+                pass
+        if time.monotonic() >= deadline:
+            raise ReleaseError("worker 尚未完成安全交接，网页已切换。请核对运行状态或使用已校验的上一发布回退。")
+        time.sleep(0.5)
+
+
+def switch_installed(manifest, release, home, checkpoint=False):
+    support, logs, domain, database, split, worker_registered = launch_state(home)
+    node = shutil.which("node")
+    if not node:
+        raise ReleaseError("请先安装 Node。")
     environment = {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"}
     # 只继承网络代理和运行路径，不复制 Token、API key 或其他认证环境。
     for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "CODEX_HOME", "FOLO_INFORMATION_DATA_DIR", "FOLO_INFORMATION_PORT", "FOLO_INFORMATION_PUBLIC_ORIGIN"):
@@ -272,23 +304,54 @@ def install(manifest, package=None, home=None, checkpoint=False):
             raise SystemExit("网页服务已注册但页面尚未就绪，请检查服务日志。")
         time.sleep(0.2)
     validate_runtime(runtime, manifest)
-    print(f"已安装网页 {manifest['releaseId'][:16]}；后台代码变化时，规则执行器完成当前批次后自动切换；日志目录：{logs}")
+    # 验收成功时，当前网页的响应头、三份文件以及执行器目录都指向同一发布。
+    wait_for_worker(domain, database, release)
+    git_commit = manifest.get("gitCommit", "历史发布未记录")
+    print(f"已切换网页、API 和 worker {manifest['releaseId']} · Git {git_commit}；日志目录：{logs}")
+
+
+def rollback(home=None):
+    home = home or pathlib.Path.home()
+    support, _, _, _, _, _ = launch_state(home)
+    pointer = support / "information-runtime-previous"
+    try:
+        target = pointer.resolve(strict=True)
+        # 只使用安装器原先保留的完整发布，不读取任意目录或从旧源码重新构建。
+        if target.parent != (support / "information-releases").resolve():
+            raise ReleaseError("上一运行目录不属于已安装发布。")
+        manifest = json.loads((target / "local-release.json").read_text())
+        if not re.fullmatch(r"[0-9a-f]{64}", manifest.get("releaseId", "")) or not target.name.startswith(manifest["releaseId"] + "-"):
+            raise ReleaseError("上一运行目录与发布清单不一致。")
+        validate_runtime(target, manifest)
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        raise ReleaseError("找不到可验证的上一发布。") from error
+    switch_installed(manifest, target, home)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--check", action="store_true", help="只核对源码和三份构建，不操作服务")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check", action="store_true", help="只核对正式提交和三份构建，不操作服务")
+    modes.add_argument("--build", action="store_true", help="持有发布锁，从正式提交全量构建并安装")
+    modes.add_argument("--rollback", action="store_true", help="回退到校验通过的上一运行版本，须先确认数据库兼容")
     parser.add_argument("--handoff-at-checkpoint", action="store_true", help="首次拆分时仅在无运行模型的检查点保存原范围并交接")
     args = parser.parse_args()
     root = pathlib.Path(__file__).resolve().parents[3]
     try:
-        with release_lock(root):
-            manifest = validate_release(root)
-            if args.check:
-                print(f"发布校验通过：{manifest['releaseId'][:16]}")
+        if args.check:
+            with release_lock(root):
+                manifest = validate_release(root)
+            print(f"发布校验通过：{manifest['releaseId']} · Git {manifest['gitCommit']}")
+            return
+        with deployment_lock():
+            if args.rollback:
+                rollback()
                 return
-            install(manifest, checkpoint=args.handoff_at_checkpoint)
-    except ReleaseError as error:
+            with release_lock(root):
+                if args.build:
+                    build_release(root)
+                install(validate_release(root), checkpoint=args.handoff_at_checkpoint)
+    except (ReleaseError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error)) from error
 
 
