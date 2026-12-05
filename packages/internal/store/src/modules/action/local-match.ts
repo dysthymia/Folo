@@ -78,14 +78,16 @@ const inspectEntryBody = (content: string | null | undefined) => {
 const getSubscriptionTitle = (subscription: SubscriptionModel | undefined, feedTitle: string) =>
   getTextValue(subscription?.title) || feedTitle
 
+const getLocalActionSubscription = (entry: EntryModel) =>
+  getSubscriptionByEntryId(entry.id) ||
+  (entry.feedId ? getSubscriptionByFeedId(entry.feedId) : undefined)
+
 export const buildLocalActionEntryContext = (entryId: string): LocalActionEntryContext | null => {
   const entry = getEntry(entryId)
   if (!entry) return null
 
   const feed = entry.feedId ? getFeedById(entry.feedId) : undefined
-  const subscription =
-    getSubscriptionByEntryId(entry.id) ||
-    (entry.feedId ? getSubscriptionByFeedId(entry.feedId) : undefined)
+  const subscription = getLocalActionSubscription(entry)
   const feedTitle = getTextValue(feed?.title)
 
   return {
@@ -259,16 +261,21 @@ const getLocalMatchedRules = (entryId: string) => {
 
 export const getLocalActionMatchedRules = (entryId: string) => getLocalMatchedRules(entryId)
 
+const getActivePublishedLocalFilters = () => {
+  const { snapshot } = usePublishedLocalFilterStore.getState()
+  const { ownerKey, isHydrated } = useLocalActionStore.getState()
+  // 同账号可继续使用最后成功的发布快照，换账号和退出登录立即停止旧账号规则。
+  return snapshot && isHydrated && snapshot.ownerId === ownerKey ? snapshot : null
+}
+
 export const getPublishedLocalActionResult = (
   entryId: string,
   entryTags?: readonly TagAssessment[] | null,
   includeXText = true,
 ) => {
-  const { snapshot } = usePublishedLocalFilterStore.getState()
-  const { ownerKey, isHydrated } = useLocalActionStore.getState()
+  const snapshot = getActivePublishedLocalFilters()
   const empty = { blocked: false, silenced: false, dimmed: false, matchedRuleIds: [] as string[] }
-  // 同账号可继续使用最后成功的发布快照，换账号和退出登录立即停止旧账号规则。
-  if (!snapshot || !isHydrated || snapshot.ownerId !== ownerKey) return empty
+  if (!snapshot) return empty
   const entry = getEntry(entryId)
   const context = buildLocalActionEntryContext(entryId)
   if (!entry || !context) return empty
@@ -346,9 +353,45 @@ export const getPublishedLocalActionResult = (
   return evaluatePublishedLocalFilters(snapshot.ruleSet, input, xTextInput)
 }
 
-export const isEntryBlockedByLocalActions = (entryId: string) =>
-  getLocalMatchedRules(entryId).some((rule) => rule.result.block) ||
-  getPublishedLocalActionResult(entryId, undefined, false).blocked
+// 视图、分组、订阅和列表会重复检查同一条目。只复用输入未变时的屏蔽结果，
+// 条目实体从缓存移除后允许自动回收，未读计数仍自行按各自范围去重。
+const blockedEntries = new WeakMap<
+  EntryModel,
+  {
+    rules: readonly ActionItem[]
+    snapshot: ReturnType<typeof getActivePublishedLocalFilters>
+    feed: ReturnType<typeof getFeedById>
+    subscription: SubscriptionModel | undefined
+    collected: boolean
+    blocked: boolean
+  }
+>()
+
+export const isEntryBlockedByLocalActions = (entryId: string) => {
+  const entry = getEntry(entryId)
+  if (!entry) return false
+  const { rules } = useLocalActionStore.getState()
+  const snapshot = getActivePublishedLocalFilters()
+  const feed = getFeedById(entry.feedId)
+  const subscription = getLocalActionSubscription(entry)
+  const collected = isEntryStarred(entry.id)
+  const cached = blockedEntries.get(entry)
+  if (
+    cached &&
+    cached.rules === rules &&
+    cached.snapshot === snapshot &&
+    cached.feed === feed &&
+    cached.subscription === subscription &&
+    cached.collected === collected
+  )
+    return cached.blocked
+
+  const blocked =
+    getLocalMatchedRules(entryId).some((rule) => rule.result.block) ||
+    getPublishedLocalActionResult(entryId, undefined, false).blocked
+  blockedEntries.set(entry, { rules, snapshot, feed, subscription, collected, blocked })
+  return blocked
+}
 
 export const isEntrySilencedByLocalActions = (entryId: string) => {
   if (isEntryBlockedByLocalActions(entryId)) return false

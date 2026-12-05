@@ -15,6 +15,20 @@ export const defaultSemanticMinConfidence = 0.9
 
 const identifier = z.string().trim().min(1).max(200)
 const view = z.number().int().min(0).max(5)
+// 同一规则在校验及匹配多篇条目时共享编译结果，并限制编辑和试跑积累的模式数。
+const compiledRuleRegexes = new Map<string, RE2JS>()
+const compileRuleRegex = (pattern: string) => {
+  const cached = compiledRuleRegexes.get(pattern)
+  if (cached) return cached
+  const compiled = RE2JS.compile(pattern)
+  if (compiledRuleRegexes.size >= 256) {
+    const oldest = compiledRuleRegexes.keys().next().value
+    if (oldest !== undefined) compiledRuleRegexes.delete(oldest)
+  }
+  compiledRuleRegexes.set(pattern, compiled)
+  return compiled
+}
+
 const textFields = z.enum([
   "title",
   "category",
@@ -40,7 +54,7 @@ const textCondition = z
     // 正则使用线性匹配引擎，并限制模式大小；不把复杂表达式交给回溯式 RegExp。
     try {
       if (condition.value.length > 256) throw new Error("regex_too_long")
-      RE2JS.compile(condition.value)
+      compileRuleRegex(condition.value)
     } catch {
       context.addIssue({ code: "custom", path: ["value"], message: "invalid_or_unsupported_regex" })
     }
@@ -371,7 +385,7 @@ function compare(actual: number | string, expected: number | string, operator: s
     case "not_contains":
       return !String(actual).includes(String(expected))
     case "regex":
-      return RE2JS.compile(String(expected)).matcher(String(actual)).find()
+      return compileRuleRegex(String(expected)).matcher(String(actual)).find()
     default:
       throw new Error("unsupported_operator")
   }

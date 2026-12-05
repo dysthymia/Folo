@@ -4,12 +4,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { useCollectionStore } from "../collection/store"
 import { useEntryStore } from "../entry/store"
 import type { EntryModel } from "../entry/types"
+import { useSubscriptionStore } from "../subscription/store"
+import type { SubscriptionModel } from "../subscription/types"
 import {
   getLocalActionSilenceEntryIds,
   getPublishedLocalActionResult,
   isEntryBlockedByLocalActions,
 } from "./local-match"
 import { useLocalActionStore } from "./local-store"
+import * as publishedLocalFilters from "./published-local-filters"
 import {
   clearPublishedLocalFilters,
   evaluatePublishedLocalFilters,
@@ -197,6 +200,54 @@ describe("published local filter mirror", () => {
     expect(getLocalActionSilenceEntryIds(["entry"])).toEqual([])
   })
 
+  it("同一条目的重复计数只匹配一次，条目、来源或发布规则改动后重新判断", () => {
+    const subscriptions = useSubscriptionStore.getState().data
+    const evaluate = vi.spyOn(publishedLocalFilters, "evaluatePublishedLocalFilters")
+    const first = useEntryStore.getState().data.entry!
+    const ruleSet = config()
+    const rule = ruleSet.rules[0]!
+    // 覆盖各级未读计数复用条目结果，同时订阅分类仍能独立使缓存失效。
+    rule.when = {
+      anyOf: [
+        {
+          allOf: [
+            { field: "entry_title", operator: "regex", value: "^AI$" },
+            { field: "category", operator: "eq", value: "技术" },
+          ],
+        },
+      ],
+    }
+    try {
+      useSubscriptionStore.setState({
+        data: { "1": { category: "技术" } as SubscriptionModel },
+      })
+      setPublishedLocalFilters({ ownerId: "owner", ruleSet })
+      expect(isEntryBlockedByLocalActions("entry")).toBe(true)
+      expect(isEntryBlockedByLocalActions("entry")).toBe(true)
+      expect(evaluate).toHaveBeenCalledTimes(1)
+
+      useSubscriptionStore.setState({
+        data: { "1": { category: "其他" } as SubscriptionModel },
+      })
+      expect(isEntryBlockedByLocalActions("entry")).toBe(false)
+      expect(evaluate).toHaveBeenCalledTimes(2)
+
+      rule.when = { anyOf: [{ allOf: [{ field: "entry_title", operator: "eq", value: "AI" }] }] }
+      setPublishedLocalFilters({ ownerId: "owner", ruleSet })
+      expect(isEntryBlockedByLocalActions("entry")).toBe(true)
+      useEntryStore.setState({ data: { entry: { ...first, title: "其他" } } })
+      expect(isEntryBlockedByLocalActions("entry")).toBe(false)
+      expect(evaluate).toHaveBeenCalledTimes(4)
+      useLocalActionStore.setState({ ownerKey: "another-account" })
+      expect(isEntryBlockedByLocalActions("entry")).toBe(false)
+      expect(evaluate).toHaveBeenCalledTimes(4)
+    } finally {
+      evaluate.mockRestore()
+      useSubscriptionStore.setState({ data: subscriptions })
+    }
+  })
+
+  // 虚化仅改变显示，发布、离线恢复和停用均沿用同一份规则快照。
   it("账号切换立刻失效，旧账号清理回调不能移除新账号镜像", () => {
     setPublishedLocalFilters({ ownerId: "owner", ruleSet: config() })
     useLocalActionStore.setState({ ownerKey: "other" })
