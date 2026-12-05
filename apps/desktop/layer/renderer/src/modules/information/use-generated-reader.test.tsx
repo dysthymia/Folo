@@ -94,6 +94,7 @@ vi.mock("~/atoms/settings/general", () => ({
 }))
 // 新综述正文独立验证，本测试只检查阅读状态模型，避免初始化真实认证客户端。
 vi.mock("./ContentStoryArticle", () => ({ ContentStoryArticle: () => null }))
+vi.mock("./ContentRoundupArticle", () => ({ ContentRoundupArticle: () => null }))
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }))
 vi.mock("~/hooks/biz/useRenderStyle", () => ({ useRenderStyle: () => ({}) }))
 vi.mock("~/components/common/Focusable", () => ({
@@ -180,6 +181,25 @@ function entry(id: string): Extract<GeneratedReaderItem, { kind: "entry" }> {
     decisionId: "decision",
     storyIds: [],
   }
+}
+const roundup: Extract<GeneratedReaderItem, { kind: "story" }> = {
+  kind: "story",
+  origin: "generated",
+  id: "ctr_local",
+  storyId: "ctr_local",
+  title: "汇总",
+  summary: "",
+  generatedFeedId: "generated:events",
+  revision: 9,
+  substantiveRevision: 9,
+  materialCount: 2,
+  topics: [],
+  sourceKeys: ["feed/1"],
+  publishedAt: "2026-10-03T00:00:00Z",
+  updatedAt: "2026-10-03T00:00:00Z",
+  read: false,
+  collected: false,
+  hasImportantUpdate: false,
 }
 function page(
   items: GeneratedReaderItem[],
@@ -314,6 +334,48 @@ describe("共享原生阅读查询与异步归属", () => {
       for (const frame of frames.splice(0)) frame(0)
     })
   }
+
+  it.each(["cts_direct", "ctr_direct", "267d1ed4-2e70-4dbf-ad4a-70dbe0b163f4"])(
+    "独立阅读 %s 不请求列表、定位或分页，读态无需时间线挂载",
+    async (storyId) => {
+      mocks.story.mockResolvedValue({
+        storyId,
+        revision: 3,
+        read: false,
+        collected: false,
+        hasImportantUpdate: false,
+        link: { kind: "missing" },
+      })
+      mocks.mutate.mockResolvedValue({
+        storyId,
+        revision: 3,
+        read: true,
+        collected: false,
+        hasImportantUpdate: false,
+        link: { kind: "missing" },
+      })
+      await act(async () =>
+        root.render(
+          <MemoryRouter initialEntries={[`/story/${storyId}`]}>
+            <Harness enabled scope={{ mode: "stories" }} standaloneStoryId={storyId} />
+          </MemoryRouter>,
+        ),
+      )
+      expect(reader.storyId).toBe(storyId)
+      expect(mocks.story).toHaveBeenCalledWith(storyId, expect.any(AbortSignal))
+      expect(mocks.page).not.toHaveBeenCalled()
+      expect(mocks.locate).not.toHaveBeenCalled()
+      expect(reader.mutationTarget).toMatchObject({ kind: "story", storyId, revision: 3 })
+      await act(async () => reader.mutateItem(reader.mutationTarget!, { read: true }))
+      expect(mocks.mutate).toHaveBeenCalledWith(
+        storyId,
+        { read: true, revision: 3 },
+        expect.any(AbortSignal),
+      )
+      expect(reader.selectedRead).toBe(true)
+      expect(mocks.read).not.toHaveBeenCalled()
+    },
+  )
 
   it("点击Story仅导航，正文取得累积比较基线前不提前写已读回执", async () => {
     const story: Extract<GeneratedReaderItem, { kind: "story" }> = {
@@ -823,6 +885,36 @@ describe("共享原生阅读查询与异步归属", () => {
     )
     expect(reader.entryState?.status).toBe("hidden")
     expect(reader.deepLoading).toBe(false)
+  })
+
+  it("汇总按实际修订写入已读，新版本保持未读；被撤回的详情不阻塞列表同步", async () => {
+    const state = {
+      storyId: roundup.storyId,
+      read: false,
+      collected: false,
+      hasImportantUpdate: false,
+      link: null,
+      revision: roundup.revision,
+    }
+    mocks.page.mockResolvedValueOnce(page([roundup]))
+    mocks.story.mockResolvedValueOnce(state)
+    await render(true, "feed/1", `/?story=${roundup.storyId}`)
+    expect(reader.mutationTarget).toMatchObject({ kind: "story", revision: 9 })
+    mocks.mutate.mockResolvedValueOnce({ ...state, read: true })
+    await act(async () => reader.mutateItem(roundup, { read: true }))
+    expect(reader.items[0]).toMatchObject({ revision: 9, read: true })
+    expect(mocks.read).not.toHaveBeenCalled()
+    // 修订号是身份而非计数，新的修订可能比旧值小。
+    mocks.page.mockResolvedValueOnce(page([{ ...roundup, revision: 4 }]))
+    mocks.story.mockResolvedValueOnce({ ...state, revision: 4 })
+    await act(async () => window.dispatchEvent(new Event("processing-reading-invalidated")))
+    expect(reader.items[0]).toMatchObject({ revision: 4, read: false })
+    expect(reader.selectedRead).toBe(false)
+    mocks.page.mockResolvedValueOnce(page([]))
+    mocks.story.mockRejectedValueOnce(new Error("roundup withdrawn"))
+    await act(async () => window.dispatchEvent(new Event("processing-reading-invalidated")))
+    expect(reader.items).toEqual([])
+    expect(reader.mutationTarget).toBeNull()
   })
 
   it("深链定位使用当前范围与冻结快照", async () => {

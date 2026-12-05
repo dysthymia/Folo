@@ -3,6 +3,7 @@ import type { MouseEventHandler, PropsWithChildren } from "react"
 import * as React from "react"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
+import { MemoryRouter, useLocation } from "react-router"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import type { GeneratedReaderItem } from "./generated-feed-client"
@@ -87,24 +88,71 @@ afterEach(async () => {
 
 // 跨身份操作必须测组件边界，不能靠 URL 或 API 成功状态推断没有误用 SDK。
 describe("原生阅读行适配", () => {
+  it.each(["cts_direct", "ctr_direct"])(
+    "%s 标题链接导航独立页且支持修饰键，卡片仍可速读",
+    async (storyId) => {
+      function LocationProbe() {
+        return <span data-location={useLocation().pathname} />
+      }
+      const item = { ...story, storyId }
+      await act(() =>
+        root.render(
+          <MemoryRouter initialEntries={["/events"]}>
+            <NativeReaderRow item={item} view={FeedViewType.All} />
+            <LocationProbe />
+          </MemoryRouter>,
+        ),
+      )
+      const title = host.querySelector<HTMLAnchorElement>("article a")!
+      expect(title.getAttribute("href")).toBe(`/story/${storyId}`)
+      await act(() =>
+        title.dispatchEvent(
+          new MouseEvent("click", { bubbles: true, ctrlKey: true, cancelable: true }),
+        ),
+      )
+      expect(mocks.select).not.toHaveBeenCalled()
+      expect(host.querySelector("[data-location]")?.getAttribute("data-location")).toBe("/events")
+      await act(() => title.click())
+      expect(mocks.select).not.toHaveBeenCalled()
+      expect(host.querySelector("[data-location]")?.getAttribute("data-location")).toBe(
+        `/story/${storyId}`,
+      )
+      await act(() => host.querySelector<HTMLElement>("article")!.click())
+      expect(mocks.select).toHaveBeenCalledWith(item)
+    },
+  )
   it("原文采用当前列表view以保留全部列表单行密度，官方entryId保持不变", async () => {
-    await act(() => root.render(<NativeReaderRow item={entry} view={FeedViewType.All} />))
+    await act(() =>
+      root.render(
+        <MemoryRouter>
+          <NativeReaderRow item={entry} view={FeedViewType.All} />
+        </MemoryRouter>,
+      ),
+    )
     expect(mocks.original).toHaveBeenCalledWith({
       entryId: "test-id",
       view: FeedViewType.All,
     })
   })
   it("点击综述仅选择明确Story目标，不渲染官方EntryItem", async () => {
-    await act(() => root.render(<NativeReaderRow item={story} view={FeedViewType.All} />))
     await act(() =>
-      host.querySelector<HTMLButtonElement>("article button:not([aria-label])")!.click(),
+      root.render(
+        <MemoryRouter>
+          <NativeReaderRow item={story} view={FeedViewType.All} />
+        </MemoryRouter>,
+      ),
     )
+    await act(() => host.querySelector<HTMLElement>("article")!.click())
     expect(mocks.select).toHaveBeenCalledWith(story)
     expect(mocks.original).not.toHaveBeenCalled()
   })
   it("综述保持单行摘要和右侧时间，未读点使用原生紧凑行外壳", async () => {
     await act(() =>
-      root.render(<NativeReaderRow item={{ ...story, read: false }} view={FeedViewType.All} />),
+      root.render(
+        <MemoryRouter>
+          <NativeReaderRow item={{ ...story, read: false }} view={FeedViewType.All} />
+        </MemoryRouter>,
+      ),
     )
     const frame = host.querySelector("article .group")!
     expect(frame.className).toContain("py-2")
@@ -113,10 +161,32 @@ describe("原生阅读行适配", () => {
     expect(frame.lastElementChild?.textContent).toBe("time")
   })
   it("综述收藏按钮不触发行选择，也不把成员原文标读", async () => {
-    await act(() => root.render(<NativeReaderRow item={story} view={FeedViewType.All} />))
+    await act(() =>
+      root.render(
+        <MemoryRouter>
+          <NativeReaderRow item={story} view={FeedViewType.All} />
+        </MemoryRouter>,
+      ),
+    )
     await act(() => host.querySelector<HTMLButtonElement>("button[aria-label]")!.click())
     expect(mocks.mutate).toHaveBeenCalledWith(story, { collected: true })
     expect(mocks.select).not.toHaveBeenCalled()
+    expect(mocks.original).not.toHaveBeenCalled()
+  })
+  it("汇总行使用原生紧凑外壳、独立标签和原文计数", async () => {
+    const roundup = { ...story, storyId: "ctr_group", id: "ctr_group" }
+    await act(() =>
+      root.render(
+        <MemoryRouter>
+          <NativeReaderRow item={roundup} view={FeedViewType.All} />
+        </MemoryRouter>,
+      ),
+    )
+    expect(host.textContent).toContain("processing.roundup.title")
+    expect(host.textContent).toContain("processing.roundup.material_count")
+    expect(host.textContent).not.toContain(roundup.summary)
+    await act(() => host.querySelector<HTMLElement>("article")!.click())
+    expect(mocks.select).toHaveBeenCalledWith(roundup)
     expect(mocks.original).not.toHaveBeenCalled()
   })
 })
