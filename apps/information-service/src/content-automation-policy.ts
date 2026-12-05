@@ -32,6 +32,7 @@ export interface ContentAutomationPolicy {
   readingSnapshot?(): ReadingGroupRules
   queueVersion?(): string
   dedupeQueueVersion?(): string
+  dedupeLegacyQueueVersion?(): string | undefined
   dedupeRoleVersion?(): string
   operationEnabled?(operation: ContentOperation): boolean
   storyInstructions?(entries: readonly ContentTagEntry[], update: boolean): string
@@ -92,6 +93,7 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
   private cached?: {
     readVersion: string
     configurationVersion: string
+    categoryDedupeVersion: string
     readingPolicyVersion: string
     enabled: boolean
     config: RuleSet | null
@@ -122,17 +124,34 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
         .map((condition) => condition.field) ?? [],
     )
     // 普通条目和队列写入不应使全部候选重排；只跟踪规则、开关和真实来源元数据。
-    const configurationVersion = createHash("sha256")
-      .update(
-        JSON.stringify([
-          owner,
-          active.releaseVersion,
-          schedule.revision,
-          sources,
-          owner ? store.subscriptionTags.sourceTagBindings() : null,
-        ]),
-      )
-      .digest("hex")
+    const bindings = owner ? store.subscriptionTags.sourceTagBindings() : null
+    const configurationHash = (sourceProjection: unknown) =>
+      createHash("sha256")
+        .update(
+          JSON.stringify([
+            owner,
+            active.releaseVersion,
+            schedule.revision,
+            sourceProjection,
+            bindings,
+          ]),
+        )
+        .digest("hex")
+    const configurationVersion = configurationHash(sources)
+    // 按分类去重只依赖来源身份、可见性和分类。保留标题供重复组预览显示。
+    // 其他范围继续使用完整的来源快照，包括网址、平台和订阅标签。
+    const categoryDedupeVersion = configurationHash(
+      sources.map((source) => [
+        source.key,
+        source.kind,
+        source.id,
+        source.title,
+        source.view,
+        source.category,
+        source.hideFromTimeline,
+        source.origin,
+      ]),
+    )
     // List 成员增减会改变同一条原文的资格，即使订阅清单和已发布规则都保持原值。
     const contextVersion = [...fields].some((field) => !sourceFields.has(field))
       ? `${configurationVersion}:${version}`
@@ -146,6 +165,7 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
     this.cached = {
       readVersion: version,
       configurationVersion,
+      categoryDedupeVersion,
       readingPolicyVersion,
       enabled: !!owner && schedule.enabled,
       config,
@@ -161,19 +181,38 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
   }
   dedupeQueueVersion() {
     const snapshot = this.snapshot()
-    const listScoped = snapshot.config?.rules.some((rule) => rule.enabled && rule.actions.some((action) => action.type === "ai_dedupe" && action.engine === "content") && conditions(rule).some((condition) => condition.field === "list_id"))
+    if (this.categoryOnlyDedupe(snapshot)) return snapshot.categoryDedupeVersion
+    const listScoped = snapshot.config?.rules.some(
+      (rule) =>
+        rule.enabled &&
+        rule.actions.some((action) => action.type === "ai_dedupe" && action.engine === "content") &&
+        conditions(rule).some((condition) => condition.field === "list_id"),
+    )
     return listScoped
-      ? JSON.stringify([snapshot.configurationVersion, this.contextStore().sourceSync.listMemberships().map(({listKey, revision}) => [listKey, revision])])
+      ? JSON.stringify([
+          snapshot.configurationVersion,
+          this.contextStore()
+            .sourceSync.listMemberships()
+            .map(({ listKey, revision }) => [listKey, revision]),
+        ])
       : snapshot.configurationVersion
+  }
+  private categoryOnlyDedupe(snapshot = this.snapshot()) {
+    const fields = this.actions("dedupe", true, snapshot).flatMap(({ rule }) =>
+      conditions(rule).map((condition) => condition.field),
+    )
+    return fields.every((field) => ["category", "category_ref", "view"].includes(field))
+  }
+  dedupeLegacyQueueVersion() {
+    const snapshot = this.snapshot()
+    return this.categoryOnlyDedupe(snapshot) ? snapshot.configurationVersion : undefined
   }
   dedupeRoleVersion() {
     const snapshot = this.snapshot()
-    const fields = this.actions("dedupe", true, snapshot).flatMap(({ rule }) =>
-      conditions(rule).map((condition) => condition.field))
     // 仅确认不受文章元数据或 List 成员变动影响的分类条件时复用角色。
     // 其他条件继续沿用旧的保守失效逻辑。
-    return fields.every((field) => ["category", "category_ref", "view"].includes(field))
-      ? snapshot.configurationVersion
+    return this.categoryOnlyDedupe(snapshot)
+      ? snapshot.categoryDedupeVersion
       : snapshot.readingPolicyVersion
   }
   version() {

@@ -201,7 +201,8 @@ export class ContentDedupeStore {
   // 规则版本变化只重新召回候选，不删除已经付费的正文及比较结果。
   private refreshPolicy(owner: string) {
     if (!this.policy) return
-    const version = this.policy.dedupeQueueVersion?.() ?? this.policy.queueVersion?.() ?? this.policy.version()
+    const version =
+      this.policy.dedupeQueueVersion?.() ?? this.policy.queueVersion?.() ?? this.policy.version()
     const prefix = `policy:${owner}:`
     const key = prefix + version
     if (this.db.prepare("SELECT 1 FROM content_dedupe_meta WHERE key=?").get(key)) return
@@ -209,15 +210,22 @@ export class ContentDedupeStore {
     // 若规则配置摘要完全一致，可原地迁移标记而不再次重排库存。
     // 任何文章/List 条件、配置变化或不能识别的旧版本仍走原有召回。
     if (/^[a-f0-9]{64}$/.test(version) && this.policy.dedupeRoleVersion?.() === version) {
-      const oldKey = this.db.prepare("SELECT key FROM content_dedupe_meta WHERE key LIKE ?").get(prefix + "%")?.key
+      const oldKey = this.db
+        .prepare("SELECT key FROM content_dedupe_meta WHERE key LIKE ?")
+        .get(prefix + "%")?.key
       let legacyVersion = typeof oldKey === "string" ? oldKey.slice(prefix.length) : ""
       if (legacyVersion.startsWith("[")) {
         try {
           const parsed: unknown = JSON.parse(legacyVersion)
           legacyVersion = Array.isArray(parsed) && typeof parsed[0] === "string" ? parsed[0] : ""
-        } catch { legacyVersion = "" }
+        } catch {
+          legacyVersion = ""
+        }
       }
-      if (legacyVersion.split(":")[0] === version) {
+      if (
+        legacyVersion.split(":")[0] === version ||
+        legacyVersion.split(":")[0] === this.policy.dedupeLegacyQueueVersion?.()
+      ) {
         this.db.prepare("UPDATE content_dedupe_meta SET key=? WHERE key=?").run(key, oldKey!)
         return
       }

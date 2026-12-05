@@ -7,7 +7,9 @@ import type { AutomationRule, Condition, ConditionSet } from "@follow/informatio
 import { join } from "pathe"
 import { afterEach, describe, expect, it } from "vitest"
 
+import { AIConfigStore } from "./ai-config"
 import type { ContentGroupOperation } from "./content-automation-policy"
+import { runContentDedupeWorker } from "./content-dedupe-worker"
 import type { ContentTagEntry } from "./content-tags"
 import type { Source } from "./folo"
 import { Store } from "./store"
@@ -277,4 +279,95 @@ describe("已发布内容规则的真实 Store 授权", () => {
     expect(store.contentAutomation.allowsTagging(entry("d"))).toBe(false)
     expect(store.contentAutomation.allowsPair("stories", entry("b"), entry("c"))).toBe(true)
   })
+})
+
+it("候选范围依赖站点网址时，仍会重新判断去重范围", () => {
+  const { store, sources, publish } = setup()
+  const scope = conditions({ field: "site_url", operator: "eq", value: "https://new.example.org" })
+  publish([rule("site-scope", { all: true }, [groupAction("dedupe", scope)])])
+  const before = store.contentAutomation.dedupeQueueVersion()
+  const a = entry("a"),
+    b = entry("b")
+  expect(store.contentAutomation.allowsPair("dedupe", a, b)).toBe(false)
+  store.replaceSources(
+    sources.map((source) =>
+      source.key === "feed/b" ? { ...source, siteUrl: "https://new.example.org" } : source,
+    ),
+    new Date().toISOString(),
+  )
+  expect(store.contentAutomation.dedupeQueueVersion()).not.toBe(before)
+  expect(store.contentAutomation.dedupeLegacyQueueVersion()).toBeUndefined()
+  expect(store.contentAutomation.allowsPair("dedupe", a, b)).toBe(true)
+})
+
+it("后台去重保留既有队列，来源网址变更不会重排仅按分类处理的文章", async () => {
+  const { store, fixtures, sources, publish } = setup()
+  const scope = conditions({
+    field: "category_ref",
+    operator: "eq",
+    value: { view: 0, name: "原分类" },
+  })
+  publish([rule("category-dedupe", scope, [groupAction("dedupe", scope)])])
+  const current = new Date().toISOString()
+  const items = Array.from({ length: 30 }, (_, i) => ({
+    ...entry(String(i), "feed/a"),
+    title: `唯一的示例文章编号 ${i}`,
+    publishedAt: current,
+  }))
+  store.contentTags.enqueue(items, Date.now())
+  const runWorker = () =>
+    runContentDedupeWorker({
+      store,
+      aiConfig: new AIConfigStore(""),
+      reader: async () => {
+        throw new Error("此用例不应读取官方正文")
+      },
+      runtimeDir: "",
+      signal: new AbortController().signal,
+      canStart: () => false,
+    })
+  const queue = () => fixtures.prepare("SELECT item_id, generation FROM content_dedupe_queue").all()
+  const reads = () =>
+    fixtures.prepare("SELECT item_id, read_state FROM content_tag_items ORDER BY item_id").all()
+  const originalReadStates = reads()
+  await runWorker()
+  await runWorker()
+  expect(queue()).toEqual([])
+
+  const previousVersion = store.contentAutomation.queueVersion()
+  const version = store.contentAutomation.dedupeQueueVersion()
+  fixtures
+    .prepare("UPDATE content_dedupe_meta SET key = ? WHERE key = ?")
+    .run(`policy:${owner}:${previousVersion}`, `policy:${owner}:${version}`)
+  const insert = fixtures.prepare("INSERT INTO content_dedupe_queue VALUES (?,?,?,7)")
+  for (const item of items.slice(0, 25)) insert.run(owner, item.sourceKey, item.id)
+  // 用正常 worker 领取 24 条，未领取的一条仍保有原代次。
+  await runWorker()
+  expect(queue()).toEqual([{ item_id: items[24]!.id, generation: 7 }])
+  await runWorker()
+  expect(queue()).toEqual([])
+
+  const initialRoles = store.contentDedupe.roleUpdates("")
+  const movedWebsite = sources.map((s) =>
+    s.key === "feed/a" ? { ...s, siteUrl: "https://new.example.org" } : s,
+  )
+  store.replaceSources(movedWebsite, current)
+  expect(store.contentAutomation.queueVersion()).not.toBe(previousVersion)
+  expect(store.contentAutomation.dedupeQueueVersion()).toBe(version)
+  await runWorker()
+  expect(queue()).toEqual([])
+  expect(store.contentDedupe.roleUpdates(initialRoles.version)).toEqual({
+    version: initialRoles.version,
+    unchanged: true,
+  })
+
+  store.replaceSources(
+    movedWebsite.map((s) => (s.key === "feed/a" ? { ...s, category: "新分类" } : s)),
+    current,
+  )
+  expect(store.contentAutomation.dedupeQueueVersion()).not.toBe(version)
+  await runWorker()
+  expect(queue()).toHaveLength(6)
+  expect(reads()).toEqual(originalReadStates)
+  expect(store.automation.effective().config?.rules.map((r) => r.id)).toEqual(["category-dedupe"])
 })
