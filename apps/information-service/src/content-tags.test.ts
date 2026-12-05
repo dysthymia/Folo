@@ -220,7 +220,18 @@ describe("独立内容标签缓存和候选范围", () => {
         calls++
         return {
           result: {
-            items: [{ key: "0", labels: [{ id: null, name: "Google 发布 Gemini Decision 1" }] }],
+            items: [
+              {
+                key: "0",
+                labels: [{ id: null, name: "Google 发布 Gemini Decision 1" }],
+                roundup: {
+                  topic: "Gemini Decision 1发布",
+                  section: "产品公告",
+                  people: [],
+                  organizations: ["Google"],
+                },
+              },
+            ],
           } as T,
           model: "test",
           durationMs: 1,

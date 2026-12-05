@@ -51,7 +51,7 @@ it("空 Story 页不扫描语义索引或再次读取发布原文", () => {
   expect(result).toBe(page.mock.results[0]!.value)
   expect(tags).not.toHaveBeenCalled()
   expect(entities).not.toHaveBeenCalled()
-  expect(published).toHaveBeenCalledTimes(1)
+  expect(published).not.toHaveBeenCalled()
 })
 
 function schedule(store: Store) {

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { DatabaseSync, StatementSync } from "node:sqlite"
 
 import type { RuleSet } from "@follow/information-core"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -260,6 +261,62 @@ function containmentFixture(reverse: boolean, standalone: "auto" | "always" = "a
 }
 
 describe("语义去重包含链角色", () => {
+  it("完整角色重建与综述代表核验按范围读取，不常驻全库分析", () => {
+    const { store, a } = containmentFixture(false)
+    const other = publishInput(store, entry("other-story", "2026-01-05T00:00:00.000Z"))
+    createAggregateStory(store, [a, other], "独立综述")
+    const expected = store.reading.roles()
+    const published = store.processingState.published.bind(store.processingState)
+    const reads = vi.spyOn(store.processingState, "published").mockImplementation((seqs) => {
+      // 包括 worker 收尾重建在内的入口，都不能回退到全量完整决定数组。
+      if (!seqs || seqs.length > 32) throw new Error("unbounded_decision_read")
+      return published(seqs)
+    })
+    const scan = store.processingState.scanPublished.bind(store.processingState)
+    vi.spyOn(store.processingState, "scanPublished").mockImplementation((seqs) => ({
+      *[Symbol.iterator]() {
+        for (const item of scan(seqs)) {
+          let consumed = false
+          yield {
+            ...item,
+            get input() {
+              consumed = true
+              return item.input
+            },
+          }
+          // 下一篇到来前就必须提取所需输入，防止先展开全部完整分析再做映射。
+          if (!consumed) throw new Error("eager_decision_materialization")
+        }
+      },
+    }))
+    // 改变投影指纹，确保验证重建本身，而非命中上一次结果缓存。
+    store.saveEntry(entry("unrelated-pending", "2026-01-06T00:00:00.000Z"))
+    expect(store.reading.rebuildRoleProjection().changed).toBe(true)
+    expect(store.reading.roles()).toEqual(expected)
+    expect(store.reading.representedInputSeqs()).toEqual(new Set([a.seq, other.seq]))
+    const prepare = DatabaseSync.prototype.prepare
+    const queryGuard = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (
+      this: DatabaseSync,
+      sql,
+    ) {
+      // 摘要列中也有语义证据；库存统计必须在 SQL 层投影，不能读取整列后再删字段。
+      if (
+        sql.includes("decisions.id AS valid_decision_id") &&
+        sql.includes("status.body AS summary")
+      )
+        throw new Error("unbounded_status_projection")
+      return prepare.call(this, sql)
+    })
+    try {
+      expect(store.reading.rebuildGeneratedStats().total).toBe(1)
+    } finally {
+      queryGuard.mockRestore()
+    }
+    expect(reads).toHaveBeenCalled()
+    store.automation.invalidateSources([a.sourceKey])
+    expect(store.reading.representedInputSeqs().size).toBe(0)
+  })
+
   it("首次详情只读取本组材料，无关后台写入后仍不扫描全库；恢复立即生效", () => {
     const { store, a, b, c } = containmentFixture(false)
     // 加入无关原文并保持角色缓存冷态，覆盖用户首次展开时的真实路径。
@@ -592,6 +649,29 @@ describe("已读缓存参考的合并投影", () => {
 })
 
 describe("原生收藏与深链投影", () => {
+  it("侧栏角标在业务版本稳定时跨分钟复用，读态改变后立即刷新", () => {
+    const store = fixture()
+    publishRelease(store)
+    const first = publishDecision(store, entry("badge-a", "2026-01-04T00:00:00.000Z"))
+    const second = publishDecision(store, entry("badge-b", "2026-01-05T00:00:00.000Z"))
+    const storyId = createAggregateStory(store, [first, second], "侧栏角标")
+    const rebuild = vi.spyOn(store.reading, "rebuildGeneratedStats")
+    const now = Date.now()
+    const clock = vi.spyOn(Date, "now")
+    try {
+      expect(store.reading.generatedStats()).toMatchObject({ total: 1, unread: 1 })
+      clock.mockReturnValue(now + 120_000)
+      expect(store.reading.generatedStats()).toMatchObject({ total: 1, unread: 1 })
+      expect(rebuild).toHaveBeenCalledTimes(1)
+      store.reading.generatedStoryState(storyId, { read: true, collected: true })
+      expect(store.reading.generatedStats()).toMatchObject({ total: 1, unread: 0, collected: 1 })
+      expect(rebuild).toHaveBeenCalledTimes(2)
+    } finally {
+      clock.mockRestore()
+      rebuild.mockRestore()
+    }
+  })
+
   it("全局分类接受 all 并跨视图合并同名来源，数字视图分类保持局部范围", () => {
     expect(
       generatedFeedQuerySchema.parse({ category: { view: "all", name: "Blockchain" } }).category,
@@ -668,7 +748,7 @@ describe("原生收藏与深链投影", () => {
     }
     const base = store.reading.generatedPage(query)
     // 带筛选的新快照只读一次发布数据；空态库存与当前页复用同一批核验结果。
-    const published = vi.spyOn(store.processingState, "published")
+    const published = vi.spyOn(store.processingState, "presentationRows")
     const empty = store.reading.generatedPage({ ...query, search: "不存在的词", unreadOnly: true })
     expect(published).toHaveBeenCalledTimes(1)
     expect(empty.total).toBe(0)
@@ -685,6 +765,58 @@ describe("原生收藏与深链投影", () => {
       store.reading.generatedPage({ ...query, sourceKeys: ["feed/other"] }).counts,
     ).toMatchObject({ inputs: 0, uncovered: 0, hidden: 0, folded: 0, pending: 0, needsContext: 0 })
   })
+  it("大量待处理原文只改变计数，三个阅读入口都无需取回这些输入行", () => {
+    const store = fixture()
+    const db = (store as unknown as { db: DatabaseSync }).db
+    db.exec(`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<512)
+      INSERT INTO processing_inputs(source_key,item_id,content_version,body,received_at)
+      SELECT 'feed/f1','pending-'||n,'v1','{}','2026-01-01T00:00:00Z' FROM seq`)
+    // 统计实际返回的业务输入行，可以捕获先取回整库再在 JS 中筛选的回归。
+    const all = StatementSync.prototype.all
+    let inputRows = 0
+    const reads = vi.spyOn(StatementSync.prototype, "all").mockImplementation(function (
+      this: StatementSync,
+      ...args
+    ) {
+      const rows = all.apply(this, args)
+      if (/\bprocessing_inputs\b/u.test(this.sourceSQL)) inputRows += rows.length
+      return rows
+    })
+    try {
+      for (const mode of ["stories", "collections", "smart"] as const) {
+        const page = store.reading.generatedPage(generatedFeedQuerySchema.parse({ mode }))
+        expect(page.counts).toMatchObject({ inputs: 512, pending: 512 })
+        expect(page.items).toEqual([])
+      }
+      expect(inputRows).toBe(0)
+    } finally {
+      reads.mockRestore()
+    }
+  })
+
+  it("只合并当前来源的增量计数，其他来源的旧摘要不会阻塞列表", () => {
+    const store = fixture()
+    const other = { ...source, key: "feed/other", id: "other" }
+    store.replaceSources([source, other])
+    publishRelease(store)
+    const ready = publishDecision(store, {
+      ...entry("older", "2026-01-01T00:00:00Z"),
+      sourceKey: other.key,
+    })
+    store.saveEntry(entry("waiting", "2026-01-02T00:00:00Z"))
+    const db = (store as unknown as { db: DatabaseSync }).db
+    // 旧库中某个来源缺少状态摘要，混合页仍可用该条已发布的决定。
+    db.prepare("DELETE FROM entry_decision_status WHERE input_seq=?").run(ready.seq)
+    const page = (mode: "smart" | "stories", key: string) =>
+      store.reading.generatedPage(generatedFeedQuerySchema.parse({ mode, sourceKeys: [key] }))
+    expect(page("stories", source.key).counts).toMatchObject({ inputs: 1, pending: 1, hidden: 0 })
+    expect(() => page("stories", other.key)).toThrow("entry_result_projection_not_ready")
+    expect(page("smart", other.key).items.map((item) => item.id)).toEqual(["older"])
+    const input = store.automation.current(source.key, "waiting")!
+    store.processingState.setOverride(input.seq, "hide", 0)
+    expect(page("stories", source.key).counts).toMatchObject({ inputs: 1, pending: 1, hidden: 1 })
+  })
+
   it("同一快照多页轮询复用投影，写入后重新计算但不替换冻结成员", () => {
     const store = fixture()
     publishRelease(store)
@@ -698,13 +830,13 @@ describe("原生收藏与深链投影", () => {
       snapshotId: first.snapshotId,
       limit: 1,
     })
-    const published = vi.spyOn(store.processingState, "published")
+    const published = vi.spyOn(store.processingState, "presentationRows")
     store.reading.generatedPage(query)
     store.reading.generatedPage({ ...query, cursor: first.nextCursor! })
-    expect(published).toHaveBeenCalledTimes(1)
+    expect(published).toHaveBeenCalledTimes(0)
     publishDecision(store, entry("three", "2026-01-03T00:00:00.000Z"))
     const afterWrite = store.reading.generatedPage(query)
-    expect(published).toHaveBeenCalledTimes(2)
+    expect(published).toHaveBeenCalledTimes(1)
     expect(afterWrite).toMatchObject({ latestAvailable: true, total: 2 })
     expect(afterWrite.items.map((item) => item.id)).toEqual(["two"])
     // 人工覆盖也必须立即生效，不能被缓存伪装成仍可见。
@@ -757,7 +889,9 @@ describe("原生收藏与深链投影", () => {
     })
     expect(page.counts).toEqual(baseline)
     // 收藏和成员之外的已发布原文不参与查询；未处理收藏也不会触发全库扫描。
-    expect(published).toHaveBeenCalledWith([first.seq, second.seq, collected.seq])
+    expect(new Set(published.mock.calls.flatMap(([seqs]) => seqs ?? []))).toEqual(
+      new Set([first.seq, second.seq, collected.seq]),
+    )
     expect(inputs.mock.calls.every(([seqs]) => Array.isArray(seqs))).toBe(true)
     expect([...new Set(inputs.mock.calls.flatMap(([seqs]) => seqs ?? []))].sort()).toEqual([
       first.seq,
@@ -1653,7 +1787,10 @@ describe("私人事件综述投影", () => {
     })
     expect(empty.items).toEqual([])
     expect(empty.counts).toEqual(baseline)
-    expect(published).toHaveBeenCalledTimes(1)
+    // 按成员点读替代一次展开完整决定，读取集合仍只能包含本篇综述的成员。
+    expect(new Set(published.mock.calls.flatMap(([seqs]) => seqs ?? []))).toEqual(
+      new Set([first.seq, second.seq]),
+    )
     expect(generatedPage(store, { sourceKeys: [source.key] }).counts.folded).toBe(0)
     expect(generatedPage(store, { sourceKeys: ["feed/missing"] }).counts.inputs).toBe(0)
   })
@@ -2090,4 +2227,119 @@ it("周报分事件贡献不代表全篇覆盖，原文在时间线、智能阅�
   const page = store.reading.page({ snapshotId: store.reading.snapshot().id, view: "smart" })
   expect(page.items).toContainEqual(expect.objectContaining({ kind: "entry", inputSeq: first.seq }))
   expect(store.entry(original.sourceKey, original.id)?.read).toBe(false)
+})
+
+describe("阅读分页的正文读取边界", () => {
+  it("创建和重读快照不全量加载正文，每页只点读成员", () => {
+    const store = fixture()
+    publishRelease(store)
+    for (const id of ["one", "two", "three"])
+      publishDecision(store, entry(id, "2026-01-01T00:00:00.000Z"))
+    const inputs = store.automation.inputs.bind(store.automation)
+    vi.spyOn(store.automation, "inputs").mockImplementation((seqs) => {
+      if (!seqs || seqs.length > 32) throw new Error("unbounded_page_inputs")
+      return inputs(seqs)
+    })
+    const published = store.processingState.published.bind(store.processingState)
+    const reads = vi.spyOn(store.processingState, "published").mockImplementation((seqs) => {
+      if (!seqs || seqs.length > 32) throw new Error("unbounded_page_decisions")
+      return published(seqs)
+    })
+    const snapshot = store.reading.refresh()
+    const first = store.reading.page({ snapshotId: snapshot.id, view: "all", limit: 1 })
+    expect(first.items).toHaveLength(1)
+    expect(
+      store.reading.page({ snapshotId: snapshot.id, view: "all", offset: 1, limit: 1 }).items,
+    ).toHaveLength(1)
+    expect(store.reading.snapshot().latestAvailable).toBe(false)
+    expect(reads.mock.calls.every(([seqs]) => seqs && seqs.length <= 32)).toBe(true)
+  })
+})
+
+it("scoped override rebuilds containment chains without unrelated bodies", () => {
+  const { store, a, b, c } = containmentFixture(false)
+  const unrelated = publishDecision(store, entry("unrelated-hidden", "2026-01-05T00:00:00.000Z"), {
+    status: "hide",
+  })
+  store.reading.rebuildRoleProjection()
+  const inputs = store.automation.inputs.bind(store.automation)
+  const published = store.processingState.published.bind(store.processingState)
+  const inputRead = vi.spyOn(store.automation, "inputs").mockImplementation((seqs) => {
+    if (!seqs || seqs.includes(unrelated.seq)) throw new Error("unbounded inputs")
+    return inputs(seqs)
+  })
+  const decisionRead = vi.spyOn(store.processingState, "published").mockImplementation((seqs) => {
+    if (!seqs || seqs.includes(unrelated.seq)) throw new Error("unbounded decisions")
+    return published(seqs)
+  })
+  processingApi(store, "POST", `/processing/entries/${b.seq}/override`, {
+    mode: "restore",
+    expectedRevision: 0,
+  })
+  inputRead.mockRestore()
+  decisionRead.mockRestore()
+  const roles = store.reading.roles()
+  expect(roles).toContainEqual(expect.objectContaining({ inputSeq: b.seq, kind: "restored" }))
+  expect(roles).toContainEqual(expect.objectContaining({ inputSeq: unrelated.seq, kind: "hidden" }))
+  expect(
+    roles.some((role) => role.inputSeq === a.seq && role.relatedEntryIds.includes(c.itemId)),
+  ).toBe(false)
+  processingApi(store, "POST", `/processing/entries/${b.seq}/undo`, { expectedRevision: 1 })
+  expect(store.reading.roles()).toContainEqual(
+    expect.objectContaining({
+      inputSeq: a.seq,
+      kind: "keeper",
+      relatedEntryIds: expect.arrayContaining([b.itemId, c.itemId]),
+    }),
+  )
+})
+
+it("scoped override keeps invalidated story members and same-content reposts in closure", () => {
+  const store = fixture()
+  const otherSource = { ...source, key: "feed/f2", id: "f2" }
+  store.replaceSources([source, otherSource])
+  publishRelease(store)
+  const first = publishDecision(store, entry("first", "2026-01-01T00:00:00.000Z"))
+  const second = publishDecision(store, entry("second", "2026-01-02T00:00:00.000Z"))
+  const repost = publishDecision(store, { ...first.body, id: "repost", sourceKey: otherSource.key })
+  const unrelated = publishDecision(store, entry("outside", "2026-01-03T00:00:00.000Z"), {
+    status: "hide",
+  })
+  createAggregateStory(store, [first, second], "story")
+  store.reading.rebuildRoleProjection()
+  const inputs = store.automation.inputs.bind(store.automation)
+  const guard = vi.spyOn(store.automation, "inputs").mockImplementation((seqs) => {
+    if (!seqs || seqs.includes(unrelated.seq)) throw new Error("unbounded inputs")
+    return inputs(seqs)
+  })
+  processingApi(store, "POST", `/processing/entries/${first.seq}/override`, {
+    mode: "restore",
+    expectedRevision: 0,
+  })
+  guard.mockRestore()
+  const roles = store.reading.roles()
+  expect(roles).toContainEqual(expect.objectContaining({ inputSeq: first.seq, kind: "restored" }))
+  expect(roles).toContainEqual(expect.objectContaining({ inputSeq: unrelated.seq, kind: "hidden" }))
+  expect(roles.some((role) => [second.seq, repost.seq].includes(role.inputSeq))).toBe(false)
+})
+
+it("scoped rebuild does not mark an already stale projection as current", () => {
+  const { store, b } = containmentFixture(false)
+  store.reading.rebuildRoleProjection()
+  const db = (store as unknown as { db: DatabaseSync }).db
+  const fingerprint = () =>
+    String(
+      db
+        .prepare("SELECT fingerprint FROM processing_role_projection WHERE owner_id=?")
+        .get("owner")!.fingerprint,
+    )
+  const before = fingerprint()
+  store.saveEntry(entry("outside-later", "2026-01-06T00:00:00.000Z"))
+  expect(store.reading.projectionFingerprint()).not.toBe(before)
+  processingApi(store, "POST", `/processing/entries/${b.seq}/override`, {
+    mode: "restore",
+    expectedRevision: 0,
+  })
+  expect(fingerprint()).toBe(before)
+  expect(store.reading.projectionFingerprint()).not.toBe(before)
 })

@@ -5,6 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { AIConfigStore } from "./ai-config"
 import type { CodexJsonOptions } from "./codex"
 import { ContentModelDeferred } from "./content-model-backoff"
+import type {
+  ContentRoundupCandidate,
+  ContentRoundupClassification,
+} from "./content-roundup-classification"
 import type { ContentTagEntry } from "./content-tags"
 import { ContentTagStore } from "./content-tags"
 import type { ContentTagReviewLabel } from "./content-tags-worker"
@@ -53,15 +57,22 @@ const response = <T>(result: unknown) => ({
   toolCalls: 0,
   usage: { inputTokens: 10, outputTokens: 2, cachedInputTokens: 0 },
 })
+// 这些原有用例只检验窄标签。模型仍按完整协议返回本篇的汇总分类。
+const noRoundup = { topic: null, section: null, people: [], organizations: [] }
 const output = (count: number, name: string, id: string | null = null) => ({
   items: Array.from({ length: count }, (_, index) => ({
     key: String(index),
     labels: [{ id, name }],
+    roundup: noRoundup,
   })),
 })
 // 从真实提示取审阅行，覆盖语境行和独立历史锚点的完整返回协议。
-const reviewRows = (prompt: string): ContentTagReviewLabel[] =>
-  JSON.parse(prompt.split("待审标签：")[1]!.split("\n")[0]!)
+const promptRows = <T>(prompt: string, field: string): T[] =>
+  JSON.parse(prompt.split(`\n${field}：`)[1]!.split("\n")[0]!)
+const reviewRows = (prompt: string) => promptRows<ContentTagReviewLabel>(prompt, "待审标签")
+const proposalRows = (prompt: string) =>
+  promptRows<{ key: string; roundup: ContentRoundupClassification }>(prompt, "待审汇总")
+const inputRows = (prompt: string) => promptRows<{ key: string; title: string }>(prompt, "文章")
 function deferred<T>() {
   let resolve: (value: T) => void = () => undefined
   const promise = new Promise<T>((resolvePromise) => {
@@ -129,11 +140,14 @@ describe("五批标签波次", () => {
         // 初次返回两个相同的细名；校准需要分别处理两个位置，并保留原历史锚点。
         if (++calls === 1) {
           const fine = { id: null, name: old.name }
-          return response<T>({ items: ["0", "1"].map((key) => ({ key, labels: [fine, fine] })) })
+          return response<T>({
+            items: ["0", "1"].map((key) => ({ key, labels: [fine, fine], roundup: noRoundup })),
+          })
         }
         const rows = reviewRows(options.prompt).filter(({ source }) => source === "generated")
         expect(rows.map(({ role }) => role)).toEqual(["primary", "detail", "primary", "detail"])
         return response<T>({
+          roundupChanges: [],
           labels: rows.map(({ key, role, context }) => ({
             key,
             ...(role === "detail" && context?.title.includes("报告") ? detail : topic),
@@ -200,6 +214,7 @@ describe("五批标签波次", () => {
     expect(db.prepare("SELECT COUNT(*) AS n FROM content_tag_members").get()?.n).toBe(0)
     expect(calls[5]!.prompt).toContain("不要仅因同一机构、主题交叉而合并")
     review.resolve({
+      roundupChanges: [],
       labels: [
         { key: "0", id: null, name: "奥特曼访谈" },
         { key: "1", id: null, name: "奥特曼访谈" },
@@ -272,11 +287,13 @@ describe("五批标签波次", () => {
         return response<T>({
           items: Array.from({ length: 8 }, (_, key) => ({
             key: String(key),
+            roundup: noRoundup,
             labels: [known[index], known[index + 2]],
           })),
         })
       expect(options.prompt).toContain("具体产品版本、不同事件")
       return response<T>({
+        roundupChanges: [],
         labels: reviewRows(options.prompt).map((label) => ({
           key: label.key,
           ...(label.name.startsWith("OpenAI") ? { id: label.id, name: label.name } : known[0]),
@@ -329,6 +346,7 @@ describe("五批标签波次", () => {
           output(8, index ? "Tether美股敞口" : known.name, index ? null : known.id),
         )
       return response<T>({
+        roundupChanges: [],
         labels: reviewRows(options.prompt).map((label) => ({
           key: label.key,
           id: null,
@@ -383,6 +401,7 @@ describe("五批标签波次", () => {
         return response<T>({
           items: Array.from({ length: 8 }, (_, key) => ({
             key: String(key),
+            roundup: noRoundup,
             labels: generated.slice(index * 2, index * 2 + 2),
           })),
         })
@@ -391,6 +410,7 @@ describe("五批标签波次", () => {
       expect(options.prompt).toContain("持仓/投资敞口")
       expect(options.prompt).toContain("必要版本、不同事实事件仍须分开")
       return response<T>({
+        roundupChanges: [],
         labels: reviewLabels.map((label) => {
           const version = known.find(
             (item) => item.name === label.name && item.name.startsWith("OpenAI"),
@@ -475,6 +495,7 @@ describe("五批标签波次", () => {
         expect(options.prompt).toContain("董事会已任命新CEO。")
         expect(options.prompt).toContain("不能把旧传闻标签整体改名为正式事件")
         return response<T>({
+          roundupChanges: [],
           labels: rows.map((label) => ({
             key: label.key,
             ...(label.context?.title.includes("正式宣布")
@@ -508,6 +529,7 @@ describe("五批标签波次", () => {
       execute: async <T>(options: CodexJsonOptions<T>) => {
         if (++calls === 1) return response<T>(output(1, known.name, known.id))
         return response<T>({
+          roundupChanges: [],
           labels: reviewRows(options.prompt).map((label) => ({
             key: label.key,
             ...(label.source === "existing"
@@ -574,7 +596,7 @@ describe("五批标签波次", () => {
     expect(calls).toBe(2)
   })
 
-  it("未知审阅ID不能替换已付费输出，审阅调用用量仍准确记录", async () => {
+  it.each(["细标签ID", "汇总文章key"])("未知%s时保留已付费输出和审阅用量", async (invalid) => {
     const { tags, entries, db, aiConfig } = setup(16)
     let calls = 0
     const execute = async <T>() => {
@@ -583,8 +605,12 @@ describe("五批标签波次", () => {
         index < 2
           ? output(8, index ? "奥特曼采访" : "奥特曼访谈")
           : {
+              roundupChanges:
+                invalid === "汇总文章key"
+                  ? [{ key: "article:99", topic: "错误主题", section: null }]
+                  : [],
               labels: [
-                { key: "0", id: "unknown", name: "错误合并" },
+                { key: "0", id: invalid === "细标签ID" ? "unknown" : null, name: "错误合并" },
                 { key: "1", id: null, name: "错误合并" },
               ],
             },
@@ -628,6 +654,7 @@ describe("五批标签波次", () => {
         const rows = reviewRows(options.prompt)
         expect(rows.some(({ source }) => source === "existing")).toBe(true)
         return response<T>({
+          roundupChanges: [],
           labels: rows
             .filter(({ source }) => source === "generated")
             .map(({ key }) => ({ key, id: null, name: "奥特曼访谈" })),
@@ -640,6 +667,291 @@ describe("五批标签波次", () => {
     expect(
       db.prepare("SELECT status FROM content_tag_runs ORDER BY rowid DESC LIMIT 1").get()?.status,
     ).toBe("reconciliation_completed")
+  })
+
+  it("单批冷启动审阅共享机构的不同主题，将直接反应归入事件而保留另一项交易", async () => {
+    const { tags, aiConfig } = setup(0)
+    const halt = "北湾航空停航"
+    const reaction = "北湾航空客服咨询激增"
+    const transaction = "北湾航空购置客机"
+    const inputs = [
+      { title: halt, description: "北湾航空今天正式发布停航通知。" },
+      { title: reaction, description: "旅客收到通知后集中询问退票安排。" },
+      {
+        title: transaction,
+        description: "北湾航空披露上月签约的客机采购合同。",
+        // 导语和正文主旨不同，生成和校准都要在原有长度预算中读到后文。
+        content: `开头回顾停航。${"甲".repeat(1100)}正文讨论新航线。${"乙".repeat(1100)}结尾给出购机合同。`,
+      },
+    ].map((item, index) => ({ ...entry(String(index)), ...item }))
+    tags.enqueue(inputs)
+    const publish = vi.spyOn(tags, "finishWave")
+    let calls = 0
+    await runContentTagWorker({
+      tags,
+      aiConfig,
+      runtimeDir: "/tmp/wave",
+      signal: new AbortController().signal,
+      execute: async <T>(options: CodexJsonOptions<T>) => {
+        calls++
+        if (!options.prompt.includes("待审汇总：")) {
+          const article = promptRows<{ title: string; content: string }>(
+            options.prompt,
+            "文章",
+          ).find((row) => row.title === transaction)!
+          expect(article.content.length).toBeLessThanOrEqual(1200)
+          expect(article.content).toContain("正文讨论新航线")
+          expect(article.content).toContain("结尾给出购机合同")
+          return response<T>({
+            items: inputRows(options.prompt).map(({ key, title }) => ({
+              key,
+              labels: [{ id: null, name: title }],
+              roundup: { topic: title, section: null, people: [], organizations: ["北湾航空"] },
+            })),
+          })
+        }
+        expect(promptRows(options.prompt, "历史汇总候选")).toHaveLength(0)
+        const context = reviewRows(options.prompt).find(
+          (row) => row.context?.title === transaction,
+        )!.context!
+        expect(context.content.length).toBeLessThanOrEqual(900)
+        expect(context.content).toContain("正文讨论新航线")
+        expect(context.content).toContain("结尾给出购机合同")
+        const proposal = proposalRows(options.prompt).find(
+          ({ roundup }) => roundup.topic === reaction,
+        )!
+        return response<T>({
+          labels: reviewRows(options.prompt).map(({ key, id, name }) => ({ key, id, name })),
+          roundupChanges: [{ key: proposal.key, topic: halt, section: "旅客反应" }],
+        })
+      },
+    })
+    expect(calls).toBe(2)
+    expect(
+      publish.mock.calls[0]![0].map(({ roundup }) => [roundup?.topic, roundup?.section]),
+    ).toEqual([
+      [halt, null],
+      [halt, "旅客反应"],
+      [transaction, null],
+    ])
+  })
+
+  it("复用已有主题时可以新增小标题，单一新角度不额外调用审阅", async () => {
+    const { tags, aiConfig } = setup(0)
+    const seed = { ...entry("seed"), title: "北湾航空停航公告" }
+    tags.enqueue([seed])
+    const known = {
+      topic: "北湾航空停航",
+      section: "官方通报",
+      people: [],
+      organizations: ["北湾航空"],
+    }
+    tags.finish(tags.claim()[0]!, [{ id: null, name: known.topic }], known)
+    const [label] = tags.query([seed])[0]!.labels
+    tags.enqueue([
+      { ...seed, id: "next", url: "https://example.com/next", title: "北湾航空停航退款安排" },
+    ])
+    let calls = 0
+    await runContentTagWorker({
+      tags,
+      aiConfig,
+      runtimeDir: "/tmp/wave",
+      signal: new AbortController().signal,
+      execute: async <T>(options: CodexJsonOptions<T>) => {
+        calls++
+        expect(promptRows<ContentRoundupCandidate>(options.prompt, "历史汇总候选")[0]?.topic).toBe(
+          known.topic,
+        )
+        return response<T>({
+          items: [{ key: "0", labels: [label], roundup: { ...known, section: "退款安排" } }],
+        })
+      },
+    })
+    expect(calls).toBe(1)
+  })
+
+  it("两批共用一个细标签时仍逐篇统一事件命名，保留每篇的小标题和实体", async () => {
+    const { tags, aiConfig, db } = setup(0)
+    const entries = Array.from({ length: 9 }, (_, index) => ({
+      ...entry(`recall-${index}`),
+      title: index === 8 ? "远山电池召回后经销商停售" : `远山电池通报第${index + 1}批受影响车辆`,
+      description: index === 8 ? "海港车行负责人林青说明，本次召回后门店暂停售车。" : "",
+    }))
+    tags.enqueue(entries)
+    const publish = vi.spyOn(tags, "finishWave")
+    let calls = 0
+    const run = () =>
+      runContentTagWorker({
+        tags,
+        aiConfig,
+        runtimeDir: "/tmp/wave",
+        signal: new AbortController().signal,
+        execute: async <T>(options: CodexJsonOptions<T>) => {
+          calls++
+          if (options.prompt.includes("待审汇总：")) {
+            const proposals = proposalRows(options.prompt)
+            expect(proposals).toHaveLength(9)
+            const followup = proposals.find(({ roundup }) => roundup.section === "渠道停售")!
+            const result = {
+              labels: reviewRows(options.prompt).map(({ key, id, name }) => ({ key, id, name })),
+              roundupChanges: [{ key: followup.key, topic: "远山电池召回", section: "渠道停售" }],
+            }
+            expect(options.validate(result)).toBe(true)
+            return response<T>(result)
+          }
+          const inputs = inputRows(options.prompt)
+          const result = {
+            items: inputs.map(({ key, title }) => ({
+              key,
+              labels: [{ id: null, name: "远山电池召回批次" }],
+              roundup: title.includes("停售")
+                ? {
+                    topic: "远山电池回收事件",
+                    section: "渠道停售",
+                    people: ["林青"],
+                    organizations: ["远山电池", "海港车行"],
+                  }
+                : {
+                    topic: "远山电池召回",
+                    section: "厂方通报",
+                    people: [],
+                    organizations: ["远山电池"],
+                  },
+            })),
+          }
+          expect(options.validate(result)).toBe(true)
+          return response<T>(result)
+        },
+      })
+    await expect(run()).resolves.toEqual({ processed: 9, failed: 0 })
+    expect(calls).toBe(3)
+    expect(publish).toHaveBeenCalledTimes(1)
+    const results = publish.mock.calls[0]![0]
+    const dealer = results.find(({ job }) => job.entry.id === "recall-8")!
+    expect(dealer.roundup).toEqual({
+      topic: "远山电池召回",
+      section: "渠道停售",
+      people: ["林青"],
+      organizations: ["远山电池", "海港车行"],
+    })
+    expect(results.filter(({ roundup }) => roundup?.section === "厂方通报")).toHaveLength(8)
+    expect(tags.query([entries[8]!])[0]!.labels.map(({ name }) => name)).toEqual([
+      "远山电池召回批次",
+      "林青",
+      "远山电池",
+      "海港车行",
+    ])
+    expect(
+      db.prepare("SELECT COUNT(DISTINCT label_id) AS n FROM content_tag_members").get()?.n,
+    ).toBe(1)
+    await expect(run()).resolves.toBeNull()
+    expect(calls).toBe(3)
+  })
+
+  it("后续波次可从跨订阅历史复用长期问题，综合简报保留实体且不加入主题", async () => {
+    const { tags, aiConfig } = setup(0)
+    const seed = {
+      ...entry("hearing"),
+      title: "海港阶梯水价听证会",
+      description: "海港供水提出阶梯水价",
+      sourceKey: "feed/city",
+    }
+    tags.enqueue([seed])
+    tags.finishWave([
+      {
+        job: tags.claim()[0]!,
+        labels: [{ id: null, name: "海港水价听证" }],
+        roundup: {
+          topic: "海港阶梯水价改革",
+          section: "定价机制",
+          people: [],
+          organizations: ["海港供水"],
+        },
+      },
+    ])
+    const entries = [
+      {
+        ...entry("report"),
+        title: "研究报告分析海港阶梯水价",
+        description: "海港供水研究报告解释收费分档",
+      },
+      {
+        ...entry("digest"),
+        title: "本周简报：海港供水、展览及新书预告",
+        description: "三则独立消息",
+      },
+      {
+        ...entry("exhibit"),
+        title: "海港供水举办城市摄影展",
+        description: "该企业策划馆藏摄影作品展",
+      },
+    ]
+    tags.enqueue(entries)
+    const publish = vi.spyOn(tags, "finishWave")
+    let calls = 0
+    await runContentTagWorker({
+      tags,
+      aiConfig,
+      runtimeDir: "/tmp/wave",
+      signal: new AbortController().signal,
+      execute: async <T>(options: CodexJsonOptions<T>) => {
+        calls++
+        const known = promptRows<ContentRoundupCandidate>(options.prompt, "历史汇总候选")
+        expect(known).toEqual([
+          {
+            topic: "海港阶梯水价改革",
+            sections: ["定价机制"],
+            examples: [expect.objectContaining({ title: seed.title })],
+          },
+        ])
+        if (options.prompt.includes("待审汇总：")) {
+          const proposals = proposalRows(options.prompt)
+          const report = proposals.find(({ roundup }) => roundup.topic === "海港供水收费分档")!
+          return response<T>({
+            labels: reviewRows(options.prompt)
+              .filter(({ source }) => source === "generated")
+              .map(({ key, id, name }) => ({ key, id, name })),
+            roundupChanges: [
+              { key: report.key, topic: known[0]!.topic, section: known[0]!.sections[0] },
+            ],
+          })
+        }
+        const inputs = inputRows(options.prompt)
+        return response<T>({
+          items: inputs.map(({ key, title }) => ({
+            key,
+            labels: [{ id: null, name: title }],
+            roundup: {
+              ...(title.includes("简报")
+                ? { topic: null, section: null }
+                : title.includes("摄影展")
+                  ? { topic: "海港城市摄影展", section: "展览预告" }
+                  : { topic: "海港供水收费分档", section: "研究解读" }),
+              people: [],
+              organizations: ["海港供水"],
+            },
+          })),
+        })
+      },
+    })
+    expect(calls).toBe(2)
+    const result = new Map(
+      publish.mock.calls[0]![0].map(({ job, roundup }) => [job.entry.id, roundup]),
+    )
+    expect(result.get("report")).toEqual({
+      topic: "海港阶梯水价改革",
+      section: "定价机制",
+      people: [],
+      organizations: ["海港供水"],
+    })
+    expect(result.get("digest")).toEqual({
+      topic: null,
+      section: null,
+      people: [],
+      organizations: ["海港供水"],
+    })
+    expect(result.get("exhibit")?.topic).toBe("海港城市摄影展")
+    expect(tags.query(entries).every(({ status }) => status === "ready")).toBe(true)
   })
 
   it("领取相同原文的其他来源不会跨批重复计费", () => {

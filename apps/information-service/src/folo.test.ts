@@ -274,7 +274,7 @@ describe("FoloReader", () => {
   it("只用官方逐条已读接口提交明确的邮箱条目，不写整订阅读态", async () => {
     const { reader, fetch } = mockReader([{ body: { code: 0, lastSyncId: 123 } }])
     const signal = new AbortController().signal
-    await expect(reader.markEntriesRead(["101", "102"], true, signal)).resolves.toBeUndefined()
+    await expect(reader.markEntriesRead(["101", "102"], true, signal)).resolves.toBe(123)
     const [url, init] = fetch.mock.calls[0]!
     expect(url).toBe(`${apiUrl}/reads`)
     expect(init?.method).toBe("POST")
@@ -283,6 +283,79 @@ describe("FoloReader", () => {
       code: "invalid-input",
     })
     expect(fetch).toHaveBeenCalledTimes(1)
+  })
+
+  it("按游标读取已提交读态并校验原文列表的来源", async () => {
+    const { reader, fetch } = mockReader([
+      { body: { code: 0, data: { lastSyncId: 10 } } },
+      {
+        body: {
+          code: 0,
+          data: {
+            actions: [
+              {
+                id: 11,
+                model: "timeline",
+                action: "U",
+                data: { entryIds: ["101"], read: false, isInbox: true },
+              },
+              { id: 12, model: "setting", action: "U", data: {} },
+            ],
+            lastSyncId: 12,
+            hasMore: false,
+            reset: false,
+          },
+        },
+      },
+      { body: { code: 0, data: [row("101")] } },
+      { body: { code: 0, data: [row("101")] } },
+    ])
+    const signal = new AbortController().signal
+    expect(await reader.readSyncHead(signal)).toBe(10)
+    expect(await reader.readChanges(10, signal)).toMatchObject({
+      cursor: 12,
+      changes: [{ syncId: 11, inbox: true, ids: ["101"], read: false }],
+    })
+    expect(
+      await reader.originalReadPage({ sourceKey: "feed/f1", publishedAt, id: "101" }, signal),
+    ).toEqual([{ id: "101", read: true }])
+    expect(JSON.parse(String(fetch.mock.calls[2]![1]?.body))).toMatchObject({
+      feedId: "f1",
+      withContent: false,
+    })
+    await expect(
+      reader.originalReadPage({ sourceKey: "inbox/mail", publishedAt, id: "101" }, signal),
+    ).rejects.toMatchObject({ code: "invalid-response" })
+  })
+
+  it("归档条目先核对真实未读列表，分页边界未覆盖时保留未知", async () => {
+    const target = { sourceKey: "feed/f1", id: "101", publishedAt }
+    const signal = new AbortController().signal
+    const rows = (data: unknown[]) => ({ body: { code: 0, data } })
+    const unread = { ...row("101"), read: false }
+    const active = mockReader([rows([]), rows([unread])])
+    expect(await active.reader.originalReadPage(target, signal)).toEqual([
+      { id: "101", read: false },
+    ])
+    expect(active.fetch).toHaveBeenCalledTimes(2)
+    const archived = mockReader([rows([]), rows([]), rows([row("101")])])
+    expect(await archived.reader.originalReadPage(target, signal)).toEqual([
+      { id: "101", read: true },
+    ])
+    expect(JSON.parse(String(archived.fetch.mock.calls[1]![1]?.body))).toMatchObject({
+      read: false,
+    })
+    expect(JSON.parse(String(archived.fetch.mock.calls[2]![1]?.body))).toMatchObject({
+      isArchived: true,
+    })
+    const tied = mockReader([
+      rows([]),
+      rows(Array.from({ length: 100 }, (_, n) => ({ ...row(String(n)), read: false }))),
+    ])
+    expect(await tied.reader.originalReadPage(target, signal)).toEqual([])
+    expect(tied.fetch).toHaveBeenCalledTimes(2)
+    const absent = mockReader([rows([]), rows([]), rows([row("102")])])
+    expect(await absent.reader.originalReadPage(target, signal)).toEqual([])
   })
 
   it("验证身份并只返回 ownerId 与有效期", async () => {

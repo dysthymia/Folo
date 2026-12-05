@@ -25,6 +25,7 @@ function fixture(path = ":memory:") {
     CREATE TABLE content_dedupe_items (seq INTEGER,owner_id TEXT,source_key TEXT,item_id TEXT);
     CREATE TABLE content_tag_items (owner_id TEXT,source_key TEXT,item_id TEXT,read_state INTEGER);
     CREATE TABLE content_story_revisions (owner_id TEXT,story_id TEXT,revision INTEGER,body TEXT);
+    CREATE TABLE content_roundup_confirmed (owner_id TEXT,source_key TEXT,item_id TEXT,initial_read INTEGER);
     INSERT INTO sources VALUES('feed/a',1),('inbox/b',1),('x_search/c',1);
     INSERT INTO content_dedupe_items VALUES(1,'owner','feed/a','101'),(2,'owner','feed/a','102'),
       (3,'owner','feed/a','103'),(4,'owner','inbox/b','104'),(5,'owner','x_search/c','105');
@@ -118,10 +119,12 @@ describe("新隐藏结果的已读同步", () => {
         return new Set(["101"])
       }),
     ).toBeNull()
+    expect(outbox.isActive("owner")).toBe(false)
     expect(outbox.pending("owner", 0)).toEqual([])
     expect(outbox.activate("owner", () => new Set(["101", "102"]))).toEqual({
       historicalExcluded: 2,
     })
+    expect(outbox.isActive("owner")).toBe(true)
     web.exec("INSERT INTO content_dedupe_pairs VALUES('owner','new-representative',2,0)")
     decide("new-representative")
     expect(outbox.pending("owner", 0)).toEqual([])

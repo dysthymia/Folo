@@ -596,6 +596,61 @@ afterEach(() => {
   tempDirs.splice(0).forEach((dir) => rmSync(dir, { force: true, recursive: true }))
 })
 
+describe("去重准备的内存读取范围", () => {
+  it("扫描水位、判定写回及合并查询只核验相关输入", async () => {
+    const { store, aiConfig } = fixture()
+    publishRules(store, [dedupeRule({ all: true })])
+    publishDecision(store, entry("first", "同一事件报道", "2026-01-10T00:00:00Z"))
+    publishDecision(store, entry("second", "同一事件报道", "2026-01-10T01:00:00Z"))
+    const inputs = store.automation.inputs.bind(store.automation)
+    vi.spyOn(store.automation, "inputs").mockImplementation((seqs) => {
+      // 不仅准备阶段，租约核验、保存关系及下轮水位查询也必须有明确范围。
+      if (!seqs) throw new Error("unbounded_input_read")
+      return inputs(seqs)
+    })
+    const execute = fakeExecute(() => ({
+      duplicate: true,
+      confidence: 0.99,
+      keep: "first",
+      hide: "second",
+    }))
+    expect(await runFixture(store, aiConfig, execute)).toMatchObject({ duplicates: 1 })
+    expect(store.dedupe.merges(fingerprintsOf(store))).toHaveLength(1)
+    expect(await runFixture(store, aiConfig)).toMatchObject({ duplicates: 0 })
+    expect(rolesOf(store).some((role) => role.kind === "merged")).toBe(true)
+  })
+
+  it.each([false, true])("逐条读取范围内决定，显式选择=%s", (selected) => {
+    const { store } = fixture()
+    publishRules(store, [dedupeRule({ all: true })])
+    for (const id of ["first", "second"])
+      publishDecision(store, entry(id, "同一事件报道", "2026-01-10T00:00:00Z"))
+    publishDecision(store, {
+      ...entry("outside", "范围外材料", "2026-01-10T00:00:00Z"),
+      sourceKey: "feed/outside",
+    })
+    const seqs = store.automation
+      .inputs()
+      .slice(0, 2)
+      .map((input) => input.seq)
+    const published = store.processingState.published.bind(store.processingState)
+    const reads = vi.spyOn(store.processingState, "published").mockImplementation((inputSeqs) => {
+      // 全量读取会重现真实数据库上的内存故障，回归用例禁止这一读取路径。
+      if (!inputSeqs || inputSeqs.length !== 1) throw new Error("unbounded_decision_read")
+      return published(inputSeqs)
+    })
+    const inputs = vi.spyOn(store.automation, "scanInputs")
+    const plan = prepareSemanticDedupe({
+      store,
+      sourceKeys: [source.key],
+      ...(selected ? { inputSeqs: seqs } : {}),
+    })[0]!
+    expect(plan.participants.map((participant) => participant.input.seq)).toEqual(seqs)
+    expect(new Set(reads.mock.calls.flatMap(([ids]) => ids!))).toEqual(new Set(seqs))
+    expect(inputs).toHaveBeenCalledWith(selected ? seqs : undefined, [source.key])
+  })
+})
+
 describe("事件召回与扫描水位", () => {
   it("同事件最近评测不遮住更早跨语言原件，一轮比较后只折叠转载", async () => {
     const { store, aiConfig } = fixture()
@@ -2111,8 +2166,9 @@ describe("最近 24 小时已读参考", () => {
     const execute = fakeExecute(() => ({
       duplicate: true,
       confidence: 0.99,
-      keep: "unread",
-      hide: "read",
+      // 身份与包含方向一致，读态策略单独验证保留已读参考。
+      keep: "read",
+      hide: "unread",
       factComparison: {
         verdict: "second_contains_first",
         onlyInFirst: [],
@@ -2129,8 +2185,9 @@ describe("最近 24 小时已读参考", () => {
     const execute = fakeExecute(() => ({
       duplicate: true,
       confidence: 0.99,
-      keep: "read",
-      hide: "unread",
+      // 先提供方向一致的事实判断，再验证未读新增不能反向隐藏已读。
+      keep: "unread",
+      hide: "read",
       factComparison: {
         verdict: "first_contains_second",
         onlyInFirst: ["未读有新的实施计划"],
