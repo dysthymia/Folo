@@ -10,6 +10,7 @@ import {
   ProcessingConditionEditor,
   processingInputClass,
 } from "./processing-condition-editor"
+import { ProcessingRoundupAction } from "./processing-roundup-action"
 import { SemanticTagPicker } from "./semantic-tag-picker"
 
 type Action = AutomationRule["actions"][number]
@@ -25,6 +26,7 @@ type NewAction =
   | "custom"
   | "dedupe"
   | "aggregate"
+  | "roundup"
   | "presentation"
   | "display"
 const policyOptions = {
@@ -82,6 +84,11 @@ export function addLocalRuleAction(actions: Action[], kind: NewAction): Action[]
       return actions.some((action) => action.type === "ai_dedupe")
         ? actions
         : [...actions, { type: "ai_dedupe", engine: "content", scope: { all: true } }]
+    // 汇总与综述可并列配置，不添加 Prompt 或改变原条目展示资格。
+    case "roundup":
+      return actions.some((action) => action.type === "group_entries")
+        ? actions
+        : [...actions, { type: "group_entries", engine: "content", scope: { all: true } }]
     case "aggregate": {
       if (actions.some((action) => action.type === "ai_aggregate")) return actions
       const presentationIndex = actions.findIndex((action) => action.type === "presentation")
@@ -178,6 +185,16 @@ export function LocalRuleActions({
           )}
           {action.type === "attention" && (
             <ProcessingAttentionAction action={action} onChange={(next) => update(index, next)} />
+          )}
+          {action.type === "group_entries" && (
+            <ProcessingRoundupAction
+              action={action}
+              onChange={(next) => update(index, next)}
+              sources={sources}
+              tags={tags}
+              listMemberships={listMemberships}
+              sourceInventoryKnown={sourceInventoryKnown}
+            />
           )}
           {action.type === "ai_transform" && (
             <label className="block space-y-1 text-sm">
@@ -382,6 +399,12 @@ export function LocalRuleActions({
             disabled={actions.some((action) => action.type === "ai_aggregate")}
           >
             {t("automation.action.aggregate")}
+          </option>
+          <option
+            value="roundup"
+            disabled={actions.some((action) => action.type === "group_entries")}
+          >
+            {t("processing.roundup.title")}
           </option>
           <option
             value="presentation"

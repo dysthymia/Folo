@@ -16,7 +16,11 @@ export function resolveAIRuleSourceKeys(
 ): string[] {
   const rules =
     config?.rules.filter(
-      (rule) => rule.enabled && (ruleUsesAI(rule) || ruleRequiresSemantics(rule)),
+      (rule) =>
+        rule.enabled &&
+        (ruleUsesAI(rule) ||
+          ruleRequiresSemantics(rule) ||
+          rule.actions.some((action) => action.type === "group_entries")),
     ) ?? []
   return resolveRuleSourceKeys(store, rules)
 }
@@ -81,9 +85,7 @@ export function resolveRuleSourceKeys(store: Store, rules: readonly AutomationRu
 function pendingSemanticDependency(rule: AutomationRule, context: RuleInput): boolean {
   const conditions = [
     rule.when,
-    ...rule.actions.flatMap((action) =>
-      action.type === "ai_aggregate" || action.type === "ai_dedupe" ? [action.scope] : [],
-    ),
+    ...rule.actions.flatMap((action) => ("scope" in action ? [action.scope] : [])),
   ]
   return conditions.some((set) => {
     if ("all" in set || matchConditions(set, context).state === "no_match") return false
@@ -117,7 +119,11 @@ export function activateRuleSchedule(store: Store) {
   const active = store.automation.effective().config
   const hasAI =
     active?.rules.some(
-      (rule) => rule.enabled && (ruleUsesAI(rule) || ruleRequiresSemantics(rule)),
+      (rule) =>
+        rule.enabled &&
+        (ruleUsesAI(rule) ||
+          ruleRequiresSemantics(rule) ||
+          rule.actions.some((action) => action.type === "group_entries")),
     ) ?? false
   // 旧计划只在用户首次保存统一规则时迁移；保留原来的时间、历史边界和暂停状态。
   if (!previous.config && !hasAI) return previous

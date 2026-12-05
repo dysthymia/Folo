@@ -154,8 +154,9 @@ function EntryColumnContent() {
   }, [activeEntryId, entry?.feedId, isCollection, isPendingEntry, isLoggedIn, generated])
 
   // 已有内容时后台读取继续保留阅读界面；刷新按钮只跟随用户主动发起的操作。
+  // 汇总服务失败后，混合时间线仍可能正在查找下一页可见的官方原文。
   const isLoading = generated
-    ? reader.loading && !reader.failed && reader.items.length === 0
+    ? reader.loading && (reader.nativeTimeline || !reader.failed) && reader.items.length === 0
     : state.isLoading
   const { refetch, isRefreshing: isManualRefreshing } = useManualTimelineRefresh(
     generated ? reader.refresh : actions.refetch,
@@ -344,10 +345,10 @@ function EntryColumnContent() {
             <EntryItemSkeleton view={view} />
           ) : (
             <EntryEmptyList
-              error={state.error}
+              error={state.error ?? (generated && reader.failed ? true : null)}
               offline={state.isOffline}
               isRetrying={state.isFetching}
-              onRetry={actions.refetch}
+              onRetry={refetch}
             />
           )
         ) : (

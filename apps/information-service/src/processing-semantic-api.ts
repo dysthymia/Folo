@@ -169,14 +169,8 @@ export function processingSemanticApi(
         .filter((source) => source.origin !== "generated" && !source.key.startsWith("generated:"))
         .map((source) => source.key),
     )
-    // 撤回材料在冻结查询、计数和分页之前排除，快照不得保留已失效的证据入口。
-    const excludedInputSeqs = new Set(
-      store.automation
-        .inputs()
-        .filter((input) => store.stories.isMaterialWithdrawn(input.seq))
-        .map((input) => input.seq),
-    )
-    return store.semantics.query(request, availableSources, excludedInputSeqs)
+    // 撤回与来源范围由语义查询直接在数据库中判定，避免读取完整输入正文。
+    return store.semantics.query(request, availableSources)
   }
   if (entryRoute && entryPath) {
     const inputSeq = positiveInteger.parse(Number(entryPath[1]))

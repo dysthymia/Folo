@@ -204,9 +204,10 @@ export class ProcessingSemanticStore {
   }
 
   // 条件匹配需要真实置信度和否定状态；批量读取当前索引，保留人工纠错及正文代际校验。
-  tagAssessmentsByInput(): Map<number, TagAssessment[]> {
+  tagAssessmentsByInput(inputSeqs?: readonly number[]): Map<number, TagAssessment[]> {
     this.requireOwner()
     const result = new Map<number, TagAssessment[]>()
+    if (inputSeqs?.length === 0) return result
     const rows = this.db
       .prepare(
         `
@@ -216,10 +217,10 @@ export class ProcessingSemanticStore {
         AND current.content_version=profile.content_version AND current.decision_id=profile.decision_id
       JOIN entry_decisions decision INDEXED BY entry_decision_reader ON decision.id=current.decision_id AND decision.input_seq=current.seq
         AND decision.generation=current.generation AND decision.release_version=current.release_version
-      WHERE current.status='succeeded' ORDER BY tags.input_seq,tags.tag_id
+      WHERE current.status='succeeded' ${inputSeqs ? "AND tags.input_seq IN (SELECT value FROM json_each(?))" : ""} ORDER BY tags.input_seq,tags.tag_id
     `,
       )
-      .all()
+      .iterate(...(inputSeqs ? [JSON.stringify(inputSeqs)] : []))
     for (const row of rows) {
       const parsed = tagAssessmentSchema.safeParse(JSON.parse(String(row.body)))
       if (
@@ -237,9 +238,10 @@ export class ProcessingSemanticStore {
   }
 
   // 与标签一样一次读取身份投影，不为列表每个条目查询或解析完整语义档案。
-  presentEntitiesByInput(): Map<number, SemanticEntity[]> {
+  presentEntitiesByInput(inputSeqs?: readonly number[]): Map<number, SemanticEntity[]> {
     this.requireOwner()
     const result = new Map<number, SemanticEntity[]>()
+    if (inputSeqs?.length === 0) return result
     const rows = this.db
       .prepare(
         `SELECT entities.input_seq,entities.body FROM entry_entity_index entities
@@ -248,9 +250,9 @@ export class ProcessingSemanticStore {
         AND current.content_version=profile.content_version AND current.decision_id=profile.decision_id
       JOIN entry_decisions decision INDEXED BY entry_decision_reader ON decision.id=current.decision_id AND decision.input_seq=current.seq
         AND decision.generation=current.generation AND decision.release_version=current.release_version
-      WHERE current.status='succeeded' AND entities.entity_version=? ORDER BY entities.input_seq,entities.entity_id`,
+      WHERE current.status='succeeded' AND entities.entity_version=? ${inputSeqs ? "AND entities.input_seq IN (SELECT value FROM json_each(?))" : ""} ORDER BY entities.input_seq,entities.entity_id`,
       )
-      .all(SEMANTIC_ENTITY_VERSION)
+      .iterate(SEMANTIC_ENTITY_VERSION, ...(inputSeqs ? [JSON.stringify(inputSeqs)] : []))
     for (const row of rows) {
       const seq = Number(row.input_seq)
       const entities = result.get(seq) ?? []
@@ -348,11 +350,19 @@ export class ProcessingSemanticStore {
   ) {
     const ownerId = this.requireOwner()
     const { snapshotId, offset, limit, ...filter } = request
+    // 撤回身份变化必须使旧快照失效；只读整数索引，不逐条查询材料。
+    const withdrawn = [
+      ...this.db
+        .prepare(
+          "SELECT w.input_seq FROM story_material_withdrawals w JOIN processing_inputs i ON i.seq=w.input_seq ORDER BY w.input_seq",
+        )
+        .iterate(),
+    ].map((row) => Number(row.input_seq))
     const queryKey = JSON.stringify({
       ...filter,
       sourceKeys: filter.sourceKeys?.slice().sort(),
       availableSources: [...availableSources].sort(),
-      excludedInputSeqs: [...excludedInputSeqs].sort((a, b) => a - b),
+      excludedInputSeqs: [...new Set([...excludedInputSeqs, ...withdrawn])].sort((a, b) => a - b),
     })
     // 分页继续使用冻结来源授权；授权改变后重新查询，不能沿用旧计数或先分页再删条目。
     this.cleanSnapshots()
@@ -376,29 +386,60 @@ export class ProcessingSemanticStore {
       if (!row || row.query !== queryKey) throw new AutomationError("invalid_target")
       body = JSON.parse(String(row.body)) as typeof body
     } else {
-      const sourceKeys = filter.sourceKeys ? new Set(filter.sourceKeys) : null
       if (filter.sourceKeys?.some((key) => !availableSources.has(key)))
         throw new AutomationError("invalid_target")
-      const scope = this.automation
-        .inputs()
-        .filter(
-          (input) =>
-            input.current &&
-            !excludedInputSeqs.has(input.seq) &&
-            availableSources.has(input.sourceKey) &&
-            (!sourceKeys || sourceKeys.has(input.sourceKey)),
-        )
+      const sources = filter.sourceKeys ?? [...availableSources]
+      // SQLite 只投影展示所需字段；源范围和撤回条件在读取前过滤。
+      const scope = sources.length
+        ? [
+            ...this.db
+              .prepare(
+                `SELECT i.seq,i.source_key,i.item_id,
+        json_extract(i.body,'$.title') AS title,json_extract(i.body,'$.url') AS url,
+        json_extract(i.body,'$.publishedAt') AS published_at,
+        EXISTS(SELECT 1 FROM entry_semantic_profiles p JOIN entry_tag_index t ON t.input_seq=p.input_seq
+          WHERE p.input_seq=i.seq AND p.content_version=i.content_version AND p.decision_id=i.decision_id) AS indexed
+        FROM processing_inputs i WHERE i.current=1
+          AND i.source_key IN (SELECT value FROM json_each(?))
+          AND NOT EXISTS(SELECT 1 FROM story_material_withdrawals w WHERE w.input_seq=i.seq)
+          AND i.seq NOT IN (SELECT value FROM json_each(?))`,
+              )
+              .iterate(JSON.stringify(sources), JSON.stringify([...excludedInputSeqs])),
+          ].map((row) => ({
+            seq: Number(row.seq),
+            sourceKey: String(row.source_key),
+            itemId: String(row.item_id),
+            title: String(row.title),
+            url: row.url === null ? null : String(row.url),
+            publishedAt: String(row.published_at),
+            indexed: Number(row.indexed) === 1,
+          }))
+        : []
       const indexed = new Map<number, TagAssessment[]>()
-      for (const row of this.db
-        .prepare(
-          "SELECT tags.input_seq,tags.body FROM entry_tag_index tags JOIN entry_semantic_profiles profile INDEXED BY entry_semantic_identity ON profile.input_seq=tags.input_seq JOIN processing_inputs current ON current.seq=tags.input_seq AND current.current=1 AND current.content_version=profile.content_version AND current.decision_id=profile.decision_id",
-        )
-        .all()) {
-        const seq = Number(row.input_seq)
-        const assessments = indexed.get(seq) ?? []
-        assessments.push(JSON.parse(String(row.body)) as TagAssessment)
-        indexed.set(seq, assessments)
-      }
+      const tagIds = [...new Set([...filter.includeTagIds, ...filter.excludeTagIds])]
+      // 匹配阶段只读取筛选标签；最终入选条目的完整标签随后按身份批量补齐。
+      if (scope.length && tagIds.length)
+        for (const row of this.db
+          .prepare(
+            `SELECT tags.input_seq,tags.body FROM entry_tag_index tags INDEXED BY entry_tag_lookup
+        JOIN entry_semantic_profiles profile INDEXED BY entry_semantic_identity ON profile.input_seq=tags.input_seq
+        JOIN processing_inputs current ON current.seq=tags.input_seq AND current.current=1
+          AND current.content_version=profile.content_version AND current.decision_id=profile.decision_id
+        WHERE tags.tag_id IN (SELECT value FROM json_each(?))
+          AND current.source_key IN (SELECT value FROM json_each(?))
+          AND NOT EXISTS(SELECT 1 FROM story_material_withdrawals w WHERE w.input_seq=current.seq)
+          AND current.seq NOT IN (SELECT value FROM json_each(?))`,
+          )
+          .iterate(
+            JSON.stringify(tagIds),
+            JSON.stringify(sources),
+            JSON.stringify([...excludedInputSeqs]),
+          )) {
+          const seq = Number(row.input_seq)
+          const assessments = indexed.get(seq) ?? []
+          assessments.push(JSON.parse(String(row.body)) as TagAssessment)
+          indexed.set(seq, assessments)
+        }
       const conditions = [
         ...(filter.includeTagIds.length
           ? [
@@ -438,25 +479,45 @@ export class ProcessingSemanticStore {
         counts: {
           matched: states.filter((item) => item.state === "match").length,
           unknown: states.filter((item) => item.state === "unknown").length,
-          indexed: scope.filter((input) => indexed.has(input.seq)).length,
+          indexed: scope.filter((input) => input.indexed).length,
           scopeTotal: scope.length,
         },
         entries: states
           .filter((item) => item.state === (filter.state === "unknown" ? "unknown" : "match"))
           .sort(
             (left, right) =>
-              right.input.body.publishedAt.localeCompare(left.input.body.publishedAt) ||
+              right.input.publishedAt.localeCompare(left.input.publishedAt) ||
               right.input.seq - left.input.seq,
           )
           .map(({ input, assessments }) => ({
             inputSeq: input.seq,
             sourceKey: input.sourceKey,
             itemId: input.itemId,
-            title: input.body.title,
-            url: input.body.url,
-            publishedAt: input.body.publishedAt,
+            title: input.title,
+            url: input.url,
+            publishedAt: input.publishedAt,
             assessments,
           })),
+      }
+      if (body.entries.length) {
+        const allAssessments = new Map<number, TagAssessment[]>()
+        const ids = body.entries.map((entry) => entry.inputSeq)
+        for (const row of this.db
+          .prepare(
+            `SELECT tags.input_seq,tags.body FROM entry_tag_index tags
+          JOIN entry_semantic_profiles profile INDEXED BY entry_semantic_identity ON profile.input_seq=tags.input_seq
+          JOIN processing_inputs current ON current.seq=tags.input_seq AND current.current=1
+            AND current.content_version=profile.content_version AND current.decision_id=profile.decision_id
+          WHERE tags.input_seq IN (SELECT value FROM json_each(?)) ORDER BY tags.input_seq,tags.tag_id`,
+          )
+          .iterate(JSON.stringify(ids))) {
+          const seq = Number(row.input_seq)
+          const values = allAssessments.get(seq) ?? []
+          values.push(JSON.parse(String(row.body)) as TagAssessment)
+          allAssessments.set(seq, values)
+        }
+        for (const entry of body.entries)
+          entry.assessments = allAssessments.get(entry.inputSeq) ?? []
       }
       id = randomUUID()
       this.db

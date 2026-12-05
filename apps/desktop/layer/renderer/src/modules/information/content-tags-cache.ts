@@ -1,3 +1,5 @@
+import type { ContentTag } from "./content-tag-schema"
+
 export type ContentTagInput = {
   id: string
   sourceKey: string
@@ -13,7 +15,7 @@ export type ContentTagResult = {
   id: string
   sourceKey: string
   status: "pending" | "running" | "ready" | "failed" | "missing" | "excluded" | "unavailable"
-  labels: { id: string; name: string }[]
+  labels: ContentTag[]
   issue?: "version" | "authorization" | "request"
 }
 export class ContentTagsRequestError extends Error {

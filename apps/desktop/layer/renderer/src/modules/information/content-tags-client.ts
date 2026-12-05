@@ -6,17 +6,18 @@ import { z } from "zod"
 
 import { isLocalFoloHost } from "~/modules/ai-chat/local-provider"
 
+import { contentTagLabelsSchema } from "./content-tag-schema"
 import type { ContentTagInput } from "./content-tags-cache"
 import { ContentTagsCache, ContentTagsRequestError } from "./content-tags-cache"
 import { readingRequest, ReadingRequestError } from "./processing-reader-client"
 
-const responseSchema = z.object({
+export const contentTagsResponseSchema = z.object({
   entries: z.array(
     z.object({
       id: z.string(),
       sourceKey: z.string(),
       status: z.enum(["pending", "running", "ready", "failed", "missing", "excluded"]),
-      labels: z.array(z.object({ id: z.string(), name: z.string() })).max(2),
+      labels: contentTagLabelsSchema,
     }),
   ),
 })
@@ -76,7 +77,7 @@ function clientFor(owner: string) {
       try {
         const response = await readingRequest(
           path,
-          responseSchema,
+          contentTagsResponseSchema,
           signal,
           readOnly ? undefined : { entries },
         )

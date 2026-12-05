@@ -28,6 +28,7 @@
     "@hookform/resolvers": "5.9.1",
     "@lexical/markdown": "0.51.0",
     "@lexical/react": "0.51.0",
+    "@noble/hashes": "2.4.0",
     "@number-flow/react": "0.6.2",
     "@radix-ui/react-avatar": "1.2.6",
     "@radix-ui/react-context-menu": "2.3.7",

@@ -149,23 +149,32 @@ export const clearPublishedLocalFilters = (expectedOwnerId?: string): void => {
   usePublishedLocalFilterStore.setState({ snapshot: null, revision: state.revision + 1 })
 }
 
-export const evaluatePublishedLocalFilters = (ruleSet: RuleSet, input: RuleInput) => {
+export const evaluatePublishedLocalFilters = (
+  ruleSet: RuleSet,
+  input: RuleInput,
+  xTextInput?: RuleInput,
+) => {
   let blocked = false
   let silenced = false
   let dimmed = false
   const matchedRuleIds: string[] = []
   for (const rule of ruleSet.rules) {
     if (!rule.enabled || !rule.actions.some((action) => action.type === "local_filter")) continue
-    // 元数据未知时不屏蔽也不标记已读，等待同步完成后重新求值。
-    if (matchConditions(rule.when, input).state !== "match") continue
-    matchedRuleIds.push(rule.id)
+    // 元数据未知时不执行动作；媒体复核专属动作只接受本地已知完整的纯文本。
+    const state = matchConditions(rule.when, input).state
+    let matched = false
     for (const action of rule.actions) {
       if (action.type !== "local_filter") continue
+      if (action.reviewMedia === "x_post") {
+        if (!xTextInput || matchConditions(rule.when, xTextInput).state !== "match") continue
+      } else if (state !== "match") continue
+      matched = true
       blocked ||= action.mode === "block"
       silenced ||= action.mode === "silence"
       // 虚化独立于屏蔽和静音，不改变条目的可见性或未读状态。
       dimmed ||= action.mode === "dim"
     }
+    if (matched) matchedRuleIds.push(rule.id)
   }
   return { blocked, silenced: silenced && !blocked, dimmed, matchedRuleIds }
 }

@@ -159,7 +159,10 @@ export type StoryAggregationOptions = {
   targets?: readonly { sourceKey: string; itemId: string }[]
   /** 显式修复只复用指定已缓存结果，不抓取、不重算单篇，也不改变已读状态。 */
   cachedReadInputSeqs?: readonly number[]
-  decisions: PublishedDecision[]
+  /** 可重复遍历的发布结果；后台按小批读取，调用方无需常驻全库正文。 */
+  decisions: Iterable<PublishedDecision>
+  /** 定向读取旧 Story 或共享草稿成员，避免每个小批反复扫描全部历史。 */
+  decisionsForInputs?: (inputSeqs: readonly number[]) => Iterable<PublishedDecision>
   currentEntry?: ProcessingReadStateLookup
   ruleSet: RuleSet
   stories: StoryStore
@@ -298,15 +301,20 @@ export async function runStoryAggregation(
         return !!event && !!candidateEvent && compatibleEvents(event, candidateEvent)
       })
       // 先比对完整材料，再决定是否支付综述模型；跳过生成不隐藏任何原文。
+      // 增量核验只保留既有 Story 成员的完整材料，无关历史正文读完即可释放。
+      const existingSeqs = new Set(
+        existing.flatMap((story) => story.revision.members.map((member) => member.inputSeq)),
+      )
+      const priorMaterials: Array<PublishedDecision & { text: string }> = []
+      if (existingSeqs.size)
+        for (const published of options.decisionsForInputs?.([...existingSeqs]) ??
+          options.decisions) {
+          if (!existingSeqs.has(published.input.seq)) continue
+          const text = visibleSourceText(published.input)
+          if (text) priorMaterials.push({ ...published, text })
+        }
       batch = existing.length
-        ? storyCandidatesWithDelta(
-            batch,
-            existing,
-            options.decisions.flatMap((published) => {
-              const text = visibleSourceText(published.input)
-              return text ? [{ ...published, text }] : []
-            }),
-          )
+        ? storyCandidatesWithDelta(batch, existing, priorMaterials)
         : independentStoryContributors(batch)
       if (!batch.length) continue
       if (batch.length < 2 && existing.length === 0) {
@@ -325,7 +333,8 @@ export async function runStoryAggregation(
               rule,
               options.ruleSet.global,
               batch,
-              options.decisions,
+              options.decisionsForInputs?.(sharedAnalysisInputSeqs(options.sharedGroups)) ??
+                options.decisions,
             )
           : undefined
       if (sharedOutput) {
@@ -404,6 +413,8 @@ export async function runStoryAggregation(
             qianwen: await options.aiConfig.execution(config),
           })
           output = response.result
+          // 内存只保留最近128份；被淘汰的结果仍可从磁盘复用，不会重复付费。
+          if (modelCache.size >= 128) modelCache.delete(modelCache.keys().next().value!)
           modelCache.set(cacheKey, output)
           await saveStoryCache(options.runtimeDir, cacheKey, output)
           addUsage(result.usage, response.usage)
@@ -435,15 +446,24 @@ export async function runStoryAggregation(
 }
 
 // 编号目录由服务端保存；引用必须同时命中本代际原文和已发布 facts，不能扩大单篇许可证据。
+function sharedAnalysisInputSeqs(drafts: readonly SharedStoryGroup[] | undefined) {
+  return [...new Set(drafts?.flatMap((draft) => draft.inputSeqs) ?? [])]
+}
+
 function sharedStoryOutput(
   drafts: readonly SharedStoryGroup[] | undefined,
   rule: RuleSet["rules"][number],
   global: RuleSet["global"],
   candidates: Candidate[],
-  decisions: PublishedDecision[],
+  decisions: Iterable<PublishedDecision>,
 ): StoryModelOutput | undefined {
+  if (!drafts?.length) return undefined
   const expectedSeqs = candidates.map((candidate) => candidate.input.seq)
-  const currentBySeq = new Map(decisions.map((decision) => [decision.input.seq, decision.input]))
+  // 共享草稿仅校验自身成员，不能把全库原文重新物化成 Map。
+  const referencedSeqs = new Set(drafts.flatMap((draft) => draft.inputSeqs))
+  const currentBySeq = new Map<number, PublishedDecision["input"]>()
+  for (const decision of decisions)
+    if (referencedSeqs.has(decision.input.seq)) currentBySeq.set(decision.input.seq, decision.input)
   const draft = drafts?.find((item) => {
     const covered = new Set(item.inputSeqs)
     return (
@@ -516,7 +536,7 @@ function sharedStoryOutput(
 }
 
 function candidatesForAction(
-  decisions: PublishedDecision[],
+  decisions: Iterable<PublishedDecision>,
   action: AggregateAction,
   ruleId: string,
   claimed: Set<number>,

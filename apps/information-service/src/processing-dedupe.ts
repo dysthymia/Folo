@@ -191,6 +191,7 @@ export function activeDedupeActions(config: RuleSet | null): DedupeAction[] {
     .flatMap((rule) =>
       rule.actions
         .filter((action) => action.type === "ai_dedupe")
+        .filter((action) => action.engine !== "content")
         .map((action) => ({
           fingerprint: dedupeConfigFingerprint({
             ruleId: rule.id,
@@ -208,7 +209,7 @@ export function activeDedupeActions(config: RuleSet | null): DedupeAction[] {
 export class ProcessingDedupeStore {
   constructor(
     private readonly db: DatabaseSync,
-    private readonly inputs: () => ProcessingInput[],
+    private readonly inputs: (inputSeqs?: readonly number[]) => ProcessingInput[],
   ) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS processing_dedupe_decisions (
@@ -334,8 +335,11 @@ export class ProcessingDedupeStore {
       )
   }
 
-  private currentInputs() {
-    return new Map(this.inputs().map((input) => [inputKey(input.sourceKey, input.itemId), input]))
+  private currentInputs(inputSeqs: readonly number[]) {
+    // 只核验关系两侧或待写入材料的当前代际，不为每个判定加载全部输入正文。
+    return new Map(
+      this.inputs(inputSeqs).map((input) => [inputKey(input.sourceKey, input.itemId), input]),
+    )
   }
 
   // 输入正文、序号、发布代次及状态必须同时相同，重算或换代期间拒绝晚到结果。
@@ -360,13 +364,8 @@ export class ProcessingDedupeStore {
     inputs?: readonly ProcessingInput[],
   ): DedupeDecisionView[] {
     if (fingerprints.size === 0) return []
-    // 重复组查询传入已按关系索引取出的材料；后台扫描仍使用完整当前集合。
-    const byKey = inputs
-      ? new Map(inputs.map((input) => [inputKey(input.sourceKey, input.itemId), input]))
-      : this.currentInputs()
-    const views: DedupeDecisionView[] = []
     // 先按当前规则指纹使用索引，只校验相关历史关系。
-    for (const row of this.db
+    const rows = this.db
       .prepare(
         `SELECT * FROM processing_dedupe_decisions WHERE config_fingerprint IN (${[...fingerprints].map(() => "?").join(",")})${inputs ? " AND keep_input_seq IN (SELECT value FROM json_each(?)) AND hide_input_seq IN (SELECT value FROM json_each(?))" : ""}`,
       )
@@ -378,7 +377,14 @@ export class ProcessingDedupeStore {
               JSON.stringify(inputs.map((input) => input.seq)),
             ]
           : []),
-      )) {
+      )
+    const byKey = inputs
+      ? new Map(inputs.map((input) => [inputKey(input.sourceKey, input.itemId), input]))
+      : this.currentInputs(
+          rows.flatMap((row) => [Number(row.keep_input_seq), Number(row.hide_input_seq)]),
+        )
+    const views: DedupeDecisionView[] = []
+    for (const row of rows) {
       const fingerprint = String(row.config_fingerprint)
       if (!fingerprints.has(fingerprint)) continue
       const keep = byKey.get(inputKey(String(row.keep_source_key), String(row.keep_item_id)))
@@ -505,13 +511,14 @@ export class ProcessingDedupeStore {
     recallWatermark = "text-v1",
   ): ReadonlySet<string> {
     if (fingerprints.size === 0) return new Set()
-    const byKey = this.currentInputs()
     const settled = new Set<string>()
-    for (const row of this.db
+    const rows = this.db
       .prepare(
         `SELECT * FROM processing_dedupe_scans WHERE config_fingerprint IN (${[...fingerprints].map(() => "?").join(",")})`,
       )
-      .all(...fingerprints)) {
+      .all(...fingerprints)
+    const byKey = this.currentInputs(rows.map((row) => Number(row.input_seq)))
+    for (const row of rows) {
       if (!fingerprints.has(String(row.config_fingerprint))) continue
       if (row.recall_watermark !== recallWatermark) continue
       const input = byKey.get(inputKey(String(row.source_key), String(row.item_id)))
@@ -550,7 +557,9 @@ export class ProcessingDedupeStore {
     const saved = new Set<string>()
     if (input.decisions.length === 0) return saved
     const now = new Date().toISOString()
-    const byKey = this.currentInputs()
+    const byKey = this.currentInputs(
+      input.decisions.flatMap((item) => [item.keep.seq, item.hide.seq]),
+    )
     const previous = new Map(
       this.validDecisions(new Set([input.configFingerprint])).map((decision) => [
         decision.pairKey,
@@ -630,7 +639,7 @@ export class ProcessingDedupeStore {
   markScanned(configFingerprint: string, inputs: ProcessingInput[], recallWatermark = "text-v1") {
     if (inputs.length === 0) return
     const now = new Date().toISOString()
-    const byKey = this.currentInputs()
+    const byKey = this.currentInputs(inputs.map((input) => input.seq))
     this.db.exec("SAVEPOINT dedupe_scans")
     try {
       const insert = this.db.prepare(
@@ -823,16 +832,12 @@ export function prepareSemanticDedupe(
   const latest = releases.length > 0 ? options.store.automation.release(releases[0]!.version) : null
   const actions = activeDedupeActions(latest)
   if (!latest || actions.length === 0) return []
-  const published = new Map(
-    options.store.processingState.published().map((item) => [item.input.seq, item]),
-  )
   const overrides = new Map(
     options.store.processingState.overrides().map((item) => [item.inputSeq, item.mode]),
   )
   const sources = new Map(options.store.sources().map((source) => [source.key, source]))
   const represented = options.store.reading.representedInputSeqs()
   const pending = new Set(options.pendingInputs?.map((input) => input.seq))
-  const selectedInputs = options.inputSeqs ? new Set(options.inputSeqs) : null
   const cachedReadInputs = new Set(options.cachedReadInputSeqs ?? [])
   const scopedSources = options.sourceKeys === undefined ? null : new Set(options.sourceKeys)
   const cutoff = Date.parse(options.cutoffAt ?? new Date().toISOString())
@@ -847,8 +852,11 @@ export function prepareSemanticDedupe(
       : null
   return actions.map((action) => {
     const participants: DedupeParticipant[] = []
-    for (const input of options.store.automation.inputs()) {
-      if (selectedInputs && !selectedInputs.has(input.seq)) continue
+    // 显式修复范围直接下推到输入查询，避免先加载全库正文再丢弃范围外材料。
+    for (const input of options.store.automation.scanInputs(
+      options.inputSeqs,
+      options.sourceKeys,
+    )) {
       const source = sources.get(input.sourceKey)
       if (!input.current || !source || represented.has(input.seq)) continue
       if (scopedSources && !scopedSources.has(input.sourceKey)) continue
@@ -865,7 +873,8 @@ export function prepareSemanticDedupe(
           at < cutoff - 24 * 60 * 60 * 1000)
       )
         continue
-      const decision = published.get(input.seq)?.decision
+      // 筛选后逐条读取有效决定，不同时保留全库分析、证据与工具输出导致堆内存耗尽。
+      const decision = options.store.processingState.published([input.seq])[0]?.decision
       if (decision && (decision.status !== "keep" || decision.policy.standalone !== "auto"))
         continue
       if (!readReference && !decision && !pending.has(input.seq)) continue
@@ -1228,9 +1237,7 @@ export async function runSemanticDedupe(
             )
         )
           return false
-        const current = options.store.automation
-          .inputs()
-          .find((row) => row.seq === participant.input.seq)
+        const current = options.store.automation.inputs([participant.input.seq])[0]
         return (
           current?.current &&
           current.generation === participant.input.generation &&

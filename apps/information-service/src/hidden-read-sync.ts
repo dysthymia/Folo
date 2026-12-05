@@ -1,10 +1,11 @@
 import type { DatabaseSync } from "node:sqlite"
 
+import type { ContentOriginalReads } from "./content-original-reads"
 import type { FoloReader, SourceEntry } from "./folo"
 
 type RecentReason = "subscription" | "block"
-type Reason = "dedupe" | "story" | RecentReason
-type Pending = {
+type Reason = "dedupe" | "story" | "roundup" | RecentReason
+export type PendingHiddenRead = {
   sourceKey: string
   id: string
   inbox: boolean
@@ -17,7 +18,10 @@ const officialSource = /^(?:feed|inbox|list)\/.+$/u
 
 /** 只提交启用后新隐藏的条目；历史快照只用于排除，不能进入发送队列。 */
 export class HiddenReadOutbox {
-  constructor(private readonly db: DatabaseSync) {
+  constructor(
+    private readonly db: DatabaseSync,
+    private readonly originalReads?: ContentOriginalReads,
+  ) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS hidden_read_outbox (
         owner_id TEXT NOT NULL, source_key TEXT NOT NULL, item_id TEXT NOT NULL,
@@ -52,6 +56,21 @@ export class HiddenReadOutbox {
           AND NOT EXISTS (SELECT 1 FROM hidden_read_baseline b WHERE b.owner_id=i.owner_id AND b.item_id=i.item_id);
       END;
 
+      -- 执行器首次确认汇总成员时与折叠一起入队。读过、历史排除或已发送的原文不重复写回。
+      CREATE TRIGGER IF NOT EXISTS hidden_read_roundup_members AFTER INSERT ON content_roundup_confirmed
+      WHEN NEW.initial_read=0
+      BEGIN
+        INSERT OR IGNORE INTO hidden_read_outbox(owner_id,source_key,item_id,reason)
+        SELECT NEW.owner_id,NEW.source_key,NEW.item_id,'roundup'
+        WHERE EXISTS (
+          SELECT 1 FROM content_tag_items t WHERE t.owner_id=NEW.owner_id AND t.source_key=NEW.source_key
+            AND t.item_id=NEW.item_id AND t.read_state=0
+        )
+        AND EXISTS (SELECT 1 FROM hidden_read_activation a WHERE a.owner_id=NEW.owner_id)
+        AND NOT EXISTS (SELECT 1 FROM hidden_read_baseline b WHERE b.owner_id=NEW.owner_id AND b.item_id=NEW.item_id)
+        AND NOT EXISTS (SELECT 1 FROM hidden_read_outbox q WHERE q.owner_id=NEW.owner_id AND q.item_id=NEW.item_id AND q.done=1);
+      END;
+
       -- 仅对新修订首次覆盖的原文排队，引用但未覆盖的原文仍可独立阅读。
       DROP TRIGGER IF EXISTS hidden_read_story_additions;
       CREATE TRIGGER IF NOT EXISTS hidden_read_story_coverages AFTER INSERT ON content_story_revisions
@@ -79,16 +98,19 @@ export class HiddenReadOutbox {
     `)
   }
 
+  isActive(owner: string) {
+    return !!this.db.prepare("SELECT 1 FROM hidden_read_activation WHERE owner_id=?").get(owner)
+  }
+
   activate(owner: string, existingHiddenIds: () => Set<string>) {
-    const activated = this.db.prepare("SELECT 1 FROM hidden_read_activation WHERE owner_id=?")
-    if (activated.get(owner)) return null
+    if (this.isActive(owner)) return null
     // 在写事务外计算投影，让规则缓存复用且不阻塞网页写入。只在提交时短暂持锁。
     const version = this.db.prepare("PRAGMA data_version")
     const before = version.get()?.data_version
     const excluded = existingHiddenIds()
     this.db.exec("BEGIN IMMEDIATE")
     try {
-      if (activated.get(owner)) {
+      if (this.isActive(owner)) {
         this.db.exec("COMMIT")
         return null
       }
@@ -174,7 +196,7 @@ export class HiddenReadOutbox {
     }
   }
 
-  pending(owner: string, now: number): Pending[] {
+  pending(owner: string, now: number): PendingHiddenRead[] {
     return this.db
       .prepare(
         `
@@ -194,7 +216,7 @@ export class HiddenReadOutbox {
       }))
   }
 
-  currentRead(owner: string, item: Pending): boolean | null {
+  currentRead(owner: string, item: PendingHiddenRead): boolean | null {
     const row = this.db
       .prepare(
         `
@@ -205,13 +227,16 @@ export class HiddenReadOutbox {
     `,
       )
       .get(item.id, owner, item.id, item.sourceKey)
+    // 已核对的原文读态优先于采集旧正文时保存的状态，也允许用户手动改回未读。
+    const official = row && this.originalReads?.known(owner, item.sourceKey, item.id)
+    if (official !== undefined) return official
     if (row?.source_read === 1 || row?.tag_read === 1) return true
     return row && (row.source_read === 0 || row.tag_read === 0 || item.observed?.read === false)
       ? false
       : null
   }
 
-  discard(owner: string, item: Pending) {
+  discard(owner: string, item: PendingHiddenRead) {
     this.db
       .prepare(
         `DELETE FROM hidden_read_outbox WHERE owner_id=? AND source_key=? AND item_id=? AND reason=? AND done=0`,
@@ -227,7 +252,11 @@ export class HiddenReadOutbox {
     }
   }
 
-  complete(owner: string, items: Pending[]) {
+  complete(
+    owner: string,
+    items: PendingHiddenRead[],
+    receipt?: { syncId: number | void; started: number },
+  ) {
     // 同一官方条目可跨来源或跨多个规则命中，保留已发送记号以免再次覆盖人工设回未读。
     const stmt = this.db.prepare(
       `UPDATE hidden_read_outbox SET done=1 WHERE owner_id=? AND item_id=?`,
@@ -235,13 +264,30 @@ export class HiddenReadOutbox {
     const dropObservation = this.db.prepare(
       "DELETE FROM hidden_read_observations WHERE owner_id=? AND item_id=?",
     )
-    for (const item of items) {
-      stmt.run(owner, item.id)
-      dropObservation.run(owner, item.id)
+    this.db.exec("SAVEPOINT hidden_read_receipt")
+    try {
+      if (receipt && this.originalReads && items.length) {
+        // 只应用本次官方成功的写入；旧的已发送记号不能覆盖后来人工恢复的未读。
+        this.originalReads.apply(
+          owner,
+          items[0]!.inbox,
+          items.map(({ id }) => ({ id, read: true })),
+          receipt.syncId ?? undefined,
+          receipt.started,
+        )
+      }
+      for (const item of items) {
+        stmt.run(owner, item.id)
+        dropObservation.run(owner, item.id)
+      }
+      this.db.exec("RELEASE hidden_read_receipt")
+    } catch (error) {
+      this.db.exec("ROLLBACK TO hidden_read_receipt; RELEASE hidden_read_receipt")
+      throw error
     }
   }
 
-  retry(owner: string, items: Pending[], now: number) {
+  retry(owner: string, items: PendingHiddenRead[], now: number) {
     const stmt = this.db.prepare(`
       UPDATE hidden_read_outbox SET attempts=attempts+1,next_at=?
       WHERE owner_id=? AND source_key=? AND item_id=? AND reason=? AND done=0
@@ -263,8 +309,16 @@ export async function syncNewHiddenReads(options: {
   ownerId: () => string | null
   outbox: HiddenReadOutbox
   allowed: () => boolean
-  hidden: (items: readonly Pending[]) => (item: Pending) => boolean
-  reader: () => Promise<Pick<FoloReader, "session" | "markEntriesRead">>
+  hidden: (items: readonly PendingHiddenRead[]) => (item: PendingHiddenRead) => boolean
+  reader: () => Promise<
+    Pick<FoloReader, "session"> & {
+      markEntriesRead: (
+        ids: string[],
+        inbox: boolean,
+        signal: AbortSignal,
+      ) => Promise<number | void>
+    }
+  >
   signal: AbortSignal
   now?: () => number
 }) {
@@ -287,7 +341,7 @@ export async function syncNewHiddenReads(options: {
     return true
   })
   if (!candidates.length) return null
-  const eligible = (items: Pending[]) => {
+  const eligible = (items: PendingHiddenRead[]) => {
     const isHidden = options.hidden(items)
     return items.filter((item) => {
       if (!isHidden(item) || outbox.currentRead(owner, item) !== false) {
@@ -312,8 +366,9 @@ export async function syncNewHiddenReads(options: {
       const batch = eligible(group)
       if (!batch.length) continue
       const ids = [...new Set(batch.map((item) => item.id))]
-      await reader.markEntriesRead(ids, inbox, signal)
-      outbox.complete(owner, batch)
+      const started = now()
+      const syncId = await reader.markEntriesRead(ids, inbox, signal)
+      outbox.complete(owner, batch, { syncId, started })
       synced += ids.length
     }
     return { synced }

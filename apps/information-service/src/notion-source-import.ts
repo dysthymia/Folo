@@ -213,6 +213,16 @@ export function previewNotionSourceImport(
       : `username:${normalizeXUsername(account.username ?? account.url)}`
     duplicates.set(identity, (duplicates.get(identity) ?? 0) + 1)
   }
+  // 一次流式扫描并只保存来源级摘要，避免每个账号重复读取全部正文。
+  const needsContext = new Set<string>()
+  for (const input of store.automation.scanInputs()) {
+    if (!planned.has(input.sourceKey) || needsContext.has(input.sourceKey)) continue
+    if (
+      missingMaterialContext(input.body).length ||
+      ["missing", "failed"].includes(store.processingState.material(input) ?? "")
+    )
+      needsContext.add(input.sourceKey)
+  }
   const rows: SourceReconciliation[] = accounts.map((account) => {
     const username = normalizeXUsername(account.username ?? account.url)
     const matched = sources.filter((source) => {
@@ -229,9 +239,6 @@ export function previewNotionSourceImport(
       (!account.userId && matched.some((source) => sourceIdentity(source).usernames.size > 1))
     const source = !conflict ? matched[0] : undefined
     const state = source ? store.sourceSync.state(source.key) : null
-    const inputs = source
-      ? store.automation.inputs().filter((input) => input.sourceKey === source.key)
-      : []
     const current = source ? (bindings.get(source.key) ?? []) : []
     const tagNames = [...new Set(account.tags)].sort()
     const status =
@@ -245,11 +252,7 @@ export function previewNotionSourceImport(
               ? "fetch_error"
               : !planned.has(source.key)
                 ? "not_in_plan"
-                : inputs.some(
-                      (input) =>
-                        missingMaterialContext(input.body).length ||
-                        ["missing", "failed"].includes(store.processingState.material(input) ?? ""),
-                    )
+                : needsContext.has(source.key)
                   ? "needs_context"
                   : !state?.lastSuccessAt ||
                       state.pending ||

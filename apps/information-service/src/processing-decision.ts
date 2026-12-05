@@ -3,6 +3,7 @@ import type {
   RuleInput,
   SemanticEntity,
   TagAssessment,
+  XDimMatch,
 } from "@follow/information-core"
 import {
   semanticEntitiesSchema,
@@ -214,6 +215,8 @@ export type ProcessingDecision = {
   reason: string
   labels: string[]
   policy: Required<PresentationPolicy>
+  // 仅用于列表虚化；不作为语义标签、阅读策略或读态输入。
+  xDimMatches?: XDimMatch[]
   // 规则待定不意味着材料缺失；原文保持可读，并独立说明尚未决定的策略字段。
   pendingPolicyFields?: Array<keyof PresentationPolicy>
   sourceRole: string

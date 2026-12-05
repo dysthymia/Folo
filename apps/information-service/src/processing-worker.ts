@@ -96,6 +96,8 @@ export type ProcessingWorkerOptions = {
 export async function runProcessingWorker(options: ProcessingWorkerOptions, signal: AbortSignal) {
   const { store } = options
   if (!store.ownerId || signal.aborted) return null
+  const cancelled = store.schedule.cancelPausedAutomatic()
+  if (!store.schedule.canRun()) return cancelled
   if (!store.schedule.snapshot().config || !store.automation.releases().length) return null
   // 三项新动作由独立执行器处理，不能因为总开关开启再唤醒整套旧模型流水线。
   const active = store.automation.effective().config
@@ -263,8 +265,10 @@ export async function runProcessingWorker(options: ProcessingWorkerOptions, sign
       usage: { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 },
     }
     const runProgress = () => {
-      for (const input of queueInputs())
-        if (inputReadState(input, store.entry.bind(store)) !== true)
+      const activeRows = store.progressScope(trigger)
+      const current = new Map(activeRows.map((input) => [identity(input), input] as const))
+      for (const input of activeRows)
+        if (input.read !== true)
           knownTargets.set(identity(input), { sourceKey: input.sourceKey, itemId: input.itemId })
       const result = {
         total: knownTargets.size,
@@ -279,20 +283,19 @@ export async function runProcessingWorker(options: ProcessingWorkerOptions, sign
         sourcesRemaining: remainingSourceKeys.length,
         remaining: 0,
       }
+      // 已在当前队列投影中的目标直接复用，只有本轮已完成/移出队列的目标需要补查。
+      const extraTargets = [...knownTargets.values()].filter(
+        (target) => !current.has(identity(target)),
+      )
+      for (const input of store.progressTargets(extraTargets)) current.set(identity(input), input)
       for (const target of knownTargets.values()) {
-        const input = store.automation.current(target.sourceKey, target.itemId)
+        const input = current.get(identity(target))
         if (input?.status === "succeeded") result.completed++
-        else if (
-          !input ||
-          inputReadState(input, store.entry.bind(store)) === true ||
-          input.status === "skipped"
-        )
-          result.skipped++
+        else if (!input || input.read === true || input.status === "skipped") result.skipped++
         else if (input.status === "running") result.running++
         else if (input.status === "failed") result.failed++
-        else if (inputReadState(input, store.entry.bind(store)) === null) result.waitingContext++
-        else if (["missing", "failed"].includes(store.processingState.material(input) ?? ""))
-          result.waitingMaterial++
+        else if (input.read === null) result.waitingContext++
+        else if (["missing", "failed"].includes(input.material ?? "")) result.waitingMaterial++
         else if (attempted.has(identity(input))) result.deferred++
         else result.queued++
       }
@@ -360,7 +363,15 @@ export async function runProcessingWorker(options: ProcessingWorkerOptions, sign
       )
       const hiddenInputSeqs = store.dedupe.merges(dedupeFingerprints).map((merge) => merge.hide.seq)
       // 每个已发布版本按自己的综合指令执行，不能把新草稿混进旧版本决策。
-      const decisions = store.processingState.published()
+      // 历史只保留主键和版本；修复、各版聚合分别按小批遍历，避免常驻全库完整决定。
+      let historicalPointers: ReturnType<typeof store.processingState.publishedPointers> | undefined
+      const readPointers = () => (historicalPointers ??= store.processingState.publishedPointers())
+      // Repair 已收到按原始身份定向读取器；默认路径不应为了备用 iterable 提前扫描历史。
+      const decisions = {
+        *[Symbol.iterator]() {
+          yield* store.processingState.scanPublished(readPointers().map((item) => item.seq))
+        },
+      }
       const releasedRuleSets = store.automation.releases().map((release) => ({
         version: release.version,
         config: runnableReleasedConfig(
@@ -372,6 +383,14 @@ export async function runProcessingWorker(options: ProcessingWorkerOptions, sign
       reportPhase("repair")
       const repair = await (options.repair ?? runStoryRepair)({
         decisions,
+        // 必须按原始身份找当前输入，不能把已失效的旧成员 seq 当成修复范围。
+        decisionsForOrigins: (origins) =>
+          store.processingState.scanPublished(
+            origins.flatMap((origin) => {
+              const input = store.automation.current(origin.sourceKey, origin.itemId)
+              return input ? [input.seq] : []
+            }),
+          ),
         currentEntry: store.entry.bind(store),
         ruleSets: releasedRuleSets.map((release) => release.config),
         releasedRuleSets,
@@ -386,8 +405,19 @@ export async function runProcessingWorker(options: ProcessingWorkerOptions, sign
           store.stories.currentSnapshot(item.storyId)?.members.map((member) => member.inputSeq) ??
           [],
       )
-      const versions = [...new Set(decisions.map((item) => item.input.releaseVersion))]
-      const stories = []
+      // 纯标签依赖/阅读规则仍可触发单篇处理，但没有当前旧聚合动作时，旧历史版本不能产生新故事。
+      const hasAggregate = (config: ReturnType<typeof store.automation.effective>["config"]) =>
+        !!config &&
+        legacyProcessingRules(config).rules.some(
+          (rule) => rule.enabled && rule.actions.some((action) => action.type === "ai_aggregate"),
+        )
+      const stories: PresentationResult["stories"] = []
+      if (!options.aggregate && !hasAggregate(store.automation.effective().config)) {
+        store.synchronizeEvents()
+        return { dedupe, repair, stories }
+      }
+      const pointers = readPointers()
+      const versions = [...new Set(pointers.map((item) => item.releaseVersion))]
       const overrides = new Map(
         store.processingState.overrides().map((item) => [item.inputSeq, item.mode]),
       )
@@ -400,12 +430,17 @@ export async function runProcessingWorker(options: ProcessingWorkerOptions, sign
           publishedRuleSet,
           store.automation.effective().config,
         )
+        if (!options.aggregate && !hasAggregate(ruleSet)) continue
+        const versionSeqs = pointers
+          .filter((item) => item.releaseVersion === version && overrides.get(item.seq) !== "hide")
+          .map((item) => item.seq)
+        const versionScope = new Set(versionSeqs)
         stories.push(
           await (options.aggregate ?? runStoryAggregation)({
-            decisions: decisions.filter(
-              (item) =>
-                item.input.releaseVersion === version && overrides.get(item.input.seq) !== "hide",
-            ),
+            // 定向旧材料与主候选共用版本、人工隐藏范围，不能因按需读取扩大可用证据。
+            decisionsForInputs: (inputSeqs) =>
+              store.processingState.scanPublished(inputSeqs.filter((seq) => versionScope.has(seq))),
+            decisions: store.processingState.scanPublished(versionSeqs),
             ruleSet,
             currentEntry: store.entry.bind(store),
             alreadyClaimedInputSeqs: repairedMembers,
@@ -503,7 +538,7 @@ export async function runProcessingWorker(options: ProcessingWorkerOptions, sign
           if (input) attempted.add(identity(input))
         }
         processedBatches++
-        runProgress()
+        // reportPhase 已构建同一个进度投影，无需在无写入的相邻调用重复遍历。
         reportPhase("material")
         const hydrated = await hydrateMaterials(
           options,

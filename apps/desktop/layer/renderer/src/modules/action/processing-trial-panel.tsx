@@ -1,4 +1,5 @@
 import type { RuleSet } from "@follow/information-core"
+import { ruleUsesAI } from "@follow/information-core"
 import { useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 
@@ -35,6 +36,16 @@ export function ProcessingTrialPanel({
     setBusy(false)
     return () => controllerRef.current?.abort()
   }, [config, sourceKey, entryId])
+  // 汇总由独立内容流程形成，不将其试运行发送到旧文章生成接口。
+  const roundupOnly =
+    config.rules.some((rule) => rule.actions.some((action) => action.type === "group_entries")) &&
+    !config.rules.some(
+      (rule) =>
+        ruleUsesAI(rule) ||
+        rule.actions.some(
+          (action) => action.type === "local_filter" && action.reviewMedia === "x_post",
+        ),
+    )
   const run = async () => {
     if (!sourceKey || !entryId || !valid) return
     const controller = new AbortController()
@@ -53,6 +64,8 @@ export function ProcessingTrialPanel({
       if (!controller.signal.aborted) setBusy(false)
     }
   }
+  if (roundupOnly)
+    return <p className="text-sm text-text-secondary">{t("processing.roundup.rule_hint")}</p>
   return (
     <div className="space-y-3">
       <p className="text-sm text-text-secondary">{t("processing.trial_hint")}</p>
@@ -106,6 +119,11 @@ export function ProcessingTrialPanel({
                       <p>
                         {t(`processing.trial_status.${item.status}`)} · {item.reason}
                       </p>
+                      {item.xDimMatches?.map((match) => (
+                        <p className="text-text-secondary" key={match.ruleId}>
+                          {t("automation.action.dim")} · {match.reason}
+                        </p>
+                      ))}
                       <details>
                         <summary>
                           {t("processing.trial_citations", { count: item.facts.length })}

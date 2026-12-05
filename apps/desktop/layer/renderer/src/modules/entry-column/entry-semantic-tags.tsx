@@ -1,11 +1,13 @@
 import { Popover, PopoverContent, PopoverTrigger } from "@follow/components/ui/popover/index.js"
 import type { SemanticEntity, SemanticTagId } from "@follow/information-core"
 import { buildSemanticTagGroups, semanticEntityId } from "@follow/information-core"
+import { stopPropagation } from "@follow/utils/dom"
 import { cn } from "@follow/utils/utils"
 import { useTranslation } from "react-i18next"
 import { useInView } from "react-intersection-observer"
 
 import { isLocalFoloHost } from "~/modules/ai-chat/local-provider"
+import type { ContentTag } from "~/modules/information/content-tag-schema"
 import { useContentTags } from "~/modules/information/content-tags-client"
 import { useProcessingEntryResult } from "~/modules/information/processing-entry-result-client"
 import { ProcessingSignals } from "~/modules/information/ProcessingSignals"
@@ -32,7 +34,7 @@ export function EntrySemanticTags(props: {
 }) {
   // 本机切换到独立标签链路，不再挂载旧评价信号和旧投影请求。
   return isLocalFoloHost() ? (
-    <LocalEntryContentTags {...props} />
+    <LocalEntryContentTags entryId={props.entryId} className={props.className} />
   ) : (
     <LegacyEntrySemanticTags {...props} />
   )
@@ -52,11 +54,7 @@ function LocalEntryContentTags({ entryId, className }: { entryId: string; classN
     >
       {/* 只有后台确认的生成状态才显示；空区域保留批量查询的观察点与综述徽标。 */}
       {result?.status === "ready" ? (
-        result.labels.slice(0, 2).map((label) => (
-          <span key={label.id} className={tagClass}>
-            {label.name}
-          </span>
-        ))
+        <LocalContentTagList labels={result.labels} />
       ) : result?.status === "failed" ? (
         <span className="text-[10px] text-text-tertiary">{t("content_tags.failed")}</span>
       ) : result?.status === "pending" || result?.status === "running" ? (
@@ -66,6 +64,75 @@ function LocalEntryContentTags({ entryId, className }: { entryId: string; classN
       ) : null}
       <ContentStoryBadge entryId={entryId} visible={inView} />
     </span>
+  )
+}
+
+// 原文详情复用本机标签缓存，国际版仍由原有入口处理。
+export function EntryContentDetailTags({ entryId }: { entryId: string }) {
+  return isLocalFoloHost() ? <LocalEntryDetailTags entryId={entryId} /> : null
+}
+
+function LocalEntryDetailTags({ entryId }: { entryId: string }) {
+  const { t } = useTranslation("app")
+  const result = useContentTags(entryId)
+  if (result?.status !== "ready" || !result.labels.length) return null
+  return (
+    <div
+      aria-label={t("semantic.tags.label")}
+      className="mx-5 mb-3 flex flex-wrap items-center gap-1"
+      role="group"
+    >
+      <LocalContentTagList labels={result.labels} showAll />
+    </div>
+  )
+}
+
+function LocalContentTagList({
+  labels,
+  showAll = false,
+}: {
+  labels: ContentTag[]
+  showAll?: boolean
+}) {
+  const { t } = useTranslation("app")
+  // 紧凑行只占两个标签的位置，溢出的标签复用既有浮层。
+  const visible = showAll ? labels : labels.slice(0, 2)
+  const remaining = labels.length - visible.length
+  const renderLabel = (label: ContentTag) => (
+    <span
+      key={label.id}
+      className={cn(tagClass, "[overflow-wrap:anywhere]", label.kind && "bg-fill-quaternary")}
+    >
+      {label.name}
+    </span>
+  )
+  return (
+    <>
+      {visible.map(renderLabel)}
+      {remaining > 0 && (
+        <Popover>
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              className={cn(tagClass, "transition-colors hover:bg-fill-tertiary")}
+              aria-label={t("semantic.tags.view_all")}
+              onClick={stopPropagation}
+              onPointerDown={stopPropagation}
+              onKeyDown={stopPropagation}
+            >
+              +{remaining}
+            </button>
+          </PopoverTrigger>
+          <PopoverContent
+            className="flex max-w-72 flex-wrap gap-1 p-2"
+            onClick={stopPropagation}
+            onPointerDown={stopPropagation}
+          >
+            {labels.map(renderLabel)}
+          </PopoverContent>
+        </Popover>
+      )}
+    </>
   )
 }
 

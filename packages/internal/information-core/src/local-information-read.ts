@@ -12,6 +12,8 @@ const localGetPaths = [
   /^processing\/content-dedupe\/(?:roles|entries\/\d+\/duplicates)$/u,
   // 发布列表只读取缓存；原文恢复路径不进入只读许可。
   /^processing\/content-stories(?:\/(?:cts_[a-f0-9]+|publications))?$/u,
+  // 汇总详情仅用当前本地主题索引，单独读态与收藏仍走原有写入接口。
+  /^processing\/content-roundups\/ctr_[a-f0-9]+$/u,
   /^processing\/events(?:\/[^/]+(?:\/members)?)?$/u,
   /^processing\/stories\/[^/]+\/(?:digest|reader-state)$/u,
   /^processing\/(?:generated-feeds|generated-feed\/(?:stats|items|entries\/[^/]+))$/u,

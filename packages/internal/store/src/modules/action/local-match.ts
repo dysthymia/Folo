@@ -1,4 +1,5 @@
 import type { RuleInput, TagAssessment } from "@follow/information-core"
+import { visibleLength, xStatusId } from "@follow/information-core"
 import type { ActionFeedField, ActionFilterItem, ActionOperation } from "@follow-app/client-sdk"
 
 import { isEntryStarred } from "../collection/getter"
@@ -42,17 +43,51 @@ const sumAttachmentDuration = (entry: EntryModel) =>
 const buildEntryContent = (entry: EntryModel) =>
   [entry.description, entry.content, entry.readabilityContent].filter(Boolean).join("\n")
 
+// 列表 description 是预览，不代表全文；仅解析官方同步的原正文，显式截断不计长度。
+const inspectEntryBody = (content: string | null | undefined) => {
+  if (!content?.trim() || typeof document === "undefined") return null
+  const template = document.createElement("template")
+  template.innerHTML = content
+  const contextual = template.content.querySelector("blockquote") !== null
+  const htmlMedia =
+    template.content.querySelector("img,video,audio,picture,source,iframe,svg") !== null ||
+    [...template.content.querySelectorAll("a[href]")].some((link) =>
+      /^(?:https?:)?\/\/(?:pic\.twitter\.com|pbs\.twimg\.com|video\.twimg\.com)\//iu.test(
+        link.getAttribute("href") ?? "",
+      ),
+    )
+  for (const element of template.content.querySelectorAll("script,style,noscript,iframe"))
+    element.remove()
+  for (const element of template.content.querySelectorAll("p,div,br,li,h1,h2,h3,article,section"))
+    element.append("\n")
+  const text = (template.content.textContent ?? "").trim()
+  const incomplete =
+    /\b(?:show more|tweet unavailable|thread continues)\b|显示更多|展开全文|串文未完|线程内容未加载|引用原帖(?:未读取|不可用|见链接)|原帖不可用|(?:…|\.{3})$/iu.test(
+      text,
+    )
+  if (!text || incomplete) return null
+  // 串文、引用和依赖外链的材料由后台核验，不以客户端预览代替它们。
+  const relatedMaterial =
+    contextual ||
+    /(?:^|\n)\s*\d+\/(?:[2-9]|[1-9]\d+)\s|详见|原文见|正文见|全文见|read (?:the )?(?:full|complete)/iu.test(
+      text,
+    )
+  return { text, htmlMedia, relatedMaterial }
+}
+
 const getSubscriptionTitle = (subscription: SubscriptionModel | undefined, feedTitle: string) =>
   getTextValue(subscription?.title) || feedTitle
+
+const getLocalActionSubscription = (entry: EntryModel) =>
+  getSubscriptionByEntryId(entry.id) ||
+  (entry.feedId ? getSubscriptionByFeedId(entry.feedId) : undefined)
 
 export const buildLocalActionEntryContext = (entryId: string): LocalActionEntryContext | null => {
   const entry = getEntry(entryId)
   if (!entry) return null
 
   const feed = entry.feedId ? getFeedById(entry.feedId) : undefined
-  const subscription =
-    getSubscriptionByEntryId(entry.id) ||
-    (entry.feedId ? getSubscriptionByFeedId(entry.feedId) : undefined)
+  const subscription = getLocalActionSubscription(entry)
   const feedTitle = getTextValue(feed?.title)
 
   return {
@@ -226,15 +261,21 @@ const getLocalMatchedRules = (entryId: string) => {
 
 export const getLocalActionMatchedRules = (entryId: string) => getLocalMatchedRules(entryId)
 
+const getActivePublishedLocalFilters = () => {
+  const { snapshot } = usePublishedLocalFilterStore.getState()
+  const { ownerKey, isHydrated } = useLocalActionStore.getState()
+  // 同账号可继续使用最后成功的发布快照，换账号和退出登录立即停止旧账号规则。
+  return snapshot && isHydrated && snapshot.ownerId === ownerKey ? snapshot : null
+}
+
 export const getPublishedLocalActionResult = (
   entryId: string,
   entryTags?: readonly TagAssessment[] | null,
+  includeXText = true,
 ) => {
-  const { snapshot } = usePublishedLocalFilterStore.getState()
-  const { ownerKey, isHydrated } = useLocalActionStore.getState()
+  const snapshot = getActivePublishedLocalFilters()
   const empty = { blocked: false, silenced: false, dimmed: false, matchedRuleIds: [] as string[] }
-  // 同账号可继续使用最后成功的发布快照，换账号和退出登录立即停止旧账号规则。
-  if (!snapshot || !isHydrated || snapshot.ownerId !== ownerKey) return empty
+  if (!snapshot) return empty
   const entry = getEntry(entryId)
   const context = buildLocalActionEntryContext(entryId)
   if (!entry || !context) return empty
@@ -251,6 +292,19 @@ export const getPublishedLocalActionResult = (
         ? list.feedIds.includes(entry.feedId)
         : null
   }
+  const needsXBody =
+    includeXText &&
+    sourceKind === "feed" &&
+    !!entrySourceId &&
+    xStatusId(entry.url) !== null &&
+    snapshot.ruleSet.rules.some(
+      (rule) =>
+        rule.enabled &&
+        rule.actions.some(
+          (action) => action.type === "local_filter" && action.reviewMedia === "x_post",
+        ),
+    )
+  const body = needsXBody ? inspectEntryBody(entry.content) : null
   const input: RuleInput = {
     source_id: sourceId,
     contextId: sourceId ?? entryId,
@@ -279,19 +333,72 @@ export const getPublishedLocalActionResult = (
         : null,
     list_id: listMembership,
   }
-  return evaluatePublishedLocalFilters(snapshot.ruleSet, input)
+  // 只为 X 虚化补全原帖字段，不能给已有屏蔽／静音规则增加新的命中范围。
+  const xTextInput: RuleInput | undefined =
+    body &&
+    !body.relatedMaterial &&
+    !body.htmlMedia &&
+    context.entryMediaLength === 0 &&
+    !entry.attachments?.length
+      ? {
+          ...input,
+          platform: "x",
+          content_completeness: "complete",
+          visible_length: visibleLength(body.text, true),
+          entry_content: body.text,
+          // 通用标签还未在本机核验原帖版本；X 标签分支由含正文证据的后台结果决定。
+          entry_tag: null,
+        }
+      : undefined
+  return evaluatePublishedLocalFilters(snapshot.ruleSet, input, xTextInput)
 }
 
-export const isEntryBlockedByLocalActions = (entryId: string) =>
-  getLocalMatchedRules(entryId).some((rule) => rule.result.block) ||
-  getPublishedLocalActionResult(entryId).blocked
+// 视图、分组、订阅和列表会重复检查同一条目。只复用输入未变时的屏蔽结果，
+// 条目实体从缓存移除后允许自动回收，未读计数仍自行按各自范围去重。
+const blockedEntries = new WeakMap<
+  EntryModel,
+  {
+    rules: readonly ActionItem[]
+    snapshot: ReturnType<typeof getActivePublishedLocalFilters>
+    feed: ReturnType<typeof getFeedById>
+    subscription: SubscriptionModel | undefined
+    collected: boolean
+    blocked: boolean
+  }
+>()
+
+export const isEntryBlockedByLocalActions = (entryId: string) => {
+  const entry = getEntry(entryId)
+  if (!entry) return false
+  const { rules } = useLocalActionStore.getState()
+  const snapshot = getActivePublishedLocalFilters()
+  const feed = getFeedById(entry.feedId)
+  const subscription = getLocalActionSubscription(entry)
+  const collected = isEntryStarred(entry.id)
+  const cached = blockedEntries.get(entry)
+  if (
+    cached &&
+    cached.rules === rules &&
+    cached.snapshot === snapshot &&
+    cached.feed === feed &&
+    cached.subscription === subscription &&
+    cached.collected === collected
+  )
+    return cached.blocked
+
+  const blocked =
+    getLocalMatchedRules(entryId).some((rule) => rule.result.block) ||
+    getPublishedLocalActionResult(entryId, undefined, false).blocked
+  blockedEntries.set(entry, { rules, snapshot, feed, subscription, collected, blocked })
+  return blocked
+}
 
 export const isEntrySilencedByLocalActions = (entryId: string) => {
   if (isEntryBlockedByLocalActions(entryId)) return false
 
   return (
     getLocalMatchedRules(entryId).some((rule) => rule.result.silence) ||
-    getPublishedLocalActionResult(entryId).silenced
+    getPublishedLocalActionResult(entryId, undefined, false).silenced
   )
 }
 

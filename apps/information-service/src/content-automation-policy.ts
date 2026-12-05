@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite"
 import type { AutomationRule, RuleInput, RuleSet } from "@follow/information-core"
 import { matchConditions } from "@follow/information-core"
 
+import { contentIdentity } from "./content-identity"
 import type { ContentTagEntry } from "./content-tags"
 import type { Source, SourceEntry } from "./folo"
 import { readRevision } from "./processing-cache-revision"
@@ -11,13 +12,28 @@ import { processingRuleInput } from "./processing-context"
 import { sourceText } from "./service"
 import type { Store } from "./store"
 
-export type ContentOperation = "tags" | "dedupe" | "stories"
+export type ContentOperation = "tags" | "dedupe" | "stories" | "roundups"
 export type ContentGroupOperation = Exclude<ContentOperation, "tags">
+type ReadingGroupOperation = "dedupe" | "stories"
+export type ReadingGroupRules = {
+  allowsPair(op: ReadingGroupOperation, left: ContentTagEntry, right: ContentTagEntry): boolean
+  allowsGroup(op: ReadingGroupOperation, entries: readonly ContentTagEntry[]): boolean
+  allowsPublishedGroup(op: ReadingGroupOperation, entries: readonly ContentTagEntry[]): boolean
+  canHide(
+    op: ReadingGroupOperation,
+    entry: ContentTagEntry,
+    entries: readonly ContentTagEntry[],
+  ): boolean
+}
 
 // 运行授权、候选范围与历史阅读分开；标签不能扩大规则允许的操作。
 export interface ContentAutomationPolicy {
   version(): string
+  readingSnapshot?(): ReadingGroupRules
   queueVersion?(): string
+  dedupeQueueVersion?(): string
+  dedupeRoleVersion?(): string
+  operationEnabled?(operation: ContentOperation): boolean
   storyInstructions?(entries: readonly ContentTagEntry[], update: boolean): string
   storyInstructionVersion?(entries: readonly ContentTagEntry[]): string
   allows(operation: ContentOperation, entry: ContentTagEntry): boolean
@@ -46,9 +62,14 @@ type ContextStore = Pick<
 >
 type ContentAction = Extract<
   AutomationRule["actions"][number],
-  { type: "ai_classify" | "ai_dedupe" | "ai_aggregate" }
+  { type: "ai_classify" | "ai_dedupe" | "ai_aggregate" | "group_entries" }
 >
-const actionType = { tags: "ai_classify", dedupe: "ai_dedupe", stories: "ai_aggregate" } as const
+const actionType = {
+  tags: "ai_classify",
+  dedupe: "ai_dedupe",
+  stories: "ai_aggregate",
+  roundups: "group_entries",
+} as const
 const sourceFields = new Set([
   "source_id",
   "view",
@@ -63,9 +84,7 @@ const sourceFields = new Set([
 const conditions = (rule: AutomationRule) =>
   [
     rule.when,
-    ...rule.actions.flatMap((action) =>
-      action.type === "ai_dedupe" || action.type === "ai_aggregate" ? [action.scope] : [],
-    ),
+    ...rule.actions.flatMap((action) => ("scope" in action ? [action.scope] : [])),
   ].flatMap((set) => ("anyOf" in set ? set.anyOf.flatMap((group) => group.allOf) : []))
 
 /** 当前已发布规则是唯一运行授权；草稿、未知条件和候选范围均不能扩大触发范围。 */
@@ -73,6 +92,7 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
   private cached?: {
     readVersion: string
     configurationVersion: string
+    readingPolicyVersion: string
     enabled: boolean
     config: RuleSet | null
     sources: Source[]
@@ -88,13 +108,13 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
   private snapshot() {
     const owner = this.ownerId()
     const store = this.contextStore()
-    const schedule = store.schedule.snapshot()
+    const schedule = store.schedule.activation()
     // 总计划不在旧阅读版本表中，必须显式纳入缓存键，暂停立即撤销授权。
     const version = `${readRevision(this.db, owner)}:${schedule.revision}`
     if (this.cached?.readVersion === version) return this.cached
     const active = owner ? store.automation.effective() : { releaseVersion: null, config: null }
     const sources = owner ? store.sources() : []
-    const config = active.config
+    const config = active.config?.ownerId === owner ? active.config : null
     const fields = new Set(
       config?.rules
         .filter((rule) => rule.enabled)
@@ -113,10 +133,21 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
         ]),
       )
       .digest("hex")
+    // List 成员增减会改变同一条原文的资格，即使订阅清单和已发布规则都保持原值。
+    const contextVersion = [...fields].some((field) => !sourceFields.has(field))
+      ? `${configurationVersion}:${version}`
+      : configurationVersion
+    const readingPolicyVersion = fields.has("list_id")
+      ? JSON.stringify([
+          contextVersion,
+          store.sourceSync.listMemberships().map(({ listKey, revision }) => [listKey, revision]),
+        ])
+      : contextVersion
     this.cached = {
       readVersion: version,
       configurationVersion,
-      enabled: !!owner && schedule.config?.enabled === true,
+      readingPolicyVersion,
+      enabled: !!owner && schedule.enabled,
       config,
       sources,
       fields,
@@ -128,16 +159,28 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
   queueVersion() {
     return this.snapshot().configurationVersion
   }
-  version() {
+  dedupeQueueVersion() {
     const snapshot = this.snapshot()
-    // 文章级条件需要即时响应读态等变化；纯分类规则无需因旧正文写入重扫新索引。
-    return [...snapshot.fields].some((field) => !sourceFields.has(field))
-      ? `${snapshot.configurationVersion}:${snapshot.readVersion}`
+    const listScoped = snapshot.config?.rules.some((rule) => rule.enabled && rule.actions.some((action) => action.type === "ai_dedupe" && action.engine === "content") && conditions(rule).some((condition) => condition.field === "list_id"))
+    return listScoped
+      ? JSON.stringify([snapshot.configurationVersion, this.contextStore().sourceSync.listMemberships().map(({listKey, revision}) => [listKey, revision])])
       : snapshot.configurationVersion
   }
-
-  private context(entry: ContentTagEntry): RuleInput | null {
+  dedupeRoleVersion() {
     const snapshot = this.snapshot()
+    const fields = this.actions("dedupe", true, snapshot).flatMap(({ rule }) =>
+      conditions(rule).map((condition) => condition.field))
+    // 仅确认不受文章元数据或 List 成员变动影响的分类条件时复用角色。
+    // 其他条件继续沿用旧的保守失效逻辑。
+    return fields.every((field) => ["category", "category_ref", "view"].includes(field))
+      ? snapshot.configurationVersion
+      : snapshot.readingPolicyVersion
+  }
+  version() {
+    return this.snapshot().readingPolicyVersion
+  }
+
+  private context(entry: ContentTagEntry, snapshot = this.snapshot()): RuleInput | null {
     const key = JSON.stringify(entry)
     if (snapshot.contexts.has(key)) return snapshot.contexts.get(key)!
     const source = snapshot.sources.find((source) => source.key === entry.sourceKey)
@@ -224,8 +267,7 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
     return context
   }
 
-  private actions(operation: ContentOperation, ignorePause: boolean) {
-    const snapshot = this.snapshot()
+  private actions(operation: ContentOperation, ignorePause: boolean, snapshot = this.snapshot()) {
     if (!ignorePause && !snapshot.enabled) return []
     return (
       snapshot.config?.rules.flatMap((rule) =>
@@ -240,6 +282,11 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
           : [],
       ) ?? []
     )
+  }
+
+  // 独立执行器按自己的已发布动作判断是否有工作，汇总规则不会唤醒 AI 综述。
+  operationEnabled(operation: ContentOperation) {
+    return this.actions(operation, false).length > 0
   }
 
   private matches(operation: ContentOperation, entry: ContentTagEntry, ignorePause: boolean) {
@@ -260,10 +307,10 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
   allowsTagging(entry: ContentTagEntry) {
     if (this.allows("tags", entry)) return true
     const context = this.context(entry)
-    // 经授权的去重/综述可以准备内部候选标签；标签的显示仍严格走标签规则。
+    // 经授权的去重、综述和汇总可以准备内部候选标签；标签的显示仍严格走标签规则。
     return (
       !!context &&
-      (["dedupe", "stories"] as const).some((operation) =>
+      (["dedupe", "stories", "roundups"] as const).some((operation) =>
         this.actions(operation, false).some(
           ({ rule, action }) =>
             matchConditions(rule.when, context).state === "match" ||
@@ -274,16 +321,127 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
     )
   }
 
+  private roundupCache?: {
+    readVersion: string
+    selection: ReturnType<RuleContentAutomationPolicy["buildRoundupSelection"]>
+  }
+
+  // 同一业务版本的多次游标、详情与读态查询复用规则和订阅名索引。
+  roundupSelection(rules?: readonly AutomationRule[]) {
+    const snapshot = this.snapshot()
+    if (!rules && this.roundupCache?.readVersion === snapshot.readVersion)
+      return this.roundupCache.selection
+    const selection = this.buildRoundupSelection(snapshot, rules ?? snapshot.config?.rules ?? [])
+    if (!rules) this.roundupCache = { readVersion: snapshot.readVersion, selection }
+    return selection
+  }
+
+  // 来源条件只需按实际 feed/list 身份取一次上下文；文章条件按本次投影的条目对象复用。
+  private readingContexts(
+    snapshot: NonNullable<RuleContentAutomationPolicy["cached"]>,
+    fields: Set<string>,
+    byEntry?: WeakMap<ContentTagEntry, RuleInput | null>,
+  ) {
+    const contextSnapshot = { ...snapshot, fields, contexts: new Map<string, RuleInput | null>() }
+    const sourceOnly = [...fields].every((field) => sourceFields.has(field))
+    const bySource = new Map<string, RuleInput | null>()
+    return (entry: ContentTagEntry & Pick<SourceEntry, "feedId" | "feedKind">) => {
+      // List 缺少实际来源身份时，各篇文章仍须独立查证。
+      if (!sourceOnly || (entry.sourceKey.startsWith("list/") && !entry.feedId)) {
+        if (!byEntry) return this.context(entry, contextSnapshot)
+        if (!byEntry.has(entry)) byEntry.set(entry, this.context(entry, contextSnapshot))
+        return byEntry.get(entry) ?? null
+      }
+      const key = JSON.stringify([entry.sourceKey, entry.feedId, entry.feedKind])
+      if (!bySource.has(key)) bySource.set(key, this.context(entry, contextSnapshot))
+      return bySource.get(key) ?? null
+    }
+  }
+
+  // 一次投影固定规则和来源快照，先验证同一动作的触发与候选，再由调用方合并同一原文。
+  private buildRoundupSelection(
+    snapshot: NonNullable<RuleContentAutomationPolicy["cached"]>,
+    rules: readonly AutomationRule[],
+  ) {
+    const actions = rules.flatMap((rule) =>
+      rule.enabled
+        ? rule.actions.flatMap((action) =>
+            action.type === "group_entries" && action.engine === "content"
+              ? [{ rule, action }]
+              : [],
+          )
+        : [],
+    )
+    const fields = new Set<string>(
+      actions.flatMap(({ rule, action }) =>
+        [rule.when, action.scope].flatMap((set) =>
+          "anyOf" in set
+            ? set.anyOf.flatMap((group) => group.allOf.map((condition) => condition.field))
+            : [],
+        ),
+      ),
+    )
+    const sourceTitles = new Map(snapshot.sources.map((source) => [source.key, source.title]))
+    const listVersion = fields.has("list_id")
+      ? JSON.stringify(
+          this.contextStore()
+            .sourceSync.listMemberships()
+            .map((list) => [list.listKey, list.revision]),
+        )
+      : ""
+    const contextFor = this.readingContexts(snapshot, fields)
+    return {
+      // 合并已核实的同义主题时，暂停的规则也需要保留旧卡片链接。
+      ruleIds: rules
+        .filter((rule) => rule.actions.some((action) => action.type === "group_entries"))
+        .map((rule) => rule.id),
+      enabled: actions.length > 0,
+      running: snapshot.enabled,
+      readsContent: ["entry_content", "content_completeness", "visible_length"].some((field) =>
+        fields.has(field),
+      ),
+      version: `${snapshot.configurationVersion}:${listVersion}`,
+      sourceTitles,
+      select: <T extends ContentTagEntry>(
+        entries: readonly T[],
+        readFor: (entry: T, ruleKey: string) => boolean | undefined,
+      ) => {
+        const contexts = entries.map(contextFor)
+        return actions.flatMap(({ rule, action }) => {
+          const triggers: T[] = []
+          const candidates: T[] = []
+          let hasCandidate = false
+          for (const [i, context] of contexts.entries()) {
+            const read = readFor(entries[i]!, rule.id)
+            if (!context || read === undefined) continue
+            // 隐藏后的自动标读不能撤销原分组；仅在同一规则、标签和材料版本下还原入组读态。
+            const matched = context.read === read ? context : { ...context, read }
+            const matchesScope = matchConditions(action.scope, matched).state === "match"
+            if (matchesScope) hasCandidate = true
+            if (matchConditions(rule.when, matched).state === "match") triggers.push(entries[i]!)
+            else if (matchesScope) candidates.push(entries[i]!)
+          }
+          // 每个触发与同规则的候选配对。相同主题只保存一次共同候选，避免按触发数重复生成卡片。
+          return hasCandidate && triggers.length
+            ? [{ key: rule.id, entries: [...triggers, ...candidates] }]
+            : []
+        })
+      },
+    }
+  }
+
   private group(
     operation: ContentGroupOperation,
     entries: readonly ContentTagEntry[],
     ignorePause: boolean,
     trigger?: ContentTagEntry,
+    snapshot = this.snapshot(),
+    contextFor = (entry: ContentTagEntry) => this.context(entry, snapshot),
   ) {
     if (entries.length < 2) return false
-    const contexts = entries.map((entry) => this.context(entry))
+    const contexts = entries.map(contextFor)
     if (contexts.some((context) => !context)) return false
-    return this.actions(operation, ignorePause).some(({ rule, action }) => {
+    return this.actions(operation, ignorePause, snapshot).some(({ rule, action }) => {
       if (action.type === "ai_classify") return false
       return entries.some(
         (entry, index) =>
@@ -295,6 +453,31 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
           ),
       )
     })
+  }
+
+  // 一次同步列表读取只获取一次规则和开关；下一次读取重新核对账号、规则与暂停状态。
+  readingSnapshot(): ReadingGroupRules {
+    const snapshot = this.snapshot()
+    const lookups = new Map<ReadingGroupOperation, ReturnType<typeof this.readingContexts>>()
+    const lookup = (op: ReadingGroupOperation) => {
+      let lookup = lookups.get(op)
+      if (!lookup) {
+        const fields = this.actions(op, true, snapshot)
+          .flatMap(({ rule }) => conditions(rule))
+          .map((condition) => condition.field)
+        lookup = this.readingContexts(snapshot, new Set(fields), new WeakMap())
+        lookups.set(op, lookup)
+      }
+      return lookup
+    }
+    return {
+      allowsPair: (op, left, right) =>
+        this.group(op, [left, right], false, undefined, snapshot, lookup(op)),
+      allowsGroup: (op, entries) => this.group(op, entries, false, undefined, snapshot, lookup(op)),
+      allowsPublishedGroup: (op, entries) =>
+        this.group(op, entries, true, undefined, snapshot, lookup(op)),
+      canHide: (op, entry, entries) => this.group(op, entries, false, entry, snapshot, lookup(op)),
+    }
   }
   private storyRule(entries: readonly ContentTagEntry[]) {
     const contexts = entries.map((entry) => this.context(entry))
@@ -350,6 +533,23 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
     entry: ContentTagEntry,
     entries: readonly ContentTagEntry[],
   ) {
+    // 汇总的实际隐藏清单来自同规则下的有效成员关系；候选与触发均可由卡片替代。
+    if (operation === "roundups") {
+      const selection = this.roundupSelection()
+      return (
+        selection.running &&
+        selection
+          .select(entries, (item) => item.read ?? undefined)
+          .some(
+            (group) =>
+              new Set(group.entries.map((item) => item.id)).size > 1 &&
+              new Set(group.entries.map(contentIdentity)).size > 1 &&
+              group.entries.some(
+                (item) => item.id === entry.id && item.sourceKey === entry.sourceKey,
+              ),
+          )
+      )
+    }
     return this.group(operation, entries, false, entry)
   }
 }

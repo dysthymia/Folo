@@ -39,6 +39,7 @@ import { useRequireLogin } from "~/hooks/common/useRequireLogin"
 
 import { useNativeReader } from "../../information/native-reader-context"
 import { useProcessingEntryResult } from "../../information/processing-entry-result-client"
+import { useIsXEntryDimmed } from "../../information/use-x-entry-dim"
 import { getEntrySourceColorStyle } from "../source-color"
 import { entryDimmedClassName } from "../styles"
 
@@ -245,8 +246,10 @@ export const EntryItemWrapper: FC<
     : "hover:bg-theme-item-hover"
   const processingRole = useEntryProcessingRole(entryId)
   // AI 标签到达或人工纠错后，重新匹配标签虚化条件，无需刷新页面或逐条读取详情。
-  const semanticResult = useProcessingEntryResult(entryId)
-  const dimmed = useIsEntryDimmedByLocalActions(entryId, semanticResult?.semanticAssessments)
+  const semanticResult = useProcessingEntryResult(entryId, true)
+  const locallyDimmed = useIsEntryDimmedByLocalActions(entryId, semanticResult?.semanticAssessments)
+  const xDimmed = useIsXEntryDimmed(entryId, semanticResult)
+  const dimmed = locallyDimmed || xDimmed
 
   return (
     <div

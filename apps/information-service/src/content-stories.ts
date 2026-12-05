@@ -757,6 +757,42 @@ export class ContentStoryStore {
     return hash(signatures)
   }
 
+  private recoverExpired(owner: string, now: number) {
+    const cutoff = now - 300_000
+    // 从执行队列找过期租约。空闲轮询只查索引，也不会打开写事务。
+    const expired = this.db
+      .prepare(
+        "SELECT 1 FROM content_stories WHERE owner_id=? AND status='running' AND updated_at<? LIMIT 1",
+      )
+      .get(owner, cutoff)
+    if (!expired) return
+    // 请求结果未知时标记这次快照失败；保留旧的成功修订，等待新材料。
+    this.db.exec("SAVEPOINT content_story_recover")
+    try {
+      this.db
+        .prepare(
+          `UPDATE content_story_snapshots SET status='failed' WHERE status='running'
+          AND (owner_id,story_id,signature) IN (
+            SELECT owner_id,id,signature FROM content_stories
+            WHERE owner_id=? AND status='running' AND updated_at<?
+          )`,
+        )
+        .run(owner, cutoff)
+      this.db
+        .prepare(
+          `UPDATE content_stories SET status=CASE WHEN revision IS NULL THEN 'failed' ELSE 'ready' END,
+          source_count=COALESCE((SELECT json_array_length(r.body,'$.sources') FROM content_story_revisions r
+            WHERE r.owner_id=content_stories.owner_id AND r.story_id=content_stories.id AND r.revision=content_stories.revision),source_count),
+          attempt=NULL WHERE owner_id=? AND status='running' AND updated_at<?`,
+        )
+        .run(owner, cutoff)
+      this.db.exec("RELEASE content_story_recover")
+    } catch (error) {
+      this.db.exec("ROLLBACK TO content_story_recover; RELEASE content_story_recover")
+      throw error
+    }
+  }
+
   plan(
     dedupe: Pick<ContentDedupeStore, "roles">,
     now = Date.now(),
@@ -765,24 +801,10 @@ export class ContentStoryStore {
   ) {
     const owner = this.ownerId()
     if (!owner) return 0
+    this.recoverExpired(owner, now)
+    // 停用后仍回收旧租约，保留脏主题供重新启用时处理。
+    if (this.policy?.operationEnabled?.("stories") === false) return 0
     this.refreshPolicy(owner)
-    // 崩溃后未知结果不可重发；只有新材料才能建立下一次尝试。
-    this.db
-      .prepare(
-        `UPDATE content_story_snapshots SET status='failed' WHERE owner_id=? AND status='running'
-      AND EXISTS(SELECT 1 FROM content_stories s WHERE s.owner_id=content_story_snapshots.owner_id
-      AND s.id=content_story_snapshots.story_id AND s.signature=content_story_snapshots.signature
-      AND s.status='running' AND s.updated_at<?)`,
-      )
-      .run(owner, now - 300_000)
-    this.db
-      .prepare(
-        `UPDATE content_stories SET status=CASE WHEN revision IS NULL THEN 'failed' ELSE 'ready' END,
-      source_count=COALESCE((SELECT json_array_length(r.body,'$.sources') FROM content_story_revisions r
-        WHERE r.owner_id=content_stories.owner_id AND r.story_id=content_stories.id AND r.revision=content_stories.revision),source_count),
-      attempt=NULL WHERE owner_id=? AND status='running' AND updated_at<?`,
-      )
-      .run(owner, now - 300_000)
     const dirty = this.db
       .prepare("SELECT * FROM content_story_dirty WHERE owner_id=? ORDER BY rowid LIMIT ?")
       .all(owner, maxLabels)
@@ -864,7 +886,7 @@ export class ContentStoryStore {
     maxConcurrent = 1,
   ): ContentStoryJob | null {
     const owner = this.ownerId()
-    if (!owner) return null
+    if (!owner || this.policy?.operationEnabled?.("stories") === false) return null
     const limit = Math.max(1, Math.min(CONTENT_STORY_CONCURRENCY, maxConcurrent))
     const running = this.db
       .prepare(

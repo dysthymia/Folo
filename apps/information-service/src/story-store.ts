@@ -244,7 +244,6 @@ export class StoryStore {
       CREATE INDEX IF NOT EXISTS story_revisions_current ON story_revisions(story_id, revision DESC);
       CREATE INDEX IF NOT EXISTS story_member_exclusions_lookup ON story_member_exclusions(story_id, input_seq, active);
       CREATE INDEX IF NOT EXISTS story_aggregation_exclusions_lookup ON story_aggregation_exclusions(aggregation_rule_id, aggregation_scope_version, input_seq_a, input_seq_b, active);
-      CREATE INDEX IF NOT EXISTS story_current_member_index_story ON story_current_member_index(story_id);
     `)
     // 新增可空收藏时间，旧记录保持原值，不为已有收藏伪造操作日期。
     if (
@@ -254,7 +253,7 @@ export class StoryStore {
         .some((column) => column.name === "collected_at")
     )
       this.db.exec("ALTER TABLE story_reader_flags ADD COLUMN collected_at TEXT")
-    this.rebuildCurrentMemberIndex()
+    this.ensureCurrentMemberIndex()
   }
 
   private transaction<T>(operation: () => T): T {
@@ -1645,34 +1644,60 @@ export class StoryStore {
       )
   }
 
-  // 索引是可重建的派生数据，启动时覆盖旧进程留下的版本，保证只包含 active current revision。
-  private rebuildCurrentMemberIndex() {
-    const rows = this.db
-      .prepare(
-        `SELECT revisions.story_id,revisions.body
-         FROM story_revisions revisions
-         JOIN stories ON stories.id=revisions.story_id AND stories.current_revision=revisions.revision
-         WHERE stories.status='active'`,
-      )
-      .all() as StoryRow[]
-    this.db.exec("SAVEPOINT story_member_index_rebuild")
+  private ensureCurrentMemberIndex() {
+    const installed = this.db.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='story_current_member_index_story_v1'",
+    )
+    // 覆盖索引与旧库校正原子提交。常态重开只读标记，表被重建时也能重新迁移。
+    if (installed.get()) return
+    const nested = this.db.isTransaction
+    this.db.exec(nested ? "SAVEPOINT story_member_index_migration" : "BEGIN IMMEDIATE")
     try {
-      this.db.exec("DELETE FROM story_current_member_index")
-      for (const row of rows)
-        this.replaceCurrentMemberIndex(String(row.story_id), this.revisionFromRow(row).members)
-      this.db.exec("RELEASE story_member_index_rebuild")
+      // 必须先取得写事务再读取成员，以免并发启动用旧快照覆盖另一连接已发布的版本。
+      if (!installed.get()) {
+        this.db.exec(`
+          CREATE INDEX story_current_member_index_story_v1 ON story_current_member_index(story_id,input_seq);
+          DROP INDEX IF EXISTS story_current_member_index_story;
+          DELETE FROM story_current_member_index AS m WHERE NOT EXISTS(
+            SELECT 1 FROM stories s JOIN story_revisions r
+              ON r.story_id=s.id AND r.revision=s.current_revision
+            WHERE s.id=m.story_id AND s.status='active'
+          );
+        `)
+        const rows = this.db
+          .prepare(
+            `SELECT r.story_id,r.body FROM stories s JOIN story_revisions r
+              ON r.story_id=s.id AND r.revision=s.current_revision WHERE s.status='active'`,
+          )
+          .iterate()
+        for (const row of rows)
+          this.replaceCurrentMemberIndex(String(row.story_id), this.revisionFromRow(row).members)
+      }
+      this.db.exec(nested ? "RELEASE story_member_index_migration" : "COMMIT")
     } catch (error) {
-      this.db.exec("ROLLBACK TO story_member_index_rebuild; RELEASE story_member_index_rebuild")
+      this.db.exec(
+        nested
+          ? "ROLLBACK TO story_member_index_migration; RELEASE story_member_index_migration"
+          : "ROLLBACK",
+      )
       throw error
     }
   }
 
   private replaceCurrentMemberIndex(storyId: string, members: StoryMemberReference[]) {
-    this.clearCurrentMemberIndex(storyId)
-    const insert = this.db.prepare(
-      "INSERT OR IGNORE INTO story_current_member_index(input_seq,story_id) VALUES(?,?)",
-    )
-    for (const member of members) insert.run(member.inputSeq, storyId)
+    const seqs = JSON.stringify(members.map((member) => member.inputSeq))
+    // 发布或修复仅删退场成员、补入新成员，避免保留成员重复触发阅读修订。
+    this.db
+      .prepare(
+        `DELETE FROM story_current_member_index WHERE story_id=?
+          AND input_seq NOT IN (SELECT value FROM json_each(?) WHERE value IS NOT NULL)`,
+      )
+      .run(storyId, seqs)
+    this.db
+      .prepare(
+        "INSERT OR IGNORE INTO story_current_member_index(input_seq,story_id) SELECT value,? FROM json_each(?)",
+      )
+      .run(storyId, seqs)
   }
 
   private clearCurrentMemberIndex(storyId: string) {

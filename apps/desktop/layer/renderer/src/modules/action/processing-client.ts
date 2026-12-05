@@ -6,6 +6,7 @@ import {
   ruleSchema,
   ruleSetSchema,
   scheduleScopeSchema,
+  xDimMatchSchema,
 } from "@follow/information-core"
 import { z } from "zod"
 
@@ -101,13 +102,6 @@ const tagSnapshotWireSchema = z
 
 const tagSnapshotSchema = tagSnapshotWireSchema
 
-const editorSourceSchema = informationSnapshotSchema.shape.sources.element
-  .extend({
-    siteUrl: z.string().nullable().optional(),
-    feedUrl: z.string().nullable().optional(),
-    platform: z.string().nullable().optional(),
-  })
-  .strict()
 const editorItemSchema = informationSnapshotSchema.shape.items.element.strict()
 const listMembershipSchema = z
   .object({
@@ -123,7 +117,8 @@ const listMembershipSchema = z
 
 export const processingEditorSchema = processingDraftSchema
   .extend({
-    sources: z.array(editorSourceSchema),
+    // 只读来源沿用快照协议，额外元数据不应让整个规则列表加载失败。
+    sources: informationSnapshotSchema.shape.sources,
     sourceInventoryKnown: z.boolean().optional(),
     items: z.array(editorItemSchema),
     releases: z.array(processingReleaseWireSchema),
@@ -262,6 +257,7 @@ const trialResultSchema = z
     summary: z.string(),
     reason: z.string(),
     status: z.enum(["keep", "hide", "needs_context"]),
+    xDimMatches: z.array(xDimMatchSchema).optional(),
     policy: presentationPolicySchema,
     facts: z.array(
       z
@@ -622,6 +618,7 @@ export const automationDebugSchema = z
             "ai_transform",
             "ai_aggregate",
             "ai_dedupe",
+            "group_entries",
             "presentation",
             "reading_decision",
             "display",

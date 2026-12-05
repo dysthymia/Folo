@@ -32,7 +32,9 @@ export function originalUrlIdentity(value: string | null | undefined): string | 
 }
 
 // 原始深链跨 Feed/List 保持一致；正文相似、引用别人的链接和翻译标题不能伪造同一原文。
-export function contentIdentity(entry: SourceEntry): string {
+export function contentIdentity(
+  entry: Pick<SourceEntry, "id" | "sourceKey" | "url" | "feedId" | "feedKind">,
+): string {
   const postId = xPostId(entry)
   const originalUrl = originalUrlIdentity(entry.url)
   return postId
@@ -44,7 +46,8 @@ export function contentIdentity(entry: SourceEntry): string {
 
 export function expandXContexts(store: Store) {
   const originals = new Map<string, SourceEntry>()
-  for (const input of store.automation.inputs()) {
+  // 扩展 X 查询上下文也按小批扫描，避免 worker 启动时先保留全部订阅正文。
+  for (const input of store.automation.scanInputs()) {
     const id = xPostId(input.body)
     if (!id) continue
     const previous = originals.get(id)

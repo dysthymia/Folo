@@ -1,5 +1,5 @@
 import type { FoloReader, Source, SourceEntry } from "./folo"
-import { resolveAIRuleSourceKeys } from "./processing-rule-scope"
+import { resolveRuleSourceKeys } from "./processing-rule-scope"
 import type { Store } from "./store"
 
 const PAGE_SIZE = 40
@@ -25,7 +25,18 @@ type PrefetchTiming = {
   startedAt: number
   elapsedMs: number
   sessionMs?: number
-  recentRead?: { requested: number; received: number; elapsedMs: number }
+  recentRead?: {
+    requested: number
+    received: number
+    elapsedMs: number
+    streams: number
+    groups: Array<{
+      index: number
+      rows: number | null
+      oldestArrival?: number
+      newestArrival?: number
+    }>
+  }
   reservedQueued: number
   oldestQueued: number
   spareQueued: number
@@ -110,7 +121,7 @@ export class ContentUnreadPrefetch {
   ) {}
 
   async run(signal: AbortSignal, now = Date.now()) {
-    if (signal.aborted || !this.store.ownerId || !this.store.schedule.snapshot().config?.enabled)
+    if (signal.aborted || !this.store.ownerId || !this.store.schedule.activation().enabled)
       return null
     const owner = this.store.ownerId
     const version = this.store.contentAutomation.queueVersion()
@@ -157,6 +168,8 @@ export class ContentUnreadPrefetch {
           requested,
           received: recent.received,
           elapsedMs: Date.now() - recentStartedAt,
+          streams: this.recentStreams.length,
+          groups: recent.coverage,
         }
       }
       if (!authorized()) return null
@@ -278,8 +291,10 @@ export class ContentUnreadPrefetch {
   }
 
   private async readRecent(reader: UnreadReader, signal: AbortSignal, now: number, count: number) {
+    const indices: number[] = []
     const groups = Array.from({ length: count }, () => {
       const stream = this.recentStreams[this.recentOffset]!
+      indices.push(this.recentOffset)
       this.recentOffset = (this.recentOffset + 1) % this.recentStreams.length
       return stream.sources
     })
@@ -317,6 +332,18 @@ export class ContentUnreadPrefetch {
     return {
       entries,
       received: pages.filter((page) => page.status === "fulfilled").length,
+      // 只记录分组序号、页数与入库时间边界，不记录来源名、文章或模型材料。
+      coverage: pages.map((page, i) => {
+        if (page.status === "rejected") return { index: indices[i]!, rows: null }
+        const arrivals = page.value.map(arrival).filter(Number.isFinite)
+        return {
+          index: indices[i]!,
+          rows: page.value.length,
+          ...(arrivals.length
+            ? { oldestArrival: Math.min(...arrivals), newestArrival: Math.max(...arrivals) }
+            : {}),
+        }
+      }),
       deferred: pages.some((page) => page.status === "rejected"),
     }
   }
@@ -341,17 +368,15 @@ export class ContentUnreadPrefetch {
         (action) => "engine" in action && action.engine === "content",
       )
       if (!rule.enabled || !actions.length) return []
-      // 正文去重与综述的参考范围也需要提前准备候选标签。
+      // 去重、综述与汇总的候选范围同样需要预取标签。
       return [
         { ...rule, actions },
         ...actions.flatMap((action) =>
-          action.type === "ai_dedupe" || action.type === "ai_aggregate"
-            ? [{ ...rule, when: action.scope, actions }]
-            : [],
+          "scope" in action ? [{ ...rule, when: action.scope, actions }] : [],
         ),
       ]
     })
-    const allowed = new Set(resolveAIRuleSourceKeys(this.store, { ...config, rules }))
+    const allowed = new Set(resolveRuleSourceKeys(this.store, rules))
     this.streams = sourceStreams(this.store.sources().filter((source) => allowed.has(source.key)))
     const byView = new Map<number, Stream[]>()
     for (const stream of this.streams) {

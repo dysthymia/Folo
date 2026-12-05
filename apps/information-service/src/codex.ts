@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { existsSync } from "node:fs"
-import { appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { appendFile, lstat, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 
-import { join, resolve } from "pathe"
+import { isAbsolute, join, resolve } from "pathe"
 
 import type { AIChatExecution } from "./ai-config"
 import type { ReasoningEffort } from "./ai-reasoning"
@@ -93,6 +93,8 @@ export interface CodexJsonOptions<T> {
   timeoutMs?: number
   signal?: AbortSignal
   command?: string
+  /** 只接受调用方已准备好的本机图片，不读取远程 URL 或文章里的任意路径。 */
+  imagePaths?: readonly string[]
   purpose?: "entry" | "story" | "dedupe" | "chat" | "preview" | "unknown"
   /** 仅记录任务身份和计数，禁止正文、提示词或凭据进入账本。 */
   telemetry?: {
@@ -449,6 +451,7 @@ const runCodexJsonUnlocked = async <T>(
     signal,
     command = resolveCodexCommand(),
     qianwen,
+    imagePaths = [],
     purpose = "unknown",
     telemetry,
   }: CodexJsonOptions<T>,
@@ -472,6 +475,23 @@ const runCodexJsonUnlocked = async <T>(
     throw new CodexRunError("INVALID_OPTIONS")
   }
   if (signal?.aborted) throw new CodexRunError("ABORTED")
+  // 兼容桥目前只处理文本；CLI 的 --image 会按逗号拆分，禁止隐式传入另一份附件。
+  if (
+    imagePaths.length > 4 ||
+    (qianwen && imagePaths.length > 0) ||
+    imagePaths.some(
+      (path) =>
+        !isAbsolute(path) || /[,\p{Cc}]/u.test(path) || !/\.(?:jpg|jpeg|png|webp)$/iu.test(path),
+    )
+  ) {
+    throw new CodexRunError("INVALID_OPTIONS")
+  }
+  for (const path of imagePaths) {
+    const file = await lstat(path).catch(() => null)
+    if (!file?.isFile() || file.size < 1 || file.size > 5 * 1024 * 1024)
+      throw new CodexRunError("INVALID_OPTIONS")
+  }
+  if (signal?.aborted) throw new CodexRunError("ABORTED")
   const startedAt = Date.now()
   await mkdir(runtimeDir, { recursive: true, mode: 0o700 })
   const taskDir = await mkdtemp(join(resolve(runtimeDir), "codex-"))
@@ -487,6 +507,7 @@ const runCodexJsonUnlocked = async <T>(
   try {
     await writeFile(schemaPath, JSON.stringify(schema), { mode: 0o600 })
     const args = createArguments(model, reasoningEffort, schemaPath, outputPath)
+    args.splice(-1, 0, ...imagePaths.flatMap((path) => ["--image", path]))
     const environment = createEnvironment()
     if (qianwen) {
       if (!qianwen.apiKey.trim()) throw new CodexRunError("INVALID_OPTIONS")

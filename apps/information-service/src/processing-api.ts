@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util"
+
 import type {
   EntryAttention,
   EntryProcessingSignals,
@@ -5,6 +7,7 @@ import type {
   SemanticEntity,
   SemanticTagId,
   TagAssessment,
+  XDimMatch,
 } from "@follow/information-core"
 import {
   compileInstructions,
@@ -24,6 +27,7 @@ import { mergeAttention, processingAttention } from "./processing-attention"
 import { processingRuleInput } from "./processing-context"
 import type { ProcessingDecision } from "./processing-decision"
 import { processingDuplicateGroup } from "./processing-duplicates"
+import { cachedProcessingEntryResults } from "./processing-entry-result-cache"
 import { processingEventApi } from "./processing-event-api"
 import { processingFeedbackApi } from "./processing-feedback-api"
 import { processListLoaded } from "./processing-list-load"
@@ -111,6 +115,7 @@ export type ProcessingEntryListItem = EntryProcessingSignals & {
 export type ProcessingEntryListResponse = { entries: ProcessingEntryListItem[] }
 export type ProcessingEntryRolesResponse = { roles: ProcessingEntryRole[] }
 export type ProcessingEntryResultsResponse = {
+  version?: string
   processed: Array<{
     itemId: string
     sourceKey: string
@@ -127,6 +132,9 @@ export type ProcessingEntryResultsResponse = {
     semanticTags?: SemanticTagId[]
     semanticAssessments?: TagAssessment[]
     semanticEntities?: SemanticEntity[]
+    xDimMatches?: XDimMatch[]
+    xDimBodyHash?: string
+    xDimOnly?: true
     attention?: EntryAttention
     pendingPolicyFields?: ProcessingDecision["pendingPolicyFields"]
     materialCoverage?: "complete" | "partial"
@@ -271,8 +279,12 @@ export function storyAttention(store: Store, storyId: string, revision?: number)
       .published(snapshot?.members.map((member) => member.inputSeq) ?? [])
       .map((item) => [item.input.seq, item]),
   )
-  const assessments = store.semantics.tagAssessmentsByInput()
-  const entities = store.semantics.presentEntitiesByInput()
+  const assessments = store.semantics.tagAssessmentsByInput(
+    snapshot?.members.map((member) => member.inputSeq) ?? [],
+  )
+  const entities = store.semantics.presentEntitiesByInput(
+    snapshot?.members.map((member) => member.inputSeq) ?? [],
+  )
   return mergeAttention(
     snapshot?.members.flatMap((member) => {
       const item = published.get(member.inputSeq)
@@ -294,7 +306,8 @@ export function generatedPageWithAttention(store: Store, query: GeneratedFeedQue
   const page = store.reading.generatedPage(query)
   const snapshots = new Map(
     page.items.flatMap((item) =>
-      item.kind === "story"
+      // 汇总直接展示原文条目，没有旧综述的决定序号。
+      item.kind === "story" && !item.storyId.startsWith("ctr_")
         ? [[item.storyId, store.stories.revision(item.storyId, item.revision)] as const]
         : [],
     ),
@@ -309,14 +322,14 @@ export function generatedPageWithAttention(store: Store, query: GeneratedFeedQue
     ),
   ]
   const config = currentAttentionConfig(store)
-  const assessments = store.semantics.tagAssessmentsByInput()
-  const entities = store.semantics.presentEntitiesByInput()
+  const assessments = store.semantics.tagAssessmentsByInput(seqs)
+  const entities = store.semantics.presentEntitiesByInput(seqs)
   // 整页只读一批成员，避免每个Story重复扫描全部决定和客观判断。
   const index = new Map(store.processingState.published(seqs).map((item) => [item.input.seq, item]))
   return {
     ...page,
     items: page.items.map((item) => {
-      if (item.kind !== "story") return item
+      if (item.kind !== "story" || !snapshots.has(item.storyId)) return item
       const snapshot = snapshots.get(item.storyId)
       return {
         ...item,
@@ -343,20 +356,17 @@ export function generatedPageWithAttention(store: Store, query: GeneratedFeedQue
 
 function entryView(store: Store, inputSeqs?: readonly number[]): ProcessingEntryListItem[] {
   const attentionConfig = currentAttentionConfig(store)
-  const semanticAssessments = store.semantics.tagAssessmentsByInput()
-  const semanticEntities = store.semantics.presentEntitiesByInput()
-  const decisions = new Map(
-    store.processingState
-      .published(inputSeqs)
-      .map(({ input, decisionId, decision }) => [input.seq, { decisionId, decision }]),
-  )
+  const semanticAssessments = store.semantics.tagAssessmentsByInput(inputSeqs)
+  const semanticEntities = store.semantics.presentEntitiesByInput(inputSeqs)
+  const pointers = store.processingState.publishedPointers(inputSeqs)
+  const publishedSeqs = new Set(pointers.map((item) => item.seq))
   const overrides = new Map(
     store.processingState.overrides(inputSeqs).map((override) => [override.inputSeq, override]),
   )
   const unsupportedCitationCounts = new Map<string, number>()
   // 单条详情只查当前决定的反馈，避免解析整个账号的审阅历史。
   for (const feedback of store.feedback.list(
-    inputSeqs ? [...decisions.values()].map((item) => item.decisionId) : undefined,
+    inputSeqs ? pointers.map((item) => item.decisionId) : undefined,
   )) {
     if (
       feedback.kind !== "unsupported_citation" ||
@@ -369,9 +379,18 @@ function entryView(store: Store, inputSeqs?: readonly number[]): ProcessingEntry
       (unsupportedCitationCounts.get(feedback.target.decisionId) ?? 0) + 1,
     )
   }
+  const metadataBySource = new Map<string, ProcessingEntryMetadataView>()
   // 完整 current input 集合交给 UI 筛选，服务端不按处理状态或数量截断。
-  return store.automation.inputs(inputSeqs).map((input) => {
-    const result = decisions.get(input.seq)
+  return Array.from(store.automation.scanInputs(inputSeqs), (input) => {
+    // 正文与完整分析逐条释放；返回列表只保留本来需要的展示字段。
+    const result = publishedSeqs.has(input.seq)
+      ? store.processingState.published([input.seq])[0]
+      : undefined
+    let metadata = metadataBySource.get(input.sourceKey)
+    if (!metadata) {
+      metadata = store.sourceSync.contextFor(input.sourceKey, input.body).metadata
+      metadataBySource.set(input.sourceKey, metadata)
+    }
     const issueCount = result ? (unsupportedCitationCounts.get(result.decisionId) ?? 0) : 0
     return {
       seq: input.seq,
@@ -405,7 +424,7 @@ function entryView(store: Store, inputSeqs?: readonly number[]): ProcessingEntry
       reviewNeeded: issueCount > 0,
       issueCount,
       override: overrides.get(input.seq) ?? { inputSeq: input.seq, mode: "automatic", revision: 0 },
-      metadata: store.sourceSync.contextFor(input.sourceKey, input.body).metadata,
+      metadata,
     } satisfies ProcessingEntryListItem
   })
 }
@@ -415,10 +434,14 @@ export function processingApi(
   method: string,
   path: string,
   body: unknown,
+  knownVersion?: string,
 ): object | undefined {
   if (path === "/processing/content-stories/publications" && method === "GET") {
     owner(store)
-    return store.reading.contentStoryPublications(generatedFeedQuerySchema.parse(body ?? {}))
+    const query = generatedFeedQuerySchema.parse(body ?? {})
+    return knownVersion === undefined
+      ? store.reading.contentStoryPublications(query)
+      : store.reading.contentStoryPublicationUpdates(query, knownVersion)
   }
   const restoreContentSource =
     /^\/processing\/content-stories\/(cts_[a-f0-9]+)\/sources\/([^/]+)\/restore$/.exec(path)
@@ -443,9 +466,20 @@ export function processingApi(
     if (!digest) throw new AutomationError("invalid_target")
     return digest
   }
+  const roundupPath = /^\/processing\/content-roundups\/(ctr_[a-f0-9]+)$/.exec(path)
+  if (roundupPath && method === "GET") {
+    owner(store)
+    const input = z.object({ revision: positiveInteger.optional() }).parse(body ?? {})
+    // 详情只读取当前规则可见的成员；打开汇总不会领取标签或撰文任务。
+    const roundup = store.contentRoundups.detail(roundupPath[1]!, input.revision)
+    if (!roundup) throw new AutomationError("invalid_target")
+    return roundup
+  }
   if (path === "/processing/content-dedupe/roles" && method === "GET") {
     owner(store)
-    return { roles: store.contentDedupe.roles() }
+    return knownVersion === undefined
+      ? { roles: store.contentDedupe.roles() }
+      : store.contentDedupe.roleUpdates(knownVersion)
   }
   const contentDuplicatePath =
     /^\/processing\/content-dedupe\/entries\/(\d+)\/(duplicates|restore)$/.exec(path)
@@ -502,7 +536,7 @@ export function processingApi(
     const input = z
       .object({
         entryId: z.string().min(1).max(300).optional(),
-        storyId: z.union([z.uuid(), z.string().regex(/^cts_[a-f0-9]+$/u)]).optional(),
+        storyId: z.union([z.uuid(), z.string().regex(/^ct[sr]_[a-f0-9]+$/u)]).optional(),
         query: generatedFeedQuerySchema,
       })
       .strict()
@@ -600,92 +634,9 @@ export function processingApi(
   if (path === "/processing/roles" && method === "GET")
     // 时间线角色投影不受计划范围限制：时间线覆盖全部订阅，只取当前 input。
     return { roles: store.reading.roles() } satisfies ProcessingEntryRolesResponse
-  if (path === "/processing/entry-results" && method === "GET") {
-    owner(store)
-    const attentionConfig = currentAttentionConfig(store)
-    const availableSources = new Set(store.sources().map((source) => source.key))
-    const releases = new Map<number, ReturnType<typeof store.automation.release>>()
-    // 名称展示与规则匹配共用同一代已核验判断，避免把标签 ID 当作置信度为 1 的判断。
-    const semanticAssessments = store.semantics.tagAssessmentsByInput()
-    const semanticTags = new Map(
-      [...semanticAssessments].map(([seq, assessments]) => [
-        seq,
-        assessments.filter((item) => item.state === "present").map((item) => item.tagId),
-      ]),
-    )
-    const semanticEntities = store.semantics.presentEntitiesByInput()
-    // 时间线只轮询身份和标签索引，正文与完整证据在用户点击后才读取。
-    const entries = store.processingState
-      .publishedEntryResults()
-      .flatMap(({ input, decision, decisionId }) => {
-        if (
-          input.releaseVersion === null ||
-          !availableSources.has(input.sourceKey) ||
-          store.stories.isMaterialWithdrawn(input.seq)
-        )
-          return []
-        if (!releases.has(input.releaseVersion))
-          releases.set(input.releaseVersion, store.automation.release(input.releaseVersion))
-        const config = releases.get(input.releaseVersion)
-        if (!config) return []
-        const instructions = compileInstructions(config, decision.context)
-        // 处理状态取执行时实际命中的 AI 规则；仅摘要变换才暴露可打开的 AI 结果。
-        if (
-          !instructions.matched.some((rule) => ruleUsesAI(rule) || ruleRequiresSemantics(rule)) &&
-          !decision.hasSemanticProfile &&
-          !attentionConfig?.rules.some(
-            (rule) => rule.enabled && rule.actions.some((action) => action.type === "attention"),
-          )
-        )
-          return []
-        return [
-          {
-            itemId: input.itemId,
-            sourceKey: input.sourceKey,
-            sourceId: input.body.feedId
-              ? `${input.body.feedKind ?? "feed"}/${input.body.feedId}`
-              : /^(?:feed|inbox)\//u.test(decision.context.source_id ?? "")
-                ? decision.context.source_id
-                : /^(?:feed|inbox)\//u.test(input.sourceKey)
-                  ? input.sourceKey
-                  : null,
-            inputSeq: input.seq,
-            decisionId,
-            contentVersion: input.contentVersion,
-            releaseVersion: input.releaseVersion,
-            ...decisionSignals(
-              decision,
-              attentionConfig,
-              semanticAssessments.get(input.seq),
-              semanticEntities.get(input.seq),
-            ),
-            ...(semanticTags.has(input.seq) ? { semanticTags: semanticTags.get(input.seq)! } : {}),
-            ...(semanticAssessments.has(input.seq)
-              ? { semanticAssessments: semanticAssessments.get(input.seq)! }
-              : {}),
-            ...(semanticEntities.has(input.seq)
-              ? { semanticEntities: semanticEntities.get(input.seq)! }
-              : {}),
-            hasResult:
-              decision.hasSemanticProfile ||
-              (decision.hasSummary && instructions.transformations.length > 0) ||
-              !!decision.pendingPolicyFields?.length ||
-              !!attentionConfig?.rules.some(
-                (rule) =>
-                  rule.enabled && rule.actions.some((action) => action.type === "attention"),
-              ),
-          },
-        ]
-      })
-    return {
-      processed: entries.map(({ itemId, sourceKey, sourceId }) => ({
-        itemId,
-        sourceKey,
-        sourceId,
-      })),
-      results: entries.flatMap(({ hasResult, ...result }) => (hasResult ? [result] : [])),
-    } satisfies ProcessingEntryResultsResponse
-  }
+  if (path === "/processing/entry-results" && method === "GET")
+    return buildProcessingEntryResults(store)
+
   if (path === "/processing/entries" && method === "GET")
     return { entries: entryView(store) } satisfies ProcessingEntryListResponse
 
@@ -781,23 +732,27 @@ export function processingApi(
         .object({ mode: z.enum(["restore", "hide", "automatic"]), expectedRevision: revision })
         .strict()
         .parse(body)
+      const previousFingerprint = store.reading.projectionFingerprint()
+      const affected = store.reading.roleAffectedInputSeqs([seq])
       let result: ReturnType<typeof store.processingState.setOverride> | undefined
       store.transaction(() => {
         result = store.processingState.setOverride(seq, input.mode, input.expectedRevision)
         store.stories.invalidateInputs([seq])
       })
       // 覆盖改变隐藏结论，立刻刷新角色投影，时间线重拉时不能仍看到旧结论。
-      store.reading.rebuildRoleProjection()
+      store.reading.rebuildRoleProjection(affected, previousFingerprint)
       return result!
     }
     if (action === "undo" && method === "POST") {
       const input = z.object({ expectedRevision: revision }).strict().parse(body)
+      const previousFingerprint = store.reading.projectionFingerprint()
+      const affected = store.reading.roleAffectedInputSeqs([seq])
       let result: ReturnType<typeof store.processingState.undoOverride> | undefined
       store.transaction(() => {
         result = store.processingState.undoOverride(seq, input.expectedRevision)
         store.stories.invalidateInputs([seq])
       })
-      store.reading.rebuildRoleProjection()
+      store.reading.rebuildRoleProjection(affected, previousFingerprint)
       return result!
     }
     if (action === "retry" && method === "POST") {
@@ -903,4 +858,170 @@ export function processingApi(
     return store.stories.undoCorrection(correctionPath[1]!)
   }
   return undefined
+}
+
+// 仅追加“或”分支时，旧版已经命中的全文证据仍能证明新版命中；收窄范围或改变动作必须重新判定。
+function xDimDisplayVersions(previous: RuleSet, active: RuleSet | null) {
+  const versions = new Map<string, { from: number; to: number }>()
+  for (const rule of previous.rules) {
+    if (
+      !rule.enabled ||
+      !rule.actions.some(
+        (a) => a.type === "local_filter" && a.mode === "dim" && a.reviewMedia === "x_post",
+      )
+    )
+      continue
+    const current = active?.rules.find((r) => r.id === rule.id && r.enabled)
+    if (!current) continue
+    if (current.version === rule.version) {
+      // 同 ID 规则删除重建也可能复用版本号，动作或条件不一致不能投影旧证据。
+      if (!isDeepStrictEqual(rule, current)) continue
+    } else {
+      const oldWhen = rule.when,
+        newWhen = current.when
+      if (
+        current.version < rule.version ||
+        !("anyOf" in oldWhen && "anyOf" in newWhen) ||
+        newWhen.anyOf.length <= oldWhen.anyOf.length ||
+        !isDeepStrictEqual(oldWhen.anyOf, newWhen.anyOf.slice(0, oldWhen.anyOf.length)) ||
+        !isDeepStrictEqual({ ...rule, when: newWhen, version: current.version }, current)
+      )
+        continue
+    }
+    versions.set(rule.id, { from: rule.version, to: current.version })
+  }
+  return versions
+}
+
+export function buildProcessingEntryResults(
+  store: Store,
+  entryIds?: readonly string[],
+): ProcessingEntryResultsResponse {
+  const inputSeqs = entryIds ? store.automation.entryInputSeqs(entryIds) : undefined
+  owner(store)
+  const attentionConfig = currentAttentionConfig(store)
+  const availableSources = new Set(store.sources().map((source) => source.key))
+  const releases = new Map<
+    number,
+    { config: RuleSet; dimVersions: ReturnType<typeof xDimDisplayVersions> } | null
+  >()
+  // 名称展示与规则匹配共用同一代已核验判断，避免把标签 ID 当作置信度为 1 的判断。
+  const semanticAssessments = store.semantics.tagAssessmentsByInput(inputSeqs)
+  const semanticTags = new Map(
+    [...semanticAssessments].map(([seq, assessments]) => [
+      seq,
+      assessments.filter((item) => item.state === "present").map((item) => item.tagId),
+    ]),
+  )
+  const semanticEntities = store.semantics.presentEntitiesByInput(inputSeqs)
+  // 时间线只轮询身份和标签索引，正文与完整证据在用户点击后才读取。
+  const entries: Array<
+    ProcessingEntryResultsResponse["results"][number] & { hasResult: boolean; processed: boolean }
+  > = []
+  for (const { input, decision, decisionId } of store.processingState.publishedEntryResults(
+    inputSeqs,
+  )) {
+    if (
+      input.releaseVersion === null ||
+      !availableSources.has(input.sourceKey) ||
+      store.stories.isMaterialWithdrawn(input.seq)
+    )
+      continue
+    if (!releases.has(input.releaseVersion)) {
+      const config = store.automation.release(input.releaseVersion)
+      releases.set(
+        input.releaseVersion,
+        config ? { config, dimVersions: xDimDisplayVersions(config, attentionConfig) } : null,
+      )
+    }
+    const release = releases.get(input.releaseVersion)
+    if (!release) continue
+    const { config, dimVersions } = release
+    // 发布时已固化匹配规则，不能为每次轮询重解析完整规则与每条规则的语义上下文。
+    const matched = config.rules.filter((rule) => decision.matchedRuleIds.includes(rule.id))
+    // 处理状态取执行时实际命中的 AI 规则；仅摘要变换才暴露可打开的 AI 结果。
+    const hasAttention = !!attentionConfig?.rules.some(
+      (rule) => rule.enabled && rule.actions.some((action) => action.type === "attention"),
+    )
+    const processed =
+      matched.some(
+        (rule) =>
+          rule.actions.some(
+            (action) => action.type !== "local_filter" || action.reviewMedia !== "x_post",
+          ) &&
+          (ruleUsesAI(rule) || ruleRequiresSemantics(rule)),
+      ) ||
+      decision.hasSemanticProfile ||
+      hasAttention
+    const xDimMatches = decision.xDimMatches?.flatMap((match) => {
+      const version = dimVersions.get(match.ruleId)
+      return version?.from === match.ruleVersion ? [{ ...match, ruleVersion: version.to }] : []
+    })
+    const xDim =
+      decision.xDimBodyHash && xDimMatches?.length
+        ? { xDimMatches, xDimBodyHash: decision.xDimBodyHash }
+        : null
+    // 虚化可随 keep 或 needs_context 返回；没有语义结果时不冒充 AI 处理或摘要。
+    if (!processed && !xDim) continue
+    const hasExistingResult =
+      decision.hasSemanticProfile ||
+      (decision.hasSummary &&
+        matched.some((rule) => rule.actions.some((action) => action.type === "ai_transform"))) ||
+      !!decision.pendingPolicyFields?.length ||
+      hasAttention
+    entries.push({
+      itemId: input.itemId,
+      sourceKey: input.sourceKey,
+      sourceId: input.body.feedId
+        ? `${input.body.feedKind ?? "feed"}/${input.body.feedId}`
+        : /^(?:feed|inbox)\//u.test(decision.context.source_id ?? "")
+          ? decision.context.source_id
+          : /^(?:feed|inbox)\//u.test(input.sourceKey)
+            ? input.sourceKey
+            : null,
+      inputSeq: input.seq,
+      decisionId,
+      contentVersion: input.contentVersion,
+      releaseVersion: input.releaseVersion,
+      ...decisionSignals(
+        decision,
+        attentionConfig,
+        semanticAssessments.get(input.seq),
+        semanticEntities.get(input.seq),
+      ),
+      ...(semanticTags.has(input.seq) ? { semanticTags: semanticTags.get(input.seq)! } : {}),
+      ...(semanticAssessments.has(input.seq)
+        ? { semanticAssessments: semanticAssessments.get(input.seq)! }
+        : {}),
+      ...(semanticEntities.has(input.seq)
+        ? { semanticEntities: semanticEntities.get(input.seq)! }
+        : {}),
+      ...xDim,
+      ...(xDim && !hasExistingResult ? { xDimOnly: true } : {}),
+      processed,
+      hasResult: !!xDim || hasExistingResult,
+    })
+  }
+  return {
+    processed: entries.flatMap(({ itemId, sourceKey, sourceId, processed }) =>
+      processed ? [{ itemId, sourceKey, sourceId }] : [],
+    ),
+    results: entries.flatMap(({ hasResult, processed: _processed, ...result }) =>
+      hasResult ? [result] : [],
+    ),
+  } satisfies ProcessingEntryResultsResponse
+}
+
+// 版本未变时不读取语义索引、解析摘要或重新生成整份响应。
+export function processingEntryResults(
+  store: Store,
+  knownVersion?: string,
+  entryIds?: readonly string[],
+) {
+  return cachedProcessingEntryResults(
+    store,
+    knownVersion,
+    () => buildProcessingEntryResults(store, entryIds),
+    entryIds ? JSON.stringify([...new Set(entryIds)].sort()) : "all",
+  )
 }

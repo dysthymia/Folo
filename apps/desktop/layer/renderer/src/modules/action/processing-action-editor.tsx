@@ -12,6 +12,7 @@ import {
   processingInputClass,
 } from "./processing-condition-editor"
 import { ProcessingPresetPicker } from "./processing-preset-picker"
+import { ProcessingRoundupAction } from "./processing-roundup-action"
 import { SemanticTagPicker } from "./semantic-tag-picker"
 
 type Action = AutomationRule["actions"][number]
@@ -82,6 +83,16 @@ export function ProcessingActionEditor({
           )}
           {action.type === "attention" && (
             <ProcessingAttentionAction action={action} onChange={(next) => update(index, next)} />
+          )}
+          {action.type === "group_entries" && (
+            <ProcessingRoundupAction
+              action={action}
+              onChange={(next) => update(index, next)}
+              sources={sources}
+              tags={tags}
+              listMemberships={listMemberships}
+              sourceInventoryKnown={sourceInventoryKnown}
+            />
           )}
           {action.type === "ai_transform" && (
             <>
@@ -449,6 +460,19 @@ export function ProcessingActionEditor({
           }
         >
           {t("processing.add_dedupe")}
+        </button>
+        <button
+          type="button"
+          className={processingButtonClass}
+          disabled={actions.some((action) => action.type === "group_entries")}
+          onClick={() =>
+            onChange([
+              ...actions,
+              { type: "group_entries", engine: "content", scope: { all: true } },
+            ])
+          }
+        >
+          {t("processing.roundup.title")}
         </button>
       </div>
     </div>

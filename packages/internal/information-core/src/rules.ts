@@ -15,6 +15,20 @@ export const defaultSemanticMinConfidence = 0.9
 
 const identifier = z.string().trim().min(1).max(200)
 const view = z.number().int().min(0).max(5)
+// 同一规则在校验及匹配多篇条目时共享编译结果，并限制编辑和试跑积累的模式数。
+const compiledRuleRegexes = new Map<string, RE2JS>()
+const compileRuleRegex = (pattern: string) => {
+  const cached = compiledRuleRegexes.get(pattern)
+  if (cached) return cached
+  const compiled = RE2JS.compile(pattern)
+  if (compiledRuleRegexes.size >= 256) {
+    const oldest = compiledRuleRegexes.keys().next().value
+    if (oldest !== undefined) compiledRuleRegexes.delete(oldest)
+  }
+  compiledRuleRegexes.set(pattern, compiled)
+  return compiled
+}
+
 const textFields = z.enum([
   "title",
   "category",
@@ -40,7 +54,7 @@ const textCondition = z
     // 正则使用线性匹配引擎，并限制模式大小；不把复杂表达式交给回溯式 RegExp。
     try {
       if (condition.value.length > 256) throw new Error("regex_too_long")
-      RE2JS.compile(condition.value)
+      compileRuleRegex(condition.value)
     } catch {
       context.addIssue({ code: "custom", path: ["value"], message: "invalid_or_unsupported_regex" })
     }
@@ -144,7 +158,15 @@ export const actionSchema = z.discriminatedUnion("type", [
     .strict(),
   // 普通本地动作继续由客户端执行，不生成模型指令或触发模型调用。
   // 虚化只改变客户端的显示强度，沿用普通动作的条件匹配和离线缓存。
-  z.object({ type: z.literal("local_filter"), mode: z.enum(["block", "silence", "dim"]) }).strict(),
+  z
+    .object({
+      type: z.literal("local_filter"),
+      mode: z.enum(["block", "silence", "dim"]),
+      // 媒体复核必须显式启用，结果仅供当前规则虚化原帖。
+      reviewMedia: z.literal("x_post").optional(),
+    })
+    .strict()
+    .refine((action) => !action.reviewMedia || action.mode === "dim", "media_review_requires_dim"),
   z
     .object({
       type: z.literal("ai_transform"),
@@ -173,6 +195,14 @@ export const actionSchema = z.discriminatedUnion("type", [
       // 只有显式标记才进入内容标签引擎，旧动作继续按原协议执行。
       engine: z.literal("content").optional(),
       // 判重标准是固定的保守分类器，用户只决定参与范围，不撰写 Prompt。
+      scope: conditionSetSchema,
+    })
+    .strict(),
+  // 汇总只整理同主题原条目的标题和简介；独立内容执行器不接受生成文章的 Prompt。
+  z
+    .object({
+      type: z.literal("group_entries"),
+      engine: z.literal("content"),
       scope: conditionSetSchema,
     })
     .strict(),
@@ -225,6 +255,7 @@ export const ruleSchema = z
               ? Object.keys(action).filter((key) => key !== "type")
               : action.type === "ai_aggregate" ||
                   action.type === "ai_dedupe" ||
+                  action.type === "group_entries" ||
                   action.type === "ai_classify" ||
                   action.type === "attention"
                 ? [action.type]
@@ -354,7 +385,7 @@ function compare(actual: number | string, expected: number | string, operator: s
     case "not_contains":
       return !String(actual).includes(String(expected))
     case "regex":
-      return RE2JS.compile(String(expected)).matcher(String(actual)).find()
+      return compileRuleRegex(String(expected)).matcher(String(actual)).find()
     default:
       throw new Error("unsupported_operator")
   }
@@ -458,9 +489,7 @@ const conditionTagIds = (conditions: ConditionSet): SemanticTagId[] =>
       )
 const ruleConditionSets = (rule: Pick<AutomationRule, "when" | "actions">): ConditionSet[] => [
   rule.when,
-  ...rule.actions.flatMap((action) =>
-    action.type === "ai_aggregate" || action.type === "ai_dedupe" ? [action.scope] : [],
-  ),
+  ...rule.actions.flatMap((action) => ("scope" in action ? [action.scope] : [])),
 ]
 export const ruleRequiresSemantics = (rule: Pick<AutomationRule, "when" | "actions">): boolean =>
   rule.actions.some((action) => action.type === "ai_classify") ||

@@ -5,6 +5,7 @@ import { useEntry } from "@follow/store/entry/hooks"
 import { cn } from "@follow/utils/utils"
 import { useEffect } from "react"
 import { useTranslation } from "react-i18next"
+import { Link } from "react-router"
 
 import { useGeneralSettingKey } from "~/atoms/settings/general"
 import { RelativeTime } from "~/components/ui/datetime"
@@ -13,9 +14,10 @@ import { getEntrySourceColorStyle } from "~/modules/entry-column/source-color"
 import { CompactListItemFrame } from "~/modules/entry-column/templates/compact-list-item-frame"
 
 import type { GeneratedReaderItem } from "./generated-feed-client"
+import { isContentRoundup } from "./generated-feed-identity"
 import { useNativeReader } from "./native-reader-context"
 import { ProcessingSignals } from "./ProcessingSignals"
-import { readerItemMatchesTarget } from "./reader-target"
+import { readerItemMatchesTarget, storyPagePath } from "./reader-target"
 
 /** 同一列表沿用当前视图的布局偏好；私有 Story 永远不进入 entry store。 */
 export function NativeReaderRow({ item, view }: { item: GeneratedReaderItem; view: FeedViewType }) {
@@ -62,6 +64,9 @@ function StoryReaderRow({
   const dimRead = useGeneralSettingKey("dimRead")
   const selected = readerItemMatchesTarget(item, reader?.target ?? null)
   const sourceColorStyle = getEntrySourceColorStyle(item.generatedFeedId)
+  // 汇总复用综述紧凑行，仅区分类型标签和材料计数，不渲染虚构摘要。
+  const roundup = isContentRoundup(item.storyId)
+  const sourceLabel = t(roundup ? "processing.roundup.title" : "processing.generated.title")
   return (
     <article
       data-reader-kind="story"
@@ -105,17 +110,12 @@ function StoryReaderRow({
               }
             />
           </ActionButton>
-          <i
-            aria-label={t("processing.generated.title")}
-            className="i-mgc-news-cute-re mr-1 size-4 shrink-0 text-accent"
-          />
-          {/* 来源名称与图标同行，帮助识别综述且保持标题与摘要的单行密度。 */}
-          <span className="mr-2 shrink-0 text-xs text-text-secondary">
-            {t("processing.generated.title")}
-          </span>
+          <i aria-hidden className="i-mgc-news-cute-re mr-1 size-4 shrink-0 text-accent" />
+          <span className="mr-2 shrink-0 text-xs text-text-secondary">{sourceLabel}</span>
           <div className="flex h-fit min-w-0 flex-1 items-center truncate text-sm leading-tight">
-            <button
-              type="button"
+            <Link
+              to={storyPagePath(item.storyId)}
+              onClick={(event) => event.stopPropagation()}
               className={cn(
                 // 与原生条目相同，先保留标题宽度，长摘要只使用剩余空间。
                 "min-w-0 max-w-[75%] shrink-0 truncate text-left font-medium text-text",
@@ -124,14 +124,16 @@ function StoryReaderRow({
               title={item.title}
             >
               {item.title}
-            </button>
+            </Link>
             <span
               className={cn(
                 "ml-4 truncate text-[13px] text-text-secondary",
                 dimRead && item.read && "text-text-tertiary",
               )}
             >
-              {item.summary}
+              {roundup
+                ? t("processing.roundup.material_count", { count: item.materialCount })
+                : item.summary}
             </span>
           </div>
           <div className="ml-4 flex shrink-0 items-center gap-1 text-xs text-text-secondary">

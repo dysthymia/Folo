@@ -125,13 +125,10 @@ export class ExternalApiService {
       const input = prepareEntryExport.parse(body)
       const config = readExternalConfig(this.options.configPath)
       if (!notionEnabled(config)) return disabled(this.options.configPath)
-      const processingInput = this.options.store.automation
-        .inputs()
-        .find((item) => item.seq === input.inputSeq)
+      // 单篇导出只读取目标条目和对应的发布结果。
+      const processingInput = this.options.store.automation.inputs([input.inputSeq])[0]
       if (!processingInput) throw new ExternalApiError("entry_not_exportable")
-      const published = this.options.store.processingState
-        .published()
-        .find((candidate) => candidate.input.seq === processingInput.seq)
+      const published = this.options.store.processingState.published([processingInput.seq])[0]
       const markdown = entryMarkdown(processingInput, published?.decision ?? null)
       const selectedTarget = target(input, config.notion.parentPageId)
       const record = this.options.store.exports.prepareEntry(

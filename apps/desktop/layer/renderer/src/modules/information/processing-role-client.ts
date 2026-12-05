@@ -44,12 +44,17 @@ const entryRoleSchema = z
 export const processingEntryRolesResponseSchema = z
   .object({ roles: z.array(entryRoleSchema) })
   .strict()
+const roleChangesSchema = z.union([
+  z.object({ version: z.string(), unchanged: z.literal(true) }).strict(),
+  processingEntryRolesResponseSchema.extend({ version: z.string().optional() }),
+])
+const contentRolesPath = "processing/content-dedupe/roles"
 
 export type ProcessingEntryRole = z.infer<typeof entryRoleSchema>
 
 export const loadProcessingEntryRoles = (signal: AbortSignal) =>
   readingRequest(
-    isLocalFoloHost() ? "processing/content-dedupe/roles" : "processing/roles",
+    isLocalFoloHost() ? contentRolesPath : "processing/roles",
     processingEntryRolesResponseSchema,
     signal,
   )
@@ -79,11 +84,13 @@ export function toServiceProcessingRoles(
 let pendingSync: Promise<void> | null = null
 let pendingController: AbortController | null = null
 let roleOwner: string | null = null
+let roleVersion = ""
 let ownerGeneration = 0
 const currentOwner = () => useUserStore.getState().whoami?.id ?? null
 const changeOwner = (owner: string | null) => {
   if (owner === roleOwner) return
   roleOwner = owner
+  roleVersion = ""
   ownerGeneration++
   pendingController?.abort()
   pendingController = null
@@ -103,15 +110,27 @@ export function syncServiceProcessingRoles(): Promise<void> {
   pendingController = request
   const valid = () =>
     !request.signal.aborted && currentOwner() === owner && ownerGeneration === generation
-  pendingSync = loadProcessingEntryRoles(request.signal)
+  // 已确认相同版本时保留已有 store 对象，避免每次轮询重新传输、解析和发布全部角色。
+  const loading = isLocalFoloHost()
+    ? readingRequest(
+        `${contentRolesPath}?version=${encodeURIComponent(roleVersion)}`,
+        roleChangesSchema,
+        request.signal,
+      )
+    : loadProcessingEntryRoles(request.signal)
+  pendingSync = loading
     .then((response) => {
-      if (!valid()) return
+      if (!valid() || "unchanged" in response) return
+      roleVersion =
+        "version" in response && typeof response.version === "string" ? response.version : ""
       entryProcessingRoleActions.replaceServiceRoles(toServiceProcessingRoles(response.roles))
     })
     .catch((error: unknown) => {
       // 换账号后旧角色的归属已经无效，其余失败保留上一次结果，避免时间线闪烁。
-      if (valid() && error instanceof ReadingRequestError && error.kind === "authorization")
+      if (valid() && error instanceof ReadingRequestError && error.kind === "authorization") {
+        roleVersion = ""
         entryProcessingRoleActions.clearServiceRoles()
+      }
     })
     .finally(() => {
       // 旧账号请求结束时不能清除新账号正在进行的读取。
@@ -163,6 +182,7 @@ export function applyContentDedupeRoles(
 ) {
   changeOwner(currentOwner())
   if (signal.aborted || roleOwner !== owner) return false
+  roleVersion = ""
   ownerGeneration++
   pendingController?.abort()
   pendingController = null
@@ -176,11 +196,11 @@ export function useServiceProcessingRoles() {
   useEffect(() => {
     if (!isLocalFoloHost() || !owner) return
 
-    void syncServiceProcessingRoles()
     const handleVisibilityChange = () => {
       // 后台跑完一轮或切回标签页时刷新，阅读期间不主动跳位。
       if (document.visibilityState === "visible") void syncServiceProcessingRoles()
     }
+    handleVisibilityChange()
     document.addEventListener("visibilitychange", handleVisibilityChange)
     // 后台任务没有推送通道，只能在可见时轮询；隐藏时停表，避免无意义的本机请求。
     const timer = setInterval(() => {

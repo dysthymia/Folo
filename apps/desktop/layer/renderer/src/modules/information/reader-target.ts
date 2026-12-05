@@ -36,6 +36,8 @@ export function readerItemMatchesTarget(item: GeneratedReaderItem, target: Reade
 
 /** 切换综述仅调整目标参数，保留搜索日期等范围；原生 entryId 回到 pending。 */
 export function storyReaderLocation(pathname: string, params: URLSearchParams, storyId: string) {
+  // 独立阅读页的合并、拆分后续链接继续留在独立版面。
+  if (pathname.startsWith("/story/")) return { pathname: storyPagePath(storyId), search: "" }
   const search = new URLSearchParams(params)
   search.delete("item")
   search.set("story", storyId)
@@ -46,6 +48,9 @@ export function storyReaderLocation(pathname: string, params: URLSearchParams, s
       : pathname
   return { pathname: nextPath, search: `?${search}` }
 }
+
+/** 使用真实路由而非临时列表状态，支持复制、刷新和浏览器新标签。 */
+export const storyPagePath = (storyId: string) => `/story/${encodeURIComponent(storyId)}`
 
 /** 严格校验日历日期，避免无效日期进位或在渲染期间抛错。 */
 export function validReaderDate(value: string) {

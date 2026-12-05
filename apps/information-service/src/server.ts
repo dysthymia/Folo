@@ -21,6 +21,7 @@ import { ExternalConfigError } from "./external-config"
 import { FoloReadError } from "./folo"
 import { LocalReadSessionError, LocalReadSessions } from "./local-read-session"
 import { NotionExportError } from "./notion-export"
+import { processingApi, processingEntryResults } from "./processing-api"
 import { EventRegistryError } from "./processing-event-registry"
 import { ProcessingFeedbackError } from "./processing-feedback"
 import { ProcessingReadingError } from "./processing-reading-store"
@@ -47,6 +48,10 @@ const mime: Record<string, string> = {
   ".woff2": "font/woff2",
   ".wasm": "application/wasm",
 }
+
+// 对应桌面 Vite 的 [name]-[hash].js 和 [name].[hash:6][extname] 两种产物命名。
+const viteAssetFingerprint =
+  /^(?:assets|vendor)\/.+(?:-([\w-]{8})\.js|\.([\w-]{6})\.(?:css|woff2?|wasm))$/
 
 function json(response: ServerResponse, status: number, body: object) {
   response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" })
@@ -196,19 +201,38 @@ export function createInformationServer(
                 : await readJson(request, 1024 * 1024)
           // 外接服务复用同一登录与同源校验，只有对应的显式操作才触发网络请求。
           const path = url.pathname.slice("/information/v1".length)
-          // GET 查询参数只传给对应的只读入口，恢复原文仍走正常写入认证。
+          // 支持版本的客户端才收到条件响应；旧版继续读原有角色或完整发布结构。
           if (
             method === "GET" &&
             (path === "/processing/content-stories/publications" ||
-              /^\/processing\/content-stories\/cts_[a-f0-9]+$/.test(path))
+              path === "/processing/content-dedupe/roles")
           ) {
-            const input = path.endsWith("/publications")
+            const query = path.endsWith("/publications")
               ? JSON.parse(url.searchParams.get("query") ?? "{}")
-              : {
-                  revision: url.searchParams.has("revision")
-                    ? Number(url.searchParams.get("revision"))
-                    : undefined,
-                }
+              : undefined
+            return json(
+              response,
+              200,
+              processingApi(
+                store,
+                method,
+                path,
+                query,
+                url.searchParams.get("version") ?? undefined,
+              )!,
+            )
+          }
+          // GET 查询参数只传给对应的只读入口，恢复原文仍走正常写入认证。
+          if (
+            method === "GET" &&
+            (/^\/processing\/content-stories\/cts_[a-f0-9]+$/.test(path) ||
+              /^\/processing\/content-roundups\/ctr_[a-f0-9]+$/.test(path))
+          ) {
+            const input = {
+              revision: url.searchParams.has("revision")
+                ? Number(url.searchParams.get("revision"))
+                : undefined,
+            }
             return json(response, 200, automationApi(store, method, path, input))
           }
           if (path === "/processing/content-stories" && method === "GET") {
@@ -224,6 +248,19 @@ export function createInformationServer(
               JSON.parse(url.searchParams.get("entries") ?? "[]"),
             )
             return json(response, 200, { entries: store.contentTags.query(refs) })
+          }
+          // 条件读取沿用相同认证与只读权限；版本参数只用于跳过没有变化的结果传输。
+          if (path === "/processing/entry-results" && method === "GET") {
+            const rawEntries = url.searchParams.get("entries")
+            const entryIds =
+              rawEntries === null
+                ? undefined
+                : z.array(z.string().min(1).max(300)).max(100).parse(JSON.parse(rawEntries))
+            return json(
+              response,
+              200,
+              processingEntryResults(store, url.searchParams.get("version") ?? undefined, entryIds),
+            )
           }
           // 收藏的本地分页直接读缓存，不能借由原生同步处理器偷偷触发官方抓取。
           if (localRead && path === "/processing/generated-feed/items")
@@ -414,9 +451,10 @@ export function createInformationServer(
     const relative = ["/information", "/information/"].includes(url.pathname)
       ? "index.html"
       : decodeURIComponent(staticPath).replace(/^\/+/, "")
+    const target = resolve(root, relative)
     let file: string
     try {
-      file = await realpath(resolve(root, relative))
+      file = await realpath(target)
     } catch (error) {
       // 主站的客户端路由回到生产入口，缺失的静态资源仍保持 404。
       if (
@@ -435,10 +473,23 @@ export function createInformationServer(
     // 静态路径和符号链接都必须留在生产构建目录内。
     if (!file.startsWith(root + sep) || !(await stat(file)).isFile())
       return json(response, 404, { error: "not_found" })
-    response.writeHead(200, {
-      "Content-Type": mime[extname(file)] ?? "application/octet-stream",
-      "Cache-Control": "no-store",
-    })
+    // 内容变化会产生新资源 URL；入口 HTML、Service Worker 和无指纹文件仍须获取最新版本。
+    const match = file === target ? viteAssetFingerprint.exec(relative) : null
+    const fingerprint = match?.[1] ?? match?.[2]
+    if (fingerprint) {
+      const tag = `"${fingerprint}"`
+      response.setHeader("Cache-Control", "public, max-age=31536000, immutable")
+      response.setHeader("ETag", `W/${tag}`)
+      const validators = request.headers["if-none-match"]?.split(",")
+      if (validators?.some((value) => ["*", tag, `W/${tag}`].includes(value.trim()))) {
+        response.writeHead(304)
+        response.end()
+        return
+      }
+    } else {
+      response.setHeader("Cache-Control", "no-store")
+    }
+    response.writeHead(200, { "Content-Type": mime[extname(file)] ?? "application/octet-stream" })
     if (request.method === "HEAD") response.end()
     else createReadStream(file).pipe(response)
   }

@@ -1,5 +1,5 @@
 import type { GeneratedFeedPage, GeneratedReaderItem } from "./generated-feed-client"
-import { generatedItemKey } from "./generated-feed-identity"
+import { generatedItemKey, roundupReadKey } from "./generated-feed-identity"
 
 export type ReaderSession = {
   page: GeneratedFeedPage
@@ -33,14 +33,26 @@ export function updateReaderSessions(
   owner: string,
   itemKey: string,
   state: { read?: boolean; collected?: boolean },
+  roundup?: { storyId: string; revision: number },
 ) {
   if (owner !== activeOwner) return
   for (const session of sessions.values()) {
-    session.items = session.items.map((item) =>
-      generatedItemKey(item) === itemKey ? { ...item, ...state } : item,
-    )
+    const readKey = roundup && roundupReadKey(roundup.storyId, roundup.revision)
+    const shared = readKey ? { collected: state.collected } : state
+    session.items = session.items.map((item) => {
+      if (generatedItemKey(item) !== itemKey) return item
+      // 汇总跨查询同步收藏，只有同一个修订同步已读。
+      const read = !roundup || (item.kind === "story" && item.revision === roundup.revision)
+      return {
+        ...item,
+        ...(shared.collected !== undefined ? { collected: shared.collected } : {}),
+        ...(read && state.read !== undefined ? { read: state.read } : {}),
+      }
+    })
     const changes = new Map(session.readChanges ?? [])
-    changes.set(itemKey, { ...changes.get(itemKey), ...state })
+    if (shared.collected !== undefined || !readKey)
+      changes.set(itemKey, { ...changes.get(itemKey), ...shared })
+    if (readKey && state.read !== undefined) changes.set(readKey, { read: state.read })
     session.readChanges = [...changes]
   }
 }

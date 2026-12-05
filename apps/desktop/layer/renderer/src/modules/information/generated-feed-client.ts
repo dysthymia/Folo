@@ -153,6 +153,7 @@ export const locateGeneratedReaderTarget = (
 
 const readerStateSchema = z.object({
   storyId: z.string(),
+  revision: z.number().int().positive().optional(),
   read: z.boolean(),
   collected: z.boolean(),
   hasImportantUpdate: z.boolean(),

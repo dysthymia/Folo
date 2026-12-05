@@ -63,10 +63,10 @@ export function processingFeedbackApi(
   const referenceIds = input.referenceIds ?? []
   if ("inputSeq" in input.target) {
     const inputSeq = input.target.inputSeq
-    const target = store.automation.inputs().find((candidate) => candidate.seq === inputSeq)
+    const target = store.automation.inputs([inputSeq])[0]
     if (!target) throw new ProcessingFeedbackError("invalid_target")
     if (referenceIds.length) throw new ProcessingFeedbackError("invalid_reference")
-    const published = publishedBySeq(store).get(target.seq)
+    const published = store.processingState.published([target.seq])[0]
     if (input.target.expectedDecisionId !== (published?.decisionId ?? null))
       throw new ProcessingFeedbackError("stale_target")
     return {
@@ -94,7 +94,12 @@ export function processingFeedbackApi(
   const allowedReferences = new Set(link.revision.citations.map((citation) => citation.id))
   if (referenceIds.some((id) => !allowedReferences.has(id)))
     throw new ProcessingFeedbackError("invalid_reference")
-  const published = publishedBySeq(store)
+  // 反馈只关联当前故事成员，避免读取无关发布正文。
+  const published = new Map(
+    store.processingState
+      .published(link.revision.members.map((member) => member.inputSeq))
+      .map((item) => [item.input.seq, item]),
+  )
   const related = link.revision.members
     .map((member) => published.get(member.inputSeq))
     .filter(
@@ -128,10 +133,6 @@ export function processingFeedbackApi(
 function requireOwner(store: Store): string {
   if (!store.ownerId) throw new ProcessingFeedbackError("owner_required")
   return store.ownerId
-}
-
-function publishedBySeq(store: Store) {
-  return new Map(store.processingState.published().map((item) => [item.input.seq, item]))
 }
 
 function isNumber(value: number | null): value is number {

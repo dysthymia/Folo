@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import type { DatabaseSync } from "node:sqlite"
 
 import type { PresentationPolicy } from "@follow/information-core"
@@ -7,11 +7,13 @@ import { compileInstructions, matchConditions } from "@follow/information-core"
 
 import type { AutomationStore, ProcessingInput } from "./automation-store"
 import { contentIdentity } from "./content-identity"
+import type { ContentRoundupStore } from "./content-roundups"
 import type { ContentStoryPublicationStore } from "./content-story-publications"
 import type { Source, SourceEntry } from "./folo"
 import type {
   GeneratedFeedQuery,
   GeneratedFeedScope,
+  GeneratedReaderIdentity,
   GeneratedReaderItem,
   GeneratedReaderProjection,
 } from "./generated-feeds"
@@ -21,6 +23,11 @@ import {
   GeneratedFeedStore,
   matchesGeneratedItem,
 } from "./generated-feeds"
+import {
+  generatedMemberFacts,
+  generatedSourceCounts,
+  installGeneratedReadingInventory,
+} from "./generated-reading-inventory"
 import { readRevision } from "./processing-cache-revision"
 import { processingRuleInput } from "./processing-context"
 import type { ProcessingDecision, PublishedDecision } from "./processing-decision"
@@ -42,13 +49,39 @@ import type {
   StoryStore,
 } from "./story-store"
 
+type ReadingPublishedEntry = {
+  input: ReadingInput
+  decisionId: string
+  decision: Pick<
+    ProcessingDecision,
+    "status" | "title" | "summary" | "reason" | "labels" | "policy"
+  >
+}
+
+type ReadingInput = Omit<ProcessingInput, "body"> & {
+  body: Pick<
+    SourceEntry,
+    | "id"
+    | "sourceKey"
+    | "title"
+    | "url"
+    | "publishedAt"
+    | "updatedAt"
+    | "read"
+    | "collected"
+    | "feedId"
+    | "feedKind"
+  >
+}
+
+// 角色关联只需点读和遍历能力，不要求完整决定同时驻留在 Map 中。
+type PublishedDecisionLookup = Pick<ReadonlyMap<number, PublishedDecision>, "get">
+
 export type ReadingView =
   "smart" | "standalone" | "all" | "hidden" | "pending" | "skipped" | "failed" | "stories"
 
 // 数据变化后由独立进程重建角色投影；读取最多落后库一分钟，与时间线轮询同量级。
 const ROLE_REFRESH_INTERVAL_MS = 60_000
-// 生成源角标只是一组计数，允许一分钟的滞后以避开全量投影。
-const GENERATED_STATS_TTL_MS = 60_000
 export type ReadingSnapshotAudit = {
   cutoffAt: string
   maxSeq: number
@@ -285,6 +318,8 @@ function isUuid(value: string): boolean {
 
 // 阅读快照只保存不可变指针和展示顺序，正文与决定仍从已验证的当前版本读取。
 export class ProcessingReadingStore {
+  // 每个范围只留版本和摘要；大列表由发布库存持有，避免跟着滚动历史重复常驻。
+  private readonly publicationVersions = new Map<string, { inputs: string; version: string }>()
   private readonly generated: GeneratedFeedStore
   // 角色投影按指纹持久化：读取只解析已保存结果，重建交给独立进程完成。
   private roleProjection?: {
@@ -293,10 +328,21 @@ export class ProcessingReadingStore {
   }
   // 同一进程内限制刷新频率，避免每次轮询都拉起重建进程。
   private roleRefreshStartedAt = 0
+  private statsCache?: {
+    version: string
+    result: ReturnType<ProcessingReadingStore["rebuildGeneratedStats"]>
+  }
   // 同一数据库版本的多页轮询共享投影；限制范围数量，避免长期保留历史分类结果。
   private generatedProjections?: {
     version: string
-    pages: Map<string, GeneratedReaderProjection>
+    pages: Map<
+      string,
+      {
+        legacy: GeneratedReaderProjection
+        publicationVersion: string
+        result: GeneratedReaderProjection
+      }
+    >
   }
   constructor(
     private readonly db: DatabaseSync,
@@ -311,12 +357,17 @@ export class ProcessingReadingStore {
     > | null,
     private readonly contextStore?: Pick<Store, "sourceSync" | "sources" | "subscriptionTags">,
     private readonly publications?: ContentStoryPublicationStore,
+    private readonly roundups?: ContentRoundupStore,
   ) {
     db.exec(`
       CREATE INDEX IF NOT EXISTS processing_dedupe_decisions_keep_seq
         ON processing_dedupe_decisions(keep_input_seq,config_fingerprint);
       CREATE INDEX IF NOT EXISTS processing_dedupe_decisions_hide_seq
         ON processing_dedupe_decisions(hide_input_seq,config_fingerprint);
+      -- 只索引可能折叠的去重关系，按当前规则和待折叠来源查明两端。
+      CREATE INDEX IF NOT EXISTS processing_dedupe_reader_candidates
+        ON processing_dedupe_decisions(config_fingerprint,hide_source_key,confidence)
+        WHERE duplicate=1 AND evaluation_status='decided';
       CREATE TABLE IF NOT EXISTS processing_reading_snapshots (
         id TEXT PRIMARY KEY,
         owner_id TEXT NOT NULL,
@@ -355,11 +406,6 @@ export class ProcessingReadingStore {
       CREATE TABLE IF NOT EXISTS official_collection_sync (
         owner_id TEXT PRIMARY KEY, synced_at TEXT NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS processing_generated_stats (
-        owner_id TEXT PRIMARY KEY,
-        body TEXT NOT NULL,
-        built_at TEXT NOT NULL
-      );
       CREATE TABLE IF NOT EXISTS processing_role_revision (
         id INTEGER PRIMARY KEY CHECK(id=1),
         revision INTEGER NOT NULL
@@ -386,6 +432,7 @@ export class ProcessingReadingStore {
              UPDATE processing_role_revision SET revision=revision+1 WHERE id=1;
            END;`,
         )
+    installGeneratedReadingInventory(db)
     this.generated = new GeneratedFeedStore(
       db,
       ownerId,
@@ -393,6 +440,7 @@ export class ProcessingReadingStore {
       (query) => this.generatedProjection(query),
       (item) => this.generatedLiveState(item),
       publications,
+      roundups,
     )
     // 早期快照表没有 pending 占位状态；迁移只追加列，不修改已固定成员。
     const columns = new Set(
@@ -410,15 +458,35 @@ export class ProcessingReadingStore {
     return { feeds: [generatedEventsFeed] }
   }
 
-  // 新发布投影只读轻量索引；原文覆盖依据成功修订，不能按同标签直接隐藏。
-  contentStoryPublications(query: GeneratedFeedScope) {
+  contentStoryPublicationUpdates(query: GeneratedFeedScope, knownVersion: string) {
+    const scope = JSON.stringify([this.requireOwner(), query])
+    const inputs = JSON.stringify([this.publications?.version(), this.roundups?.version()])
+    const cached = this.db.isTransaction ? undefined : this.publicationVersions.get(scope)
+    if (cached?.inputs === inputs && cached.version === knownVersion)
+      return { version: knownVersion, unchanged: true as const }
+
+    const result = this.contentStoryPublications(query)
+    // 其他范围的发布也可能改变底层版本；当前范围实际内容一致时仍返回小响应。
+    const version = createHash("sha256").update(scope).update(JSON.stringify(result)).digest("hex")
+    if (!this.db.isTransaction) {
+      this.publicationVersions.delete(scope)
+      this.publicationVersions.set(scope, { inputs, version })
+      if (this.publicationVersions.size > 16)
+        this.publicationVersions.delete(this.publicationVersions.keys().next().value!)
+    }
+    return version === knownVersion ? { version, unchanged: true as const } : { ...result, version }
+  }
+
+  // 两种发布共用列表范围。综述折叠已覆盖的原文，汇总折叠逐篇列出的成员。
+  contentStoryPublications(query: GeneratedFeedScope, includeCoverage = true) {
     this.requireOwner()
     const sources = new Map(
       this.contextStore?.sources().map((source) => [source.key, source]) ?? [],
     )
+    const requested = query.sourceKeys && new Set(query.sourceKeys)
     const scoped = (key: string) => {
       const source = sources.get(key)
-      if (query.sourceKeys && !query.sourceKeys.includes(key)) return false
+      if (requested && !requested.has(key)) return false
       if (
         query.category &&
         (!source ||
@@ -433,11 +501,19 @@ export class ProcessingReadingStore {
         source?.view !== query.view
       )
         return false
-      return this.sourceAvailable(key)
+      // 同一份活动订阅清单覆盖全部成员，较大汇总无需逐篇再查询来源表。
+      return this.contextStore ? sources.has(key) : this.sourceAvailable(key)
     }
-    const available = (this.publications?.publishedItems() ?? []).filter((item) =>
-      item.sourceKeys.some(scoped),
+    const available = [
+      ...(this.publications?.publishedItems() ?? []),
+      ...(this.roundups?.publishedItems() ?? []),
+    ].filter((item) => item.sourceKeys.some(scoped))
+    const items = available.filter(
+      (item) =>
+        matchesGeneratedItem(item, query) && (query.mode !== "collections" || item.collected),
     )
+    // 统计与常规分页只取卡片，原生时间线才需要每个成员的关联。
+    if (!includeCoverage) return { items, coverage: [] }
     // 私人读态过滤不能让读过综述的原文重新挤满未读列表。
     const coveredStories = new Set(
       available
@@ -447,70 +523,51 @@ export class ProcessingReadingStore {
         .map((item) => item.storyId),
     )
     return {
-      items: available.filter(
-        (item) =>
-          matchesGeneratedItem(item, query) && (query.mode !== "collections" || item.collected),
-      ),
-      coverage: (this.publications?.coverage() ?? []).filter(
-        (item) => coveredStories.has(item.storyId) && scoped(item.sourceKey),
-      ),
+      items,
+      coverage: [
+        ...(this.publications?.coverage() ?? []),
+        ...(this.roundups?.coverage() ?? []),
+      ].filter((item) => coveredStories.has(item.storyId) && scoped(item.sourceKey)),
     }
   }
 
-  // 私人生成源统计直接读取当前安全投影，不创建阅读快照或把虚拟来源交给官方 API。
   generatedStats() {
-    const owner = this.requireOwner()
-    // 投影构建要扫描全部事件与发布、读态，不能挂在每次角标刷新上；按 TTL 复用上次结果。
-    if (!process.env.VITEST) {
-      const row = this.db
-        .prepare("SELECT body,built_at FROM processing_generated_stats WHERE owner_id=?")
-        .get(owner) as { body: string; built_at: string } | undefined
-      if (row) {
-        if (Date.now() - Date.parse(String(row.built_at)) >= GENERATED_STATS_TTL_MS)
-          this.scheduleProjectionRefresh()
-        return this.withContentStoryStats(JSON.parse(String(row.body)))
-      }
-    }
-    return this.rebuildGeneratedStats()
+    // 读态、订阅、规则以及汇总的时间窗口均参与版本判断。静止页面无需定时启动全库角色重建进程。
+    const version = JSON.stringify([
+      readRevision(this.db, this.requireOwner()),
+      this.publications?.version(),
+      this.roundups?.version(),
+    ])
+    if (!this.db.isTransaction && this.statsCache?.version === version)
+      return this.statsCache.result
+    const result = this.rebuildGeneratedStats()
+    if (!this.db.isTransaction) this.statsCache = { version, result }
+    return result
   }
 
-  /** 重建生成源角标统计；由 CLI 与首次读取调用。 */
   rebuildGeneratedStats() {
     const owner = this.requireOwner()
-    const projection = this.computeGeneratedProjection({
-      mode: "stories",
-      unreadOnly: false,
-      collectedOnly: false,
-    })
-    const stats = {
-      feedId: GENERATED_EVENTS_FEED_ID,
-      total: projection.items.length,
-      unread: projection.items.filter((item) => !item.read).length,
-      collected: projection.items.filter((item) => item.collected).length,
+    const scope = { mode: "stories", unreadOnly: false, collectedOnly: false } as const
+    const { sourceKeys, invalid } = this.generatedInventory(scope)
+    if (invalid) throw new Error("entry_result_projection_not_ready")
+    // 角标只统计可见的综述与汇总，无需构造原文排序、去重关系和折叠计数。
+    const links = this.generatedStoryLinks(sourceKeys)
+    const decisions = this.publishedLookup(
+      links.flatMap(({ revision }) => revision.members.map((member) => member.inputSeq)),
+    )
+    const stats = { feedId: GENERATED_EVENTS_FEED_ID, total: 0, unread: 0, collected: 0 }
+    for (const { story, revision } of links) {
+      if (!this.revisionAvailable(revision, decisions)) continue
+      stats.total++
+      if (this.stories.readStatus(story.id, owner).unread) stats.unread++
+      if (this.stories.isCollected(story.id, owner)) stats.collected++
     }
-    this.db
-      .prepare("INSERT OR REPLACE INTO processing_generated_stats VALUES(?,?,?)")
-      .run(owner, JSON.stringify(stats), new Date().toISOString())
-    return this.withContentStoryStats(stats)
-  }
-
-  private withContentStoryStats(stats: {
-    feedId: string
-    total: number
-    unread: number
-    collected: number
-  }) {
-    const items = this.contentStoryPublications({
-      mode: "stories",
-      unreadOnly: false,
-      collectedOnly: false,
-    }).items
-    return {
-      ...stats,
-      total: stats.total + items.length,
-      unread: stats.unread + items.filter((item) => !item.read).length,
-      collected: stats.collected + items.filter((item) => item.collected).length,
+    for (const item of this.contentStoryPublications(scope, false).items) {
+      stats.total++
+      if (!item.read) stats.unread++
+      if (item.collected) stats.collected++
     }
+    return stats
   }
 
   generatedPage(query: GeneratedFeedQuery) {
@@ -652,8 +709,20 @@ export class ProcessingReadingStore {
   }
 
   // 快照资格只受显式纠错或来源撤回影响；后台模型新决定不能改变已经固定的行。
-  private generatedLiveState(item: GeneratedReaderItem) {
+  private generatedLiveState(item: GeneratedReaderIdentity) {
     if (item.kind === "story") {
+      if (item.storyId.startsWith("ctr_")) {
+        // 汇总显示当前成员。规则收窄或成员变化后，旧游标不能继续返回先前的标题和简介。
+        const state = this.roundups?.readerState(item.storyId)
+        return {
+          allowed:
+            state?.revision === item.revision &&
+            item.sourceKeys.some((key) => this.sourceAvailable(key)),
+          restored: false,
+          read: state?.read ?? false,
+          collected: state?.collected ?? false,
+        }
+      }
       if (item.storyId.startsWith("cts_")) {
         // 冻结列表也须尊重当前规则；历史正文可直链读取，但范围外不能继续占列表。
         const digest = this.publications?.isPublishedAllowed(item.storyId, item.revision)
@@ -681,10 +750,12 @@ export class ProcessingReadingStore {
     }
     // 用户明确收藏的官方原文保持可见；AI 隐藏、待补和折叠不会撤销收藏意图。
     const collection = this.db
-      .prepare("SELECT body FROM official_collection_entries WHERE owner_id=? AND item_id=?")
+      .prepare(
+        "SELECT json_extract(body,'$.read') AS read FROM official_collection_entries WHERE owner_id=? AND item_id=?",
+      )
       .get(this.requireOwner(), item.id)
     if (item.officialCollection) {
-      const state = collection ? (JSON.parse(String(collection.body)) as SourceEntry) : null
+      const state = collection ? { read: collection.read === 1 } : null
       return {
         allowed: Boolean(state),
         restored: false,
@@ -696,10 +767,12 @@ export class ProcessingReadingStore {
       .prepare("SELECT mode FROM processing_source_item_overrides WHERE source_key=? AND item_id=?")
       .get(item.sourceKey, item.id)
     const entry = this.db
-      .prepare("SELECT body FROM entries WHERE source_key=? AND id=?")
+      .prepare(
+        "SELECT json_extract(body,'$.read') AS read,json_extract(body,'$.collected') AS collected FROM entries WHERE source_key=? AND id=?",
+      )
       .get(item.sourceKey, item.id)
     const state = entry
-      ? (JSON.parse(String(entry.body)) as { read?: boolean | null; collected?: boolean | null })
+      ? { read: entry.read === 1, collected: entry.collected === 1 }
       : { read: item.read, collected: item.collected }
     return {
       allowed:
@@ -731,20 +804,19 @@ export class ProcessingReadingStore {
   private generatedProjection(query: GeneratedFeedScope): GeneratedReaderProjection {
     const version = readRevision(this.db, this.requireOwner())
     const key = JSON.stringify(query)
-    const cached = this.generatedProjections
-    let legacy =
-      !this.db.isTransaction && cached?.version === version ? cached.pages.get(key) : undefined
-    if (!legacy) {
-      legacy = this.computeGeneratedProjection(query)
-      // 只缓存旧引擎投影；新综述按自己的修订轻量合并，付费后台更新不会重扫旧库。
-      if (!this.db.isTransaction) {
-        const pages = cached?.version === version ? cached.pages : new Map()
-        if (pages.size >= 8) pages.delete(pages.keys().next().value!)
-        pages.set(key, legacy)
-        this.generatedProjections = { version, pages }
-      }
-    }
-    const published = this.contentStoryPublications(query).items
+    const pages =
+      !this.db.isTransaction && this.generatedProjections?.version === version
+        ? this.generatedProjections.pages
+        : undefined
+    const cached = pages?.get(key)
+    // 列表及发布版本均相同时沿用排序结果；仅新汇总变化时复用旧综述和来源统计。
+    const publicationVersion = JSON.stringify([
+      this.publications?.version(),
+      this.roundups?.version(),
+    ])
+    if (cached?.publicationVersion === publicationVersion) return cached.result
+    const legacy = cached?.legacy ?? this.computeGeneratedProjection(query)
+    const published = this.contentStoryPublications(query, false).items
     // 冻结前排序两个完整库存；同一时间使用稳定的 ID 正序，不随时间方向翻转。
     const timeDirection = query.sortOrder === "asc" ? 1 : -1
     const timestamp = (item: GeneratedReaderItem) =>
@@ -757,70 +829,78 @@ export class ProcessingReadingStore {
       reservoir: [...(legacy.reservoir ?? legacy.items), ...published].sort(compare),
     }
 
+    if (!this.db.isTransaction) {
+      const next = pages ?? new Map()
+      if (!next.has(key) && next.size >= 8) next.delete(next.keys().next().value!)
+      next.set(key, { legacy, publicationVersion, result: projection })
+      this.generatedProjections = { version, pages: next }
+    }
     return projection
+  }
+
+  // 混合列表需要返回原文，只为当前来源已发布的候选取展示字段；待处理和失败数直接读来源计数。
+  private smartInventory(query: GeneratedFeedScope) {
+    const { sourceKeys, counts, invalid } = this.generatedInventory(query)
+    const keys = JSON.stringify([...sourceKeys])
+    const seqs = this.db
+      .prepare(
+        `SELECT seq FROM processing_inputs INDEXED BY processing_input_queue
+        WHERE current=1 AND status='succeeded' AND source_key IN (SELECT value FROM json_each(?))`,
+      )
+      .all(keys)
+      .map((row) => Number(row.seq))
+    const inputs = this.readingInputs(undefined, undefined, seqs)
+    const presentation = new Map(
+      this.processingState.presentationRows(seqs).map((row) => [row.seq, row]),
+    )
+    const overrides = new Map(
+      this.processingState.overrides(seqs).map((row) => [row.inputSeq, row]),
+    )
+    if (invalid) {
+      // 旧状态摘要还未重建时，混合页仍按原决定展示；未发布原文只有人工隐藏会计入。
+      const unpublished = this.db
+        .prepare(
+          `SELECT COUNT(*) AS hidden FROM processing_source_item_overrides o
+          CROSS JOIN processing_inputs i INDEXED BY processing_input_identity
+          ON i.source_key=o.source_key AND i.item_id=o.item_id AND i.current=1
+          WHERE o.mode='hide' AND i.status<>'succeeded' AND o.source_key IN (SELECT value FROM json_each(?))`,
+        )
+        .get(keys)
+      counts.hidden =
+        Number(unpublished?.hidden ?? 0) +
+        seqs.filter((seq) => this.entryHidden(overrides.get(seq), presentation.get(seq)?.decision))
+          .length
+      counts.needsContext = [...presentation.values()].filter(
+        (row) => row.decision.status === "needs_context",
+      ).length
+    }
+    const links = this.generatedStoryLinks(sourceKeys)
+    const dedupeSeqs = this.generatedDedupeSeqs(query, sourceKeys)
+    const allDecisions = this.publishedLookup([
+      ...new Set([
+        ...links.flatMap((link) => link.revision.members.map((member) => member.inputSeq)),
+        ...dedupeSeqs,
+      ]),
+    ])
+    const stories = links.filter(({ revision }) => this.revisionAvailable(revision, allDecisions))
+    const merges = dedupeSeqs.length
+      ? this.currentDedupeMerges(this.automation.inputs(dedupeSeqs), allDecisions)
+      : []
+    return { sourceKeys, counts, inputs, allDecisions, presentation, overrides, stories, merges }
   }
 
   private computeGeneratedProjection(
     query: GeneratedFeedScope,
-    inventory?: {
-      sourceByKey: Map<string, Source>
-      inputs: ProcessingInput[]
-      allDecisions: Map<number, PublishedDecision>
-      overrides: Map<number, ReturnType<ProcessingStateStore["overrides"]>[number]>
-    },
+    inventory?: ReturnType<ProcessingReadingStore["smartInventory"]>,
   ): GeneratedReaderProjection {
-    // 综述和收藏只需要其成员正文，不能为了最后被丢弃的原文行扫描整个材料库。
     if (query.mode !== "smart") return this.computeGeneratedMetadataProjection(query)
     const ownerId = this.requireOwner()
-    // 空态库存只改变阅读筛选，复用当前请求的原文和决定，避免递归重扫同一批数据。
-    const sourceByKey =
-      inventory?.sourceByKey ??
-      new Map(
-        this.db
-          .prepare("SELECT body FROM sources WHERE active=1")
-          .all()
-          .map((row) => {
-            const source = JSON.parse(String(row.body)) as Source
-            return [source.key, source] as const
-          }),
-      )
-    const sourceAvailability = new Map<string, boolean>()
-    const scoped = (sourceKey: string) => {
-      if (sourceKey.startsWith("generated:")) return false
-      if (query.sourceKeys && !query.sourceKeys.includes(sourceKey)) return false
-      if (query.category) {
-        const source = sourceByKey.get(sourceKey)
-        if (
-          !source ||
-          (query.category.view !== "all" && source.view !== query.category.view) ||
-          source.category !== query.category.name
-        )
-          return false
-      }
-      // 固定来源和分类已明确指定范围；仅普通视图从服务端已同步清单动态解析。
-      if (!query.sourceKeys && !query.category && typeof query.view === "number") {
-        const source = sourceByKey.get(sourceKey)
-        if (!source || source.view !== query.view) return false
-      }
-      if (!sourceAvailability.has(sourceKey))
-        sourceAvailability.set(sourceKey, this.sourceAvailable(sourceKey))
-      return sourceAvailability.get(sourceKey)!
-    }
-    const inputs =
-      inventory?.inputs ??
-      this.automation.inputs().filter((input) => input.current && scoped(input.sourceKey))
-    const allDecisions =
-      inventory?.allDecisions ??
-      new Map(this.processingState.published().map((item) => [item.input.seq, item]))
-    const overrides =
-      inventory?.overrides ??
-      new Map(this.processingState.overrides().map((item) => [item.inputSeq, item]))
-    const scopedSeqs = new Set(inputs.map((input) => input.seq))
+    inventory ??= this.smartInventory(query)
+    const { sourceKeys, inputs, allDecisions, presentation, overrides, stories, merges } = inventory
     const storyIdsBySeq = new Map<number, string[]>()
     const storyItems: GeneratedReaderItem[] = []
     const storyMembers = new Map<string, number[]>()
-    for (const { story, revision } of this.currentStories(allDecisions)) {
-      if (!revision.members.some((member) => scopedSeqs.has(member.inputSeq))) continue
+    for (const { story, revision } of stories) {
       const members = revision.members.flatMap((member) => {
         const published = allDecisions.get(member.inputSeq)
         return published ? [published] : []
@@ -842,7 +922,7 @@ export class ProcessingReadingStore {
       }
     }
     const ready = inputs.flatMap((input): GeneratedReaderItem[] => {
-      const result = allDecisions.get(input.seq)
+      const result = presentation.get(input.seq)
       if (!result || result.decision.status === "needs_context") return []
       const latestEntry = this.db
         .prepare("SELECT body FROM entries WHERE source_key=? AND id=?")
@@ -878,7 +958,7 @@ export class ProcessingReadingStore {
       (item) =>
         item.kind === "entry" &&
         item.inputSeq !== null &&
-        !this.entryHidden(overrides.get(item.inputSeq), allDecisions.get(item.inputSeq)?.decision),
+        !this.entryHidden(overrides.get(item.inputSeq), presentation.get(item.inputSeq)?.decision),
     )
     // 单一来源页保留原文与关联；全部和分类只在当前投影已包含 Story 时折叠其成员。
     const preserveSourceEntries = query.sourceKeys?.length === 1 && !query.category
@@ -889,7 +969,7 @@ export class ProcessingReadingStore {
         item.inputSeq !== null &&
         (!represented.has(item.inputSeq) ||
           overrides.get(item.inputSeq)?.mode === "restore" ||
-          allDecisions.get(item.inputSeq)?.decision.policy.standalone === "always"),
+          presentation.get(item.inputSeq)?.decision.policy.standalone === "always"),
     )
     // 普通保留项必须已经可见；已读参考无需单篇发布，但仍须位于当前来源与分类范围。
     if (!preserveSourceEntries) {
@@ -898,13 +978,13 @@ export class ProcessingReadingStore {
       )
       const merged = new Set(
         // 本次投影已核验全部决定，去重沿用同一批数据，避免重复读取原文和发布指针。
-        this.currentDedupeMerges(undefined, allDecisions)
+        merges
           .filter(
             (merge) =>
               (visibleSeqs.has(merge.keep.seq) ||
                 // 保留方已由当前综述覆盖时，重复报道仍应沿用已有去重结果。
                 represented.has(merge.keep.seq) ||
-                (merge.keepReference && scopedSeqs.has(merge.keep.seq))) &&
+                (merge.keepReference && sourceKeys.has(merge.keep.sourceKey))) &&
               visibleSeqs.has(merge.hide.seq),
           )
           .map((merge) => merge.hide.seq),
@@ -915,7 +995,7 @@ export class ProcessingReadingStore {
           item.inputSeq === null ||
           !merged.has(item.inputSeq) ||
           overrides.get(item.inputSeq)?.mode === "restore" ||
-          allDecisions.get(item.inputSeq)?.decision.policy.standalone === "always",
+          presentation.get(item.inputSeq)?.decision.policy.standalone === "always",
       )
     }
     const compare = (left: GeneratedReaderItem, right: GeneratedReaderItem) =>
@@ -941,21 +1021,12 @@ export class ProcessingReadingStore {
               since: undefined,
               until: undefined,
             },
-            { sourceByKey, inputs, allDecisions, overrides },
+            inventory,
           ).counts
         : null
     const counts = inventoryCounts ?? {
-      inputs: inputs.length,
-      uncovered: inputs.filter((input) => input.releaseVersion === null).length,
-      hidden: inputs.filter((input) =>
-        this.entryHidden(overrides.get(input.seq), allDecisions.get(input.seq)?.decision),
-      ).length,
+      ...inventory.counts,
       folded: preserveSourceEntries ? 0 : visible.length - entries.length,
-      pending: inputs.filter((input) => ["pending", "running"].includes(input.status)).length,
-      failed: inputs.filter((input) => input.status === "failed").length,
-      needsContext: inputs.filter(
-        (input) => allDecisions.get(input.seq)?.decision.status === "needs_context",
-      ).length,
     }
     return {
       items: [...storyItems, ...entries].sort(compare),
@@ -996,9 +1067,8 @@ export class ProcessingReadingStore {
     }
   }
 
-  // 原文库存只读轻量发布投影；仅综述和已有去重关系涉及的材料按序号读取正文。
-  private computeGeneratedMetadataProjection(query: GeneratedFeedScope): GeneratedReaderProjection {
-    const ownerId = this.requireOwner()
+  // 空态统计按来源增量维护，普通列表刷新只需合并当前范围的计数。
+  private generatedInventory(query: GeneratedFeedScope) {
     const sourceByKey = new Map(
       this.db
         .prepare("SELECT body FROM sources WHERE active=1")
@@ -1008,107 +1078,102 @@ export class ProcessingReadingStore {
           return [source.key, source] as const
         }),
     )
-    const availability = new Map<string, boolean>()
-    const scoped = (sourceKey: string) => {
-      if (sourceKey.startsWith("generated:")) return false
-      if (query.sourceKeys && !query.sourceKeys.includes(sourceKey)) return false
-      const source = sourceByKey.get(sourceKey)
+    // 普通订阅来自已同步的清单，X 搜索须属于当前账号；按订阅范围点读统计表。
+    const savedSearches = new Set(
+      this.db
+        .prepare("SELECT id FROM x_saved_queries WHERE owner_id=?")
+        .all(this.requireOwner())
+        .map((row) => `x/search/${row.id}`),
+    )
+    const candidates = new Set(query.sourceKeys ?? [...sourceByKey.keys(), ...savedSearches])
+    const scopedKeys = [...candidates].filter((key) => {
+      const source = sourceByKey.get(key)
       if (
-        query.category &&
-        (!source ||
-          (query.category.view !== "all" && source.view !== query.category.view) ||
-          source.category !== query.category.name)
+        key.startsWith("generated:") ||
+        (key.startsWith("x/search/") ? !savedSearches.has(key) : !source)
       )
         return false
-      if (
-        !query.sourceKeys &&
-        !query.category &&
-        typeof query.view === "number" &&
-        (!source || source.view !== query.view)
-      )
-        return false
-      if (!availability.has(sourceKey)) availability.set(sourceKey, this.sourceAvailable(sourceKey))
-      return availability.get(sourceKey)!
-    }
-    const overrides = new Map(this.processingState.overrides().map((item) => [item.inputSeq, item]))
-    const inputs = this.db
-      .prepare(
-        `
-      SELECT inputs.seq,inputs.source_key,inputs.item_id,inputs.status,inputs.release_version,
-        decisions.id AS valid_decision_id,status.body AS summary
-      FROM processing_inputs inputs
-      LEFT JOIN entry_decisions decisions ON inputs.status='succeeded'
-        AND decisions.id=inputs.decision_id AND decisions.generation=inputs.generation
-        AND decisions.release_version=inputs.release_version
-      LEFT JOIN entry_decision_status status ON status.decision_id=decisions.id AND status.input_seq=inputs.seq
-        AND status.generation=inputs.generation AND status.release_version=inputs.release_version
-      WHERE inputs.current=1 ORDER BY inputs.seq
-    `,
-      )
-      .all()
-      .flatMap((row) => {
-        const sourceKey = String(row.source_key)
-        if (!scoped(sourceKey)) return []
-        const summary = row.summary
-          ? (JSON.parse(String(row.summary)) as {
-              status: ProcessingDecision["status"]
-              resultIndex?: {
-                version: number
-                supportedSchema: boolean
-                policy: PresentationPolicy
-              }
-            })
-          : null
-        // 与时间线结果索引一样，旧投影须显式重建，不能回退到全量解析正文。
-        if (
-          row.valid_decision_id !== null &&
-          (summary?.resultIndex?.version !== 1 ||
-            (summary.resultIndex.supportedSchema && !summary.resultIndex.policy))
+      if (query.category)
+        return (
+          !!source &&
+          source.category === query.category.name &&
+          (query.category.view === "all" || source.view === query.category.view)
         )
-          throw new Error("entry_result_projection_not_ready")
-        return [
-          {
-            seq: Number(row.seq),
-            itemId: String(row.item_id),
-            status: String(row.status),
-            releaseVersion: row.release_version,
-            decision:
-              row.valid_decision_id !== null && summary?.resultIndex?.supportedSchema
-                ? { status: summary.status, policy: summary.resultIndex.policy }
-                : undefined,
-          },
-        ]
-      })
-    const scopedSeqs = new Set(inputs.map((input) => input.seq))
-    // resolveLink 仍负责成员撤回、排除、正文版本和发布代际失效，保留原来的安全边界。
-    const linkedStories = this.stories.list().flatMap((story) => {
-      const link = this.stories.resolveLink(story.id)
-      return link.kind === "current" &&
-        link.revision.members.some((member) => scopedSeqs.has(member.inputSeq))
-        ? [link]
-        : []
+      return !!query.sourceKeys || typeof query.view !== "number" || source?.view === query.view
     })
-    const preserveSourceEntries = query.sourceKeys?.length === 1 && !query.category
-    const latest = this.automation.releases()[0]
-    const fingerprints =
-      preserveSourceEntries || !latest
-        ? []
-        : activeDedupeActions(this.automation.release(latest.version)).map(
-            (action) => action.fingerprint,
-          )
-    const dedupeSeqs = fingerprints.length
-      ? this.db
-          .prepare(
-            `
-      SELECT keep_input_seq,hide_input_seq FROM processing_dedupe_decisions
-      WHERE config_fingerprint IN (SELECT value FROM json_each(?))
-    `,
-          )
-          .all(JSON.stringify(fingerprints))
-          .flatMap((row) =>
-            [Number(row.keep_input_seq), Number(row.hide_input_seq)].filter((seq) => seq > 0),
-          )
-      : []
+    const sourceKeys = new Set<string>()
+    const counts = {
+      inputs: 0,
+      uncovered: 0,
+      hidden: 0,
+      folded: 0,
+      pending: 0,
+      failed: 0,
+      needsContext: 0,
+    }
+    let invalid = 0
+    for (const row of generatedSourceCounts(this.db, scopedKeys)) {
+      sourceKeys.add(row.sourceKey)
+      counts.inputs += row.inputs
+      counts.uncovered += row.uncovered
+      counts.hidden += row.hidden
+      counts.pending += row.pending
+      counts.failed += row.failed
+      counts.needsContext += row.needsContext
+      invalid += row.invalid
+    }
+    return { sourceByKey, sourceKeys, counts, invalid }
+  }
+
+  // 只有当前范围内、可能被折叠的原文才需要核对已有去重结果及其代表；反例、过期规则不取正文。
+  private generatedDedupeSeqs(query: GeneratedFeedScope, sourceKeys: ReadonlySet<string>) {
+    if (!sourceKeys.size || (query.sourceKeys?.length === 1 && !query.category)) return []
+    const fingerprints = activeDedupeActions(this.automation.effective().config).map(
+      (action) => action.fingerprint,
+    )
+    if (!fingerprints.length) return []
+    const rows = this.db
+      .prepare(
+        `SELECT keep_input_seq, hide_input_seq FROM processing_dedupe_decisions
+        WHERE config_fingerprint IN (SELECT value FROM json_each(?))
+          AND hide_source_key IN (SELECT value FROM json_each(?))
+          AND duplicate=1 AND evaluation_status='decided' AND confidence>=?
+          AND keep_item_id<>hide_item_id AND keep_input_seq>0 AND hide_input_seq>0`,
+      )
+      .all(
+        JSON.stringify(fingerprints),
+        JSON.stringify([...sourceKeys]),
+        SEMANTIC_DUPLICATE_CONFIDENCE_THRESHOLD,
+      )
+    return [
+      ...new Set(rows.flatMap((row) => [Number(row.keep_input_seq), Number(row.hide_input_seq)])),
+    ]
+  }
+
+  // 从已发布综述的成员索引出发；范围外的综述和无关原文都无需加载。
+  private generatedStoryLinks(sourceKeys: ReadonlySet<string>) {
+    if (!sourceKeys.size) return []
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT m.story_id,s.updated_at FROM story_current_member_index m
+        CROSS JOIN processing_inputs i ON i.seq=m.input_seq
+        JOIN stories s ON s.id=m.story_id AND s.status='active'
+        WHERE i.current=1 AND i.source_key IN (SELECT value FROM json_each(?))
+        ORDER BY s.updated_at DESC,m.story_id`,
+      )
+      .all(JSON.stringify([...sourceKeys]))
+    return rows.flatMap((row) => {
+      const link = this.stories.resolveLink(String(row.story_id))
+      return link.kind === "current" ? [link] : []
+    })
+  }
+
+  private computeGeneratedMetadataProjection(query: GeneratedFeedScope): GeneratedReaderProjection {
+    const ownerId = this.requireOwner()
+    const { sourceByKey, sourceKeys, counts, invalid } = this.generatedInventory(query)
+    if (invalid) throw new Error("entry_result_projection_not_ready")
+    const linkedStories = this.generatedStoryLinks(sourceKeys)
+    const dedupeSeqs = this.generatedDedupeSeqs(query, sourceKeys)
     const memberSeqs = linkedStories.flatMap(({ revision }) =>
       revision.members.map((member) => member.inputSeq),
     )
@@ -1129,18 +1194,24 @@ export class ProcessingReadingStore {
                     sourceByKey.get(entry.sourceKey)?.category === query.category.name)),
             )
         : []
-    // 同一原帖可能存在多个来源上下文，保留既有按最早current序号关联决定的口径。
-    const inputByItemId = new Map<string, (typeof inputs)[number]>()
-    for (const input of inputs)
-      if (!inputByItemId.has(input.itemId)) inputByItemId.set(input.itemId, input)
-    const collectionSeqs = collectionEntries.flatMap((entry) => {
-      const input = inputByItemId.get(entry.id)
-      return input ? [input.seq] : []
-    })
-    const detailSeqs = [...new Set([...memberSeqs, ...dedupeSeqs, ...collectionSeqs])]
-    const decisions = new Map(
-      this.processingState.published(detailSeqs).map((item) => [item.input.seq, item]),
-    )
+    // 同一原帖在不同来源可能有多个当前身份，仅点查本次收藏的 ID，保留范围内最早的一条。
+    const collectionSeqById = new Map<string, number>()
+    if (collectionEntries.length && sourceKeys.size) {
+      const rows = this.db
+        .prepare(
+          `SELECT item_id, MIN(seq) AS seq FROM processing_inputs INDEXED BY processing_input_item_scope
+          WHERE current=1 AND item_id IN (SELECT value FROM json_each(?))
+            AND source_key IN (SELECT value FROM json_each(?)) GROUP BY item_id`,
+        )
+        .all(
+          JSON.stringify(collectionEntries.map((entry) => entry.id)),
+          JSON.stringify([...sourceKeys]),
+        )
+      for (const row of rows) collectionSeqById.set(String(row.item_id), Number(row.seq))
+    }
+    const detailSeqs = [...new Set([...memberSeqs, ...dedupeSeqs, ...collectionSeqById.values()])]
+    // 收尾统计可涉及数千条去重关系，范围查询也不能一次常驻这些材料的完整分析。
+    const decisions = this.publishedLookup(detailSeqs)
     const storyItems: GeneratedReaderItem[] = []
     const storyIdsBySeq = new Map<number, string[]>()
     const represented = new Set<number>()
@@ -1155,42 +1226,28 @@ export class ProcessingReadingStore {
         ])
       if (matchesGeneratedItem(item, query)) storyItems.push(item)
       // 库存计数始终在搜索、读态、主题与时间过滤前计算，无需递归重建第二次投影。
-      if (!preserveSourceEntries)
+      if (query.sourceKeys?.length !== 1 || query.category)
         for (const member of members)
           if (storyRepresentsWholeEntry(member, revision)) represented.add(member.input.seq)
     }
-    const visible = inputs.filter(
-      (input) =>
-        input.decision &&
-        input.decision.status !== "needs_context" &&
-        !this.entryHidden(overrides.get(input.seq), input.decision),
-    )
-    const unfolded = visible.filter(
-      (input) =>
-        !represented.has(input.seq) ||
-        overrides.get(input.seq)?.mode === "restore" ||
-        input.decision?.policy.standalone === "always",
-    )
-    const visibleSeqs = new Set(unfolded.map((input) => input.seq))
-    const merged = new Set<number>()
+    // 折叠只可能发生在综述成员和已确认的去重关系中，其他原文不参与这一步。
+    const facts = generatedMemberFacts(this.db, [...new Set([...represented, ...dedupeSeqs])])
+    const scopedFact = (seq: number) => {
+      const fact = facts.get(seq)
+      return fact && sourceKeys.has(fact.sourceKey) ? fact : undefined
+    }
+    const folded = new Set([...represented].filter((seq) => scopedFact(seq)?.foldable))
     if (dedupeSeqs.length) {
-      const dedupeInputs = this.automation.inputs([...new Set(dedupeSeqs)])
-      for (const merge of this.currentDedupeMerges(dedupeInputs, decisions)) {
+      for (const merge of this.currentDedupeMerges(this.automation.inputs(dedupeSeqs), decisions)) {
+        const keep = scopedFact(merge.keep.seq)
         if (
-          (visibleSeqs.has(merge.keep.seq) ||
-            represented.has(merge.keep.seq) ||
-            (merge.keepReference && scopedSeqs.has(merge.keep.seq))) &&
-          visibleSeqs.has(merge.hide.seq)
+          scopedFact(merge.hide.seq)?.foldable &&
+          (represented.has(merge.keep.seq) || keep?.visible || (merge.keepReference && keep))
         )
-          merged.add(merge.hide.seq)
+          folded.add(merge.hide.seq)
       }
     }
-    const entries = unfolded.filter(
-      (input) =>
-        !merged.has(input.seq) ||
-        overrides.get(input.seq)?.mode === "restore" ||
-        input.decision?.policy.standalone === "always",
-    )
+    counts.folded = folded.size
     const compare = (left: GeneratedReaderItem, right: GeneratedReaderItem) =>
       Date.parse(right.publishedAt) - Date.parse(left.publishedAt) ||
       left.kind.localeCompare(right.kind) ||
@@ -1198,15 +1255,15 @@ export class ProcessingReadingStore {
       left.sourceKeys.join().localeCompare(right.sourceKeys.join())
     const originals = collectionEntries
       .map((entry) => {
-        const input = inputByItemId.get(entry.id)
-        const published = input ? decisions.get(input.seq) : null
+        const seq = collectionSeqById.get(entry.id)
+        const published = seq === undefined ? null : decisions.get(seq)
         return {
           ...this.generatedEntryItem(
             entry,
-            input?.seq ?? null,
+            seq ?? null,
             published?.decisionId ?? null,
             published?.decision,
-            input ? (storyIdsBySeq.get(input.seq) ?? []) : [],
+            seq === undefined ? [] : (storyIdsBySeq.get(seq) ?? []),
           ),
           officialCollection: true as const,
         }
@@ -1224,16 +1281,7 @@ export class ProcessingReadingStore {
     return {
       items,
       reservoir: items,
-      counts: {
-        inputs: inputs.length,
-        uncovered: inputs.filter((input) => input.releaseVersion === null).length,
-        hidden: inputs.filter((input) => this.entryHidden(overrides.get(input.seq), input.decision))
-          .length,
-        folded: preserveSourceEntries ? 0 : visible.length - entries.length,
-        pending: inputs.filter((input) => ["pending", "running"].includes(input.status)).length,
-        failed: inputs.filter((input) => input.status === "failed").length,
-        needsContext: inputs.filter((input) => input.decision?.status === "needs_context").length,
-      },
+      counts,
     }
   }
 
@@ -1251,16 +1299,17 @@ export class ProcessingReadingStore {
   refresh(): ReadingSnapshot {
     const ownerId = this.requireOwner()
     const inputsInScope = this.inputsInScope()
-    const inputSeqs = new Set(inputsInScope.map((input) => input.seq))
-    const published = this.processingState
-      .published()
-      .filter((item) => inputSeqs.has(item.input.seq))
-    const decisions = new Map(
-      published
-        .filter((published) => this.sourceAvailable(published.input.sourceKey))
-        .map((value) => [value.input.seq, value]),
+    const seqs = inputsInScope.map((input) => input.seq)
+    const publishedBySeq = this.publishedLookup(seqs)
+    const presentation = new Map(
+      this.processingState.presentationRows(seqs).map((item) => [item.seq, item]),
     )
-    const publishedBySeq = new Map(published.map((value) => [value.input.seq, value]))
+    const decisions: PublishedDecisionLookup = {
+      get: (seq) => {
+        const item = publishedBySeq.get(seq)
+        return item && this.sourceAvailable(item.input.sourceKey) ? item : undefined
+      },
+    }
     const overrides = new Map(
       this.processingState.overrides().map((override) => [override.inputSeq, override]),
     )
@@ -1273,9 +1322,9 @@ export class ProcessingReadingStore {
       ),
     )
     const representedContent = new Set(
-      published
-        .filter((item) => represented.has(item.input.seq))
-        .map((item) => contentIdentity(item.input.body)),
+      inputsInScope
+        .filter((input) => represented.has(input.seq))
+        .map((input) => contentIdentity(input.body)),
     )
     // 语义去重合成的条目在阅读页同样不单独占位，与时间线角色保持同一口径。
     const semanticallyMerged = new Set(this.currentDedupeMerges().map((merge) => merge.hide.seq))
@@ -1288,7 +1337,7 @@ export class ProcessingReadingStore {
     // 智能首页优先保留可读绑定，全部/隐藏视图仍保留每个上下文供核对规则。
     const inputs = [...inputsInScope].sort((left, right) => {
       const rank = (seq: number) => {
-        const item = publishedBySeq.get(seq)
+        const item = presentation.get(seq)
         if (overrides.get(seq)?.mode === "restore" || item?.decision.policy.standalone === "always")
           return 0
         return item && item.decision.status !== "hide" ? 1 : item ? 2 : 3
@@ -1296,7 +1345,7 @@ export class ProcessingReadingStore {
       return rank(left.seq) - rank(right.seq) || right.seq - left.seq
     })
     for (const input of inputs) {
-      const published = publishedBySeq.get(input.seq)
+      const published = presentation.get(input.seq)
       const override = overrides.get(input.seq)
       const hidden = this.entryHidden(override, published?.decision)
       // 手动恢复的条目豁免「并入」：不因综述已覆盖或同内容已有先例而退居幕后。
@@ -1317,7 +1366,8 @@ export class ProcessingReadingStore {
           represented:
             (!restored &&
               published?.decision.policy.standalone !== "always" &&
-              ((storyRepresentsWholeEntry(published) && representedContent.has(identity)) ||
+              ((representedContent.has(identity) &&
+                storyRepresentsWholeEntry(publishedBySeq.get(input.seq))) ||
                 semanticallyMerged.has(input.seq))) ||
             duplicate,
         },
@@ -1350,7 +1400,7 @@ export class ProcessingReadingStore {
     )
     const id = randomUUID()
     const now = new Date().toISOString()
-    const maxSeq = Math.max(0, ...inputsInScope.map((input) => input.seq))
+    const maxSeq = inputsInScope.reduce((max, input) => Math.max(max, input.seq), 0)
     this.db.exec("SAVEPOINT reading_snapshot")
     try {
       this.db
@@ -1377,6 +1427,19 @@ export class ProcessingReadingStore {
           Number(member.represented),
         ),
       )
+      this.db
+        .prepare(
+          `DELETE FROM processing_reading_snapshot_members WHERE snapshot_id IN (
+        SELECT id FROM processing_reading_snapshots WHERE owner_id=? AND (created_at<? OR id IN (
+          SELECT id FROM processing_reading_snapshots WHERE owner_id=? ORDER BY created_at DESC,rowid DESC LIMIT -1 OFFSET 128)))`,
+        )
+        .run(ownerId, new Date(Date.now() - 30 * 86400000).toISOString(), ownerId)
+      this.db
+        .prepare(
+          `DELETE FROM processing_reading_snapshots WHERE owner_id=? AND (created_at<? OR id IN (
+        SELECT id FROM processing_reading_snapshots WHERE owner_id=? ORDER BY created_at DESC,rowid DESC LIMIT -1 OFFSET 128))`,
+        )
+        .run(ownerId, new Date(Date.now() - 30 * 86400000).toISOString(), ownerId)
       this.db.exec("RELEASE reading_snapshot")
     } catch (error) {
       this.db.exec("ROLLBACK TO reading_snapshot; RELEASE reading_snapshot")
@@ -1424,13 +1487,33 @@ export class ProcessingReadingStore {
       )
       .all(snapshot.id, limit, offset)
       .map((row) => this.memberFromRow(row as SnapshotRow))
+    const entryIds = rows.flatMap((row) =>
+      row.kind === "entry" && row.inputSeq !== null ? [row.inputSeq] : [],
+    )
+    const pageInputs = new Map(
+      this.readingInputs(undefined, undefined, entryIds).map((item) => [item.seq, item]),
+    )
+    const pageEntries = new Map<number, ReadingPublishedEntry>()
+    for (const item of this.processingState.presentationRows(entryIds)) {
+      const input = pageInputs.get(item.seq)
+      if (input)
+        pageEntries.set(item.seq, { input, decisionId: item.decisionId, decision: item.decision })
+    }
+    const storySeqs = rows.flatMap((row) =>
+      row.kind === "story" && row.storyId && row.storyRevision
+        ? (this.stories
+            .revision(row.storyId, row.storyRevision)
+            ?.members.map((member) => member.inputSeq) ?? [])
+        : [],
+    )
+    const pointers = this.pagePointerLookup(storySeqs)
     return {
       snapshot,
       view,
       offset,
       limit,
       total,
-      items: rows.map((row) => this.readMember(row, snapshot)),
+      items: rows.map((row) => this.readMember(row, snapshot, pageInputs, pageEntries, pointers)),
     }
   }
 
@@ -1487,7 +1570,9 @@ export class ProcessingReadingStore {
     if (revision.sourceSpans.some((span) => this.stories.isMaterialWithdrawn(span.inputSeq)))
       return unavailable("repairing")
     const decisionBySeq = new Map(
-      this.processingState.published().map((published) => [published.input.seq, published]),
+      this.processingState
+        .published(revision.members.map((member) => member.inputSeq))
+        .map((published) => [published.input.seq, published]),
     )
     if (!this.revisionAvailable(revision, decisionBySeq)) return unavailable("repairing")
 
@@ -1615,7 +1700,9 @@ export class ProcessingReadingStore {
         references: [],
       }
     const decisionBySeq = new Map(
-      this.processingState.published().map((published) => [published.input.seq, published]),
+      this.processingState
+        .published(link.revision.members.map((member) => member.inputSeq))
+        .map((published) => [published.input.seq, published]),
     )
     if (!this.revisionAvailable(link.revision, decisionBySeq))
       return {
@@ -1767,8 +1854,82 @@ export class ProcessingReadingStore {
     return projection
   }
 
+  // 覆盖之前捕获故事与去重闭包；故事失效会清除成员索引，不能等修改后再查。
+  roleAffectedInputSeqs(inputSeqs: readonly number[]) {
+    const inputs = this.readingInputs()
+    const identities = new Map<string, number[]>()
+    const identityBySeq = new Map<number, string>()
+    for (const input of inputs) {
+      const identity = contentIdentity(input.body)
+      identityBySeq.set(input.seq, identity)
+      const group = identities.get(identity) ?? []
+      group.push(input.seq)
+      identities.set(identity, group)
+    }
+    const stories = new Map<string, number[]>()
+    const storiesBySeq = new Map<number, string[]>()
+    for (const row of this.db
+      .prepare("SELECT story_id,input_seq FROM story_current_member_index")
+      .all()) {
+      const storyId = String(row.story_id),
+        seq = Number(row.input_seq)
+      const members = stories.get(storyId) ?? []
+      members.push(seq)
+      stories.set(storyId, members)
+      const links = storiesBySeq.get(seq) ?? []
+      links.push(storyId)
+      storiesBySeq.set(seq, links)
+    }
+    const latest = this.automation.releases()[0]
+    const fingerprints = latest
+      ? activeDedupeActions(this.automation.release(latest.version)).map(
+          (action) => action.fingerprint,
+        )
+      : []
+    const expand = this.db.prepare(`WITH RECURSIVE related(seq) AS (
+      SELECT value FROM json_each(?)
+      UNION SELECT d.hide_input_seq FROM processing_dedupe_decisions d JOIN related r ON d.keep_input_seq=r.seq
+        WHERE d.config_fingerprint IN (SELECT value FROM json_each(?)) AND d.duplicate=1 AND d.confidence>=? AND d.hide_input_seq IS NOT NULL
+      UNION SELECT d.keep_input_seq FROM processing_dedupe_decisions d JOIN related r ON d.hide_input_seq=r.seq
+        WHERE d.config_fingerprint IN (SELECT value FROM json_each(?)) AND d.duplicate=1 AND d.confidence>=? AND d.keep_input_seq IS NOT NULL
+      ) SELECT seq FROM related`)
+    const found = new Set(inputSeqs)
+    let frontier = [...found]
+    while (frontier.length) {
+      const batch = frontier
+      frontier = []
+      const enqueue = (seq: number) => {
+        if (!found.has(seq)) {
+          found.add(seq)
+          frontier.push(seq)
+        }
+      }
+      for (const seq of batch) {
+        const identity = identityBySeq.get(seq)
+        if (identity) for (const member of identities.get(identity) ?? []) enqueue(member)
+        for (const story of storiesBySeq.get(seq) ?? [])
+          for (const member of stories.get(story) ?? []) enqueue(member)
+      }
+      if (fingerprints.length)
+        for (const row of expand.all(
+          JSON.stringify(batch),
+          JSON.stringify(fingerprints),
+          SEMANTIC_DUPLICATE_CONFIDENCE_THRESHOLD,
+          JSON.stringify(fingerprints),
+          SEMANTIC_DUPLICATE_CONFIDENCE_THRESHOLD,
+        ))
+          enqueue(Number(row.seq))
+    }
+    return [...found].sort((a, b) => a - b)
+  }
+
+  // 调用方在覆盖写入前记录指纹，以免局部更新误标记其他旧角色为最新。
+  projectionFingerprint() {
+    return this.roleFingerprint()
+  }
+
   /** 重建并持久化角色投影；供独立重建进程和测试调用。 */
-  rebuildRoleProjection() {
+  rebuildRoleProjection(affectedInputSeqs?: readonly number[], previousFingerprint?: string) {
     const owner = this.ownerId()
     const startedAt = Date.now()
     if (!owner) return { ownerId: null, roles: 0, changed: false, durationMs: 0 }
@@ -1790,11 +1951,27 @@ export class ProcessingReadingStore {
         durationMs: 0,
       }
     }
-    const roles = this.buildRoles()
+    // 首次初始化仍需完整投影；已有投影只重算旧、新闭包并保留无关角色。
+    const affected =
+      affectedInputSeqs && existing ? this.roleAffectedInputSeqs(affectedInputSeqs) : undefined
+    const affectedSet = affected ? new Set(affected) : null
+    const roles =
+      affected && existing
+        ? [
+            ...(JSON.parse(String(existing.body)) as ProcessingEntryRole[]).filter(
+              (role) => !affectedSet!.has(role.inputSeq),
+            ),
+            ...this.buildRoles(this.automation.inputs(affected)),
+          ].sort((a, b) => a.inputSeq - b.inputSeq)
+        : this.buildRoles()
+    const savedFingerprint =
+      affected && existing && String(existing.fingerprint) !== previousFingerprint
+        ? String(existing.fingerprint)
+        : fingerprint
     const builtAt = new Date().toISOString()
     this.db
       .prepare("INSERT OR REPLACE INTO processing_role_projection VALUES(?,?,?,?)")
-      .run(owner, fingerprint, JSON.stringify(roles), builtAt)
+      .run(owner, savedFingerprint, JSON.stringify(roles), builtAt)
     this.roleProjection = { builtAt, roles }
     return {
       ownerId: owner,
@@ -1821,7 +1998,7 @@ export class ProcessingReadingStore {
     if (now - this.roleRefreshStartedAt < ROLE_REFRESH_INTERVAL_MS) return
     this.roleRefreshStartedAt = now
     try {
-      const child = spawn(process.execPath, [entry, "rebuild-projections"], {
+      const child = spawn(process.execPath, [entry, "rebuild-projections", "roles"], {
         detached: true,
         stdio: "ignore",
       })
@@ -1835,9 +2012,9 @@ export class ProcessingReadingStore {
     if (!this.ownerId()) return []
 
     const inputSeqs = scopedInputs?.map((input) => input.seq)
-    const publishedBySeq = new Map(
-      this.processingState.published(inputSeqs).map((value) => [value.input.seq, value]),
-    )
+    const publishedBySeq = scopedInputs
+      ? new Map(this.processingState.published(inputSeqs).map((value) => [value.input.seq, value]))
+      : this.publishedLookup()
     // 角色只依赖已发布条目及已保存去重关系的保留方；跳过无关的待处理和已读正文。
     const referenceSeqs = scopedInputs
       ? []
@@ -1851,7 +2028,8 @@ export class ProcessingReadingStore {
     const inputs =
       scopedInputs ??
       [
-        ...[...publishedBySeq.values()].map(({ input }) => input),
+        // 遍历时立即只保留输入，不能先展开 values() 再映射，重新物化全库完整分析。
+        ...Array.from(publishedBySeq.values(), ({ input }) => input),
         ...this.automation.inputs(referenceSeqs),
       ].sort((left, right) => left.seq - right.seq)
     const inputBySeq = new Map(inputs.map((input) => [input.seq, input]))
@@ -2109,33 +2287,63 @@ export class ProcessingReadingStore {
       .sort((left, right) => left.inputSeq - right.inputSeq)
   }
 
+  // 全量角色重建保留原文身份，但完整分析仅缓存最近 32 篇，避免收尾阶段再次耗尽内存。
+  private publishedLookup(inputSeqs?: readonly number[]) {
+    const seqs = this.processingState.publishedPointers(inputSeqs).map((item) => item.seq)
+    const available = new Set(seqs)
+    const cache = new Map<number, PublishedDecision | undefined>()
+    const get = (seq: number) => {
+      if (!available.has(seq)) return undefined
+      if (!cache.has(seq)) {
+        if (cache.size >= 32) cache.delete(cache.keys().next().value!)
+        cache.set(seq, this.processingState.published([seq])[0])
+      }
+      return cache.get(seq)
+    }
+    const state = this.processingState
+    return {
+      get,
+      has: (seq: number) => get(seq) !== undefined,
+      *values() {
+        yield* state.scanPublished(seqs)
+      },
+    }
+  }
+
   /** 去重与角色复用同一可读 Story 资格，失效、待修复或不可读版本不占用原文。 */
   representedInputSeqs(): ReadonlySet<number> {
     if (!this.ownerId()) return new Set()
-    const decisions = new Map(
-      this.processingState.published().map((item) => [item.input.seq, item]),
-    )
     return new Set(
-      this.currentStories(decisions).flatMap(({ revision }) =>
-        revision.members
-          .filter((member) => storyRepresentsWholeEntry(decisions.get(member.inputSeq), revision))
-          .map((member) => member.inputSeq),
-      ),
+      this.stories.list().flatMap((listed) => {
+        const link = this.stories.resolveLink(listed.id)
+        if (link.kind !== "current") return []
+        // 只在本篇综述成员内核验发布状态，不为角色判定常驻全库完整分析正文。
+        const decisions = new Map(
+          this.processingState
+            .published(link.revision.members.map((member) => member.inputSeq))
+            .map((item) => [item.input.seq, item]),
+        )
+        if (!this.revisionAvailable(link.revision, decisions)) return []
+        return link.revision.members
+          .filter((member) =>
+            storyRepresentsWholeEntry(decisions.get(member.inputSeq), link.revision),
+          )
+          .map((member) => member.inputSeq)
+      }),
     )
   }
 
   // 读时核对最新规则的动态适用性和人工恢复；仅静态指纹不足以证明当前上下文仍命中。
   private currentDedupeMerges(
     inputs?: readonly ProcessingInput[],
-    decisions?: Map<number, PublishedDecision>,
+    decisions?: PublishedDecisionLookup,
   ) {
-    const latest = this.automation.releases()[0]
-    if (!latest) return []
-    const actions = activeDedupeActions(this.automation.release(latest.version))
+    const config = this.automation.effective().config
+    if (!config) return []
+    const actions = activeDedupeActions(config)
+    if (!actions.length) return []
     const inputSeqs = inputs?.map((input) => input.seq)
-    const published =
-      decisions ??
-      new Map(this.processingState.published(inputSeqs).map((item) => [item.input.seq, item]))
+    const published = decisions ?? this.publishedLookup(inputSeqs)
     const overrides = new Map(
       this.processingState.overrides(inputSeqs).map((item) => [item.inputSeq, item.mode]),
     )
@@ -2174,7 +2382,7 @@ export class ProcessingReadingStore {
         ...processingRuleInput(this.contextStore, input.sourceKey, entry, text, true),
         read: false,
       }
-      const instructions = compileInstructions(this.automation.release(latest.version)!, context)
+      const instructions = compileInstructions(config, context)
       return (
         !instructions.blocksFinalPresentation &&
         (!instructions.policy.standalone || instructions.policy.standalone === "auto") &&
@@ -2228,7 +2436,14 @@ export class ProcessingReadingStore {
 
   private snapshotFromRow(row: SnapshotRow): ReadingSnapshot {
     const maxSeq = Number(row.max_seq)
-    const latestMaxSeq = Math.max(0, ...this.inputsInScope().map((input) => input.seq))
+    const scope = this.scopeCondition()
+    const latestMaxSeq = Number(
+      this.db
+        .prepare(
+          `SELECT COALESCE(MAX(inputs.seq),0) AS seq FROM processing_inputs inputs WHERE inputs.current=1 AND ${scope.sql}`,
+        )
+        .get(...scope.params)?.seq ?? 0,
+    )
     return {
       id: String(row.id),
       cutoffAt: String(row.cutoff_at),
@@ -2242,21 +2457,21 @@ export class ProcessingReadingStore {
   }
 
   private hasNewerPublishedResult(snapshotId: string): boolean {
-    const captured = new Map(
+    const scope = this.scopeCondition()
+    // 只比较有效发布指针；schema表达式索引避免为了版本检查重读完整决定JSON。
+    return Boolean(
       this.db
         .prepare(
-          "SELECT input_seq,decision_id FROM processing_reading_snapshot_members WHERE snapshot_id=? AND kind='entry'",
+          `SELECT 1 FROM processing_inputs inputs
+      JOIN entry_decisions decisions INDEXED BY entry_decision_schema_reader ON inputs.decision_id=decisions.id
+        AND decisions.generation=inputs.generation AND decisions.release_version=inputs.release_version
+      LEFT JOIN processing_reading_snapshot_members captured ON captured.snapshot_id=? AND captured.kind='entry'
+        AND captured.input_seq=inputs.seq AND captured.decision_id=inputs.decision_id
+      WHERE inputs.current=1 AND inputs.status='succeeded' AND json_extract(decisions.body,'$.schemaVersion') IN (1,2)
+        AND ${scope.sql} AND captured.decision_id IS NULL LIMIT 1`,
         )
-        .all(snapshotId)
-        .map((row) => [
-          Number((row as SnapshotRow).input_seq),
-          String((row as SnapshotRow).decision_id),
-        ]),
+        .get(snapshotId, ...scope.params),
     )
-    return this.processingState
-      .published()
-      .filter((published) => this.inputInScope(published.input))
-      .some((published) => captured.get(published.input.seq) !== published.decisionId)
   }
 
   private hasNewerStory(snapshotId: string): boolean {
@@ -2268,26 +2483,95 @@ export class ProcessingReadingStore {
         .all(snapshotId)
         .map((row) => [String(row.story_id), Number(row.story_revision)]),
     )
-    const decisions = new Map(
-      this.processingState
-        .published()
-        .filter(
-          (published) =>
-            this.inputInScope(published.input) && this.sourceAvailable(published.input.sourceKey),
+    // 先排除版本未变的 Story；新版本资格只核验轻量发布指针，不读取成员分析正文。
+    return this.stories.list().some((story) => {
+      const captured = revisions.get(story.id)
+      if (captured !== undefined && story.currentRevision <= captured) return false
+      const link = this.stories.resolveLink(story.id)
+      if (link.kind !== "current") return false
+      const seqs = link.revision.members.map((member) => member.inputSeq)
+      const pointers = this.pagePointerLookup(seqs)
+      const inputs = new Map(
+        this.readingInputs(undefined, undefined, seqs).map((input) => [input.seq, input]),
+      )
+      return link.revision.members.every((member) => {
+        const input = inputs.get(member.inputSeq)
+        return (
+          pointers.get(member.inputSeq)?.decisionId === member.decisionId &&
+          input !== undefined &&
+          this.sourceAvailable(input.sourceKey) &&
+          this.inputInScope(input)
         )
-        .map((published) => [published.input.seq, published]),
-    )
-    return this.currentStories(decisions).some(({ story }) => {
-      const revision = revisions.get(story.id)
-      return revision === undefined || story.currentRevision > revision
+      })
     })
   }
 
-  private inputsInScope() {
-    return this.automation.inputs().filter((input) => this.inputInScope(input))
+  private scopeCondition() {
+    const scope = this.processingScope?.()
+    return scope
+      ? {
+          sql: "inputs.source_key IN (SELECT value FROM json_each(?)) AND julianday(json_extract(inputs.body,'$.publishedAt'))>=julianday(?)",
+          params: [JSON.stringify(scope.sourceKeys), scope.historySince],
+        }
+      : { sql: "1", params: [] }
   }
 
-  private inputInScope(input: ReturnType<AutomationStore["inputs"]>[number]) {
+  private inputsInScope() {
+    const scope = this.processingScope?.()
+    return this.readingInputs(scope?.sourceKeys, scope?.historySince)
+  }
+
+  // 阅读冻结需要身份、时间和读态，不需要全部原文；范围条件在SQL中先过滤。
+  private readingInputs(
+    sourceKeys?: readonly string[],
+    since?: string,
+    inputSeqs?: readonly number[],
+  ): ReadingInput[] {
+    return this.db
+      .prepare(
+        `SELECT seq,source_key,item_id,content_version,received_at,release_version,generation,status,current,
+      json_extract(body,'$.title') AS title,json_extract(body,'$.url') AS url,
+      json_extract(body,'$.publishedAt') AS published_at,json_extract(body,'$.updatedAt') AS updated_at,
+      json_extract(body,'$.read') AS read,json_extract(body,'$.collected') AS collected,
+      json_extract(body,'$.feedId') AS feed_id,json_extract(body,'$.feedKind') AS feed_kind
+      FROM processing_inputs ${inputSeqs ? "NOT INDEXED" : ""} WHERE current=1
+      ${sourceKeys ? "AND source_key IN (SELECT value FROM json_each(?))" : ""}
+      ${since ? "AND julianday(json_extract(body,'$.publishedAt')) >= julianday(?)" : ""}
+      ${inputSeqs ? "AND seq IN (SELECT value FROM json_each(?))" : ""} ORDER BY seq`,
+      )
+      .all(
+        ...(sourceKeys ? [JSON.stringify(sourceKeys)] : []),
+        ...(since ? [since] : []),
+        ...(inputSeqs ? [JSON.stringify(inputSeqs)] : []),
+      )
+      .map((row) => ({
+        seq: Number(row.seq),
+        sourceKey: String(row.source_key),
+        itemId: String(row.item_id),
+        contentVersion: String(row.content_version),
+        receivedAt: String(row.received_at),
+        releaseVersion: row.release_version === null ? null : Number(row.release_version),
+        generation: Number(row.generation),
+        status: String(row.status),
+        current: Boolean(row.current),
+        body: {
+          id: String(row.item_id),
+          sourceKey: String(row.source_key),
+          title: String(row.title ?? ""),
+          url: row.url == null ? null : String(row.url),
+          publishedAt: String(row.published_at),
+          read: row.read == null ? null : Boolean(row.read),
+          collected: row.collected == null ? null : Boolean(row.collected),
+          ...(row.updated_at == null ? {} : { updatedAt: String(row.updated_at) }),
+          ...(row.feed_id == null ? {} : { feedId: String(row.feed_id) }),
+          ...(row.feed_kind == null
+            ? {}
+            : { feedKind: String(row.feed_kind) as SourceEntry["feedKind"] }),
+        },
+      }))
+  }
+
+  private inputInScope(input: { sourceKey: string; body: { publishedAt: string } }) {
     const scope = this.processingScope?.()
     if (!scope) return true
     return (
@@ -2296,7 +2580,7 @@ export class ProcessingReadingStore {
     )
   }
 
-  private currentStories(decisions: Map<number, PublishedDecision>) {
+  private currentStories(decisions: PublishedDecisionLookup) {
     return this.stories.list().flatMap((listed) => {
       const link = this.stories.resolveLink(listed.id)
       if (link.kind !== "current" || !this.revisionAvailable(link.revision, decisions)) return []
@@ -2304,7 +2588,12 @@ export class ProcessingReadingStore {
     })
   }
 
-  private revisionAvailable(revision: StoryRevision, decisions: Map<number, PublishedDecision>) {
+  private revisionAvailable(
+    revision: StoryRevision,
+    decisions: {
+      get: (seq: number) => { decisionId: string; input: { sourceKey: string } } | undefined
+    },
+  ) {
     return revision.members.every((member) => {
       const decision = decisions.get(member.inputSeq)
       return (
@@ -2363,7 +2652,32 @@ export class ProcessingReadingStore {
     }
   }
 
-  private readMember(member: SnapshotMember, snapshot: ReadingSnapshot): ReadingSnapshotItem {
+  // Story分页只核验发布指针和来源，不要求载入成员分析正文。
+  private pagePointerLookup(inputSeqs: readonly number[]) {
+    return new Map(
+      this.db
+        .prepare(
+          `SELECT inputs.seq,inputs.source_key,decisions.id FROM processing_inputs inputs
+      JOIN entry_decisions decisions INDEXED BY entry_decision_schema_reader ON inputs.decision_id=decisions.id
+        AND decisions.generation=inputs.generation AND decisions.release_version=inputs.release_version
+      WHERE inputs.current=1 AND inputs.status='succeeded' AND inputs.seq IN (SELECT value FROM json_each(?))
+        AND json_extract(decisions.body,'$.schemaVersion') IN (1,2)`,
+        )
+        .all(JSON.stringify(inputSeqs))
+        .map((row) => [
+          Number(row.seq),
+          { decisionId: String(row.id), input: { sourceKey: String(row.source_key) } },
+        ]),
+    )
+  }
+
+  private readMember(
+    member: SnapshotMember,
+    snapshot: ReadingSnapshot,
+    pageInputs: Map<number, ReadingInput>,
+    pageEntries: Map<number, ReadingPublishedEntry>,
+    pointers: ReturnType<ProcessingReadingStore["pagePointerLookup"]>,
+  ): ReadingSnapshotItem {
     const audit: ReadingSnapshotAudit = {
       cutoffAt: snapshot.cutoffAt,
       maxSeq: snapshot.maxSeq,
@@ -2372,7 +2686,7 @@ export class ProcessingReadingStore {
       storyRevision: member.storyRevision,
     }
     if (member.kind === "entry") {
-      const current = this.automation.inputs().find((input) => input.seq === member.inputSeq)
+      const current = pageInputs.get(member.inputSeq!)
       if (!current || !this.sourceAvailable(current.sourceKey))
         return {
           kind: "entry",
@@ -2399,9 +2713,7 @@ export class ProcessingReadingStore {
           decision: null,
           audit,
         }
-      const published = this.processingState
-        .published()
-        .find((candidate) => candidate.input.seq === member.inputSeq)
+      const published = pageEntries.get(member.inputSeq!)
       if (
         !published ||
         published.decisionId !== member.decisionId ||
@@ -2422,9 +2734,7 @@ export class ProcessingReadingStore {
       member.storyId && member.storyRevision
         ? this.stories.revision(member.storyId, member.storyRevision)
         : null
-    const decisions = new Map(
-      this.processingState.published().map((value) => [value.input.seq, value]),
-    )
+    const decisions = pointers
     if (
       !story ||
       story.status !== "active" ||
@@ -2453,7 +2763,7 @@ export class ProcessingReadingStore {
 
   private entryView(
     ordinal: number,
-    published: PublishedDecision,
+    published: ReadingPublishedEntry,
     audit: ReadingSnapshotAudit,
   ): ReadingEntry {
     const { input, decisionId, decision } = published

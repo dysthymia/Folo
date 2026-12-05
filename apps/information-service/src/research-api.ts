@@ -39,7 +39,6 @@ export function researchApi(
     if (method === "GET") return { packs: store.research.list() }
     if (method === "POST") {
       const request = researchRequestSchema.parse(body)
-      const decisions = store.processingState.published()
       let title: string
       let summary: string
       let materials: PublishedDecision[]
@@ -50,8 +49,10 @@ export function researchApi(
           throw new AutomationError("invalid_target")
         title = pack.title
         summary = pack.markdown
-        const memberIds = new Set(current.revision.members.map((member) => member.inputSeq))
-        materials = decisions.filter((decision) => memberIds.has(decision.input.seq))
+        // 只读取当前故事成员，保留发布结果原有的排序。
+        materials = store.processingState.published(
+          current.revision.members.map((member) => member.inputSeq),
+        )
         // 保留句子到原文片段的显式映射，事实支持程度仍需后续研究核查。
         summary += `\n\n## 引用映射\n${current.revision.citations
           .map((citation) => {
@@ -63,7 +64,7 @@ export function researchApi(
           .join("\n")}`
       } else if (request.target.kind === "entry") {
         const seq = request.target.inputSeq
-        const published = decisions.find((decision) => decision.input.seq === seq)
+        const published = store.processingState.published([seq])[0]
         if (!published) throw new AutomationError("invalid_target")
         title = published.decision.title
         summary = published.decision.summary
