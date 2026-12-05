@@ -1,0 +1,28 @@
+# Folo 本机开发与发布
+
+`yangtao-dev` 是唯一正式集成、构建和发布来源。各任务从已核验的基线创建独立工作树，在本任务分支完成修改和测试，评审后再合并。发布归档分支只用于追溯和恢复。
+
+## 开发和合并
+
+1. 协调人记录起点提交和任务归属。为每个任务执行 `git worktree add -b codex/<任务> <独立目录> yangtao-dev`。先核对工作树状态和任务重叠。只暂存经过审查的路径或 hunks，每个提交只包含一个逻辑改动。模型验证需要用量时提前确认，常规回归用内存库、固定样本和模拟依赖。
+2. 小修运行定向测试和相关检查。涉及阅读入口、后台或数据库迁移时，从对应入口验证结果。记录合并基线、测试命令、结果和仍待验收项。凭据、环境文件、真实数据库和用户数据保留在 Git 之外。
+3. 统一由协调人合并。确认 `yangtao-dev` 干净，基线与验收时一致，并审查候选的签入范围。遇到脏工作树先保全改动并识别归属，切勿全量暂存或强制切换。保留已存在的本地提交，用普通合并或新的更正提交完成对齐。
+4. 恢复历史发布时，先用发布清单核对源指纹、三个构建产物和运行目录。事后归档的提交需在回执中标明性质。只有隔离验证通过、验收范围明确的任务改动，才能逐项纳入正式分支。
+
+## 构建和验收
+
+1. 发布协调人独占本机发布锁，覆盖选定提交、构建、安装、验收和回退。锁放在 FoloLocal 支持目录，所有工作树共用一把 `release-coordination.lock`（用 `fcntl.flock` 持有独占锁直到退出）。仓库脚本的 `out/local-release.lock` 只保护单个工作树。
+2. 解析 `git rev-parse refs/heads/yangtao-dev`，在干净的临时 detached worktree 检出该提交。将所需本机环境从安全位置接入，不暂存。校验 `git rev-parse HEAD` 等于此次正式提交并核对 `git status --porcelain` 为空。
+3. 从这个工作树依次运行以下命令。构建期间分支发生变化则重新核对，安装须另有本机发布授权。
+
+   ```sh
+   pnpm --filter @follow/information-service build:local
+   pnpm --filter @follow/information-service check:local-release
+   ```
+
+4. 安装前留下本地回执，记录完整 Git commit、分支、release ID、构建时间、三份产物清单、测试结果、上一版本及运行目录。源指纹和 release ID 在 `apps/information-service/dist/local-release.json`，Git commit 由协调人一并记入回执。已有清单若没有 Git commit，注明“历史构建未记录”，可另外标注经指纹核对的归档提交。
+5. 在同一把锁中用 `python3 apps/information-service/scripts/install-launch-agent.py` 安装已校验的那一份构建。安装器在切换前复核产物和任务状态。随后核对主站响应的 `X-Folo-Local-Release`、网页及 worker 的实际运行目录，再按这次验收范围验证正常阅读和后台自然处理。不要把健康检查 200 当作功能验收。
+
+## 回退
+
+保留上一版发布清单、Git 提交和完整运行目录。若安装或验收失败，由同一协调人在共享发布锁内对照 [本机运行手册](../scripts/local-folo/README.md) 执行回退。明确确认上一版与当前数据库兼容，等后台到安全交接点后使用已验证的完整上一版。回退后复查网页及 worker 的实体目录、响应版本和对应功能。保留数据库和已读状态，数据库恢复须单独评估和批准。
