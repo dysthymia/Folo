@@ -12,6 +12,7 @@ import { useLocation, useNavigate, useSearchParams } from "react-router"
 import { setGeneralSetting, useGeneralSettingKey } from "~/atoms/settings/general"
 import { navigateEntry } from "~/hooks/biz/useNavigateEntry"
 import { useRouterRouteParams } from "~/hooks/biz/useRouteParams"
+import { localAutomationChanged } from "~/modules/action/local-automation-events"
 import { getEffectiveRouteEntrySortOrder } from "~/modules/entry-column/hooks/entry-sort-order"
 
 import type {
@@ -30,6 +31,7 @@ import {
   locateGeneratedReaderTarget,
   setGeneratedStoryState,
 } from "./generated-feed-client"
+import { isContentRoundup, roundupReadKey } from "./generated-feed-identity"
 import type { ReaderSession } from "./generated-feed-session"
 import {
   readerSession,
@@ -46,6 +48,13 @@ import {
 } from "./reader-target"
 
 type ReadingContext = { owner: string | null; queryKey: string; epoch: number }
+type ReaderChanges = { read?: boolean; collected?: boolean }
+
+// 汇总的读态与版本绑定；收藏仍跟随稳定 ID。
+function storyChanges(changes: Map<string, ReaderChanges>, storyId: string, revision?: number) {
+  const read = roundupReadKey(storyId, revision)
+  return { ...changes.get(`story:${storyId}`), ...(read ? changes.get(read) : {}) }
+}
 export type GeneratedReaderScope = Pick<
   GeneratedFeedQuery,
   "mode" | "sourceKeys" | "category" | "collectedOnly" | "view"
@@ -55,6 +64,8 @@ export type GeneratedReaderOptions = {
   scope: GeneratedReaderScope
   /** 普通全部列表叠加综述，官方条目仍由原有 SDK 查询提供。 */
   nativeTimeline?: boolean
+  /** 独立页直接读取目标正文和读态，不请求未展示的列表、定位或分页。 */
+  standaloneStoryId?: string
 }
 export type ReaderMutationTarget = GeneratedReaderItem | Extract<ReaderTarget, { kind: "story" }>
 
@@ -63,6 +74,7 @@ export function useGeneratedReader({
   enabled,
   scope,
   nativeTimeline = false,
+  standaloneStoryId,
 }: GeneratedReaderOptions) {
   const owner = useWhoami()?.id ?? null
   const route = useRouterRouteParams()
@@ -110,6 +122,7 @@ export function useGeneratedReader({
   const pollRef = useRef<AbortController | null>(null)
   const mutationsRef = useRef(new Set<AbortController>())
   const mutationVersionRef = useRef(0)
+  const storyStateVersionRef = useRef(0)
   const entryStateVersionRef = useRef(0)
   const hydrationAttemptsRef = useRef(new Set<string>())
   const seededOriginalStateRef = useRef(new Set<string>())
@@ -132,12 +145,15 @@ export function useGeneratedReader({
     refreshVersion: number
   } | null>(null)
   const cursorsRef = useRef<Array<string | undefined>>([undefined])
-  const readChangesRef = useRef(new Map<string, { read?: boolean; collected?: boolean }>())
+  const readChangesRef = useRef(new Map<string, ReaderChanges>())
   const itemChanges = useCallback(
-    (item: GeneratedReaderItem) => ({
-      ...readChangesRef.current.get(generatedItemKey(item)),
-      ...(item.kind === "entry" ? readChangesRef.current.get(`original:${item.id}`) : {}),
-    }),
+    (item: GeneratedReaderItem) =>
+      item.kind === "story" && isContentRoundup(item.storyId)
+        ? storyChanges(readChangesRef.current, item.storyId, item.revision)
+        : {
+            ...readChangesRef.current.get(generatedItemKey(item)),
+            ...(item.kind === "entry" ? readChangesRef.current.get(`original:${item.id}`) : {}),
+          },
     [],
   )
   const query = useMemo<GeneratedFeedQuery>(
@@ -160,7 +176,9 @@ export function useGeneratedReader({
     [scope, search, topic, unreadOnly, sortOrder, collectedOnly, since, until, nativeTimeline],
   )
   const queryKey = JSON.stringify(query)
-  const target = readReaderTarget(route.entryId, params)
+  const target: ReaderTarget | null = standaloneStoryId
+    ? { kind: "story", storyId: standaloneStoryId }
+    : readReaderTarget(route.entryId, params)
   const storyId = target?.kind === "story" ? target.storyId : null
   const targetEntryId = target?.kind === "entry" ? target.entryId : null
   const currentRef = useRef({ query, owner, queryKey, storyId, targetEntryId, enabled })
@@ -246,20 +264,26 @@ export function useGeneratedReader({
     const request = new AbortController()
     const capturedOwner = owner
     const capturedMutation = mutationVersionRef.current
+    const capturedVersion = ++storyStateVersionRef.current
     void loadGeneratedStoryState(storyId, request.signal)
       .then((state) => {
         if (
           !request.signal.aborted &&
+          capturedVersion === storyStateVersionRef.current &&
           capturedMutation === mutationVersionRef.current &&
           currentRef.current.owner === capturedOwner &&
           currentRef.current.queryKey === queryKey &&
           currentRef.current.storyId === storyId
         )
-          setDeepState({ ...state, ...readChangesRef.current.get(`story:${storyId}`) })
+          setDeepState({
+            ...state,
+            ...storyChanges(readChangesRef.current, storyId, state.revision),
+          })
       })
       .catch(() => {
         if (
           !request.signal.aborted &&
+          capturedVersion === storyStateVersionRef.current &&
           capturedMutation === mutationVersionRef.current &&
           currentRef.current.owner === capturedOwner
         )
@@ -283,8 +307,13 @@ export function useGeneratedReader({
     setFailed(false)
     setPageContext({ owner, queryKey })
     const previous = previousRequestRef.current
-    if (!enabled) {
+    if (!enabled || standaloneStoryId) {
       setLoading(false)
+      if (standaloneStoryId) {
+        sessionRef.current = null
+        setPage(null)
+        setItems([])
+      }
       // 关闭 AI 仍刷新账号归属，退出账号会清空内存会话。
       readerSession(owner, queryKey)
       return () => {
@@ -342,7 +371,7 @@ export function useGeneratedReader({
       locateRequestRef.current?.abort()
       epoch.current++
     }
-  }, [enabled, queryKey, owner, refreshVersion, publish, itemChanges])
+  }, [enabled, queryKey, owner, refreshVersion, publish, itemChanges, standaloneStoryId])
 
   useEffect(() => {
     if (
@@ -643,6 +672,10 @@ export function useGeneratedReader({
         )
         const activeStory = currentRef.current.storyId
         const activeEntry = currentRef.current.targetEntryId
+        const refreshActiveStory = !!activeStory && (refreshStory || isContentRoundup(activeStory))
+        // 更新请求优先于尚未结束的初次深链读取，防止旧修订晚到覆盖新成员。
+        const storyStateVersion = refreshActiveStory ? ++storyStateVersionRef.current : 0
+        const storyMutationVersion = mutationVersionRef.current
         // 人工纠错读回的新状态优先于更早发出的深链状态请求。
         const entryVersion =
           refreshStory && activeEntry
@@ -650,8 +683,12 @@ export function useGeneratedReader({
             : entryStateVersionRef.current
         const [responses, state, nextEntryState] = await Promise.all([
           pages,
-          refreshStory && activeStory
-            ? loadGeneratedStoryState(activeStory, request.signal)
+          activeStory && refreshActiveStory
+            ? loadGeneratedStoryState(activeStory, request.signal).catch((error: unknown) => {
+                // 已撤下汇总的详情读态可能 404，不能阻止同批列表读取删除结果。
+                if (!isContentRoundup(activeStory)) throw error
+                return null
+              })
             : Promise.resolve(null),
           refreshStory && activeEntry
             ? loadGeneratedEntryState(activeEntry, request.signal)
@@ -659,9 +696,18 @@ export function useGeneratedReader({
         ])
         if (!isCurrent(captured, request) || pageEpoch !== pageEpochRef.current) return
         const result = responses.at(-1)!
-        if (state && currentRef.current.storyId === activeStory) {
+        if (
+          refreshActiveStory &&
+          currentRef.current.storyId === activeStory &&
+          storyStateVersion === storyStateVersionRef.current &&
+          storyMutationVersion === mutationVersionRef.current
+        ) {
           setDeepOwner(captured.owner)
-          setDeepState({ ...state, ...readChangesRef.current.get(`story:${activeStory}`) })
+          setDeepState(
+            state
+              ? { ...state, ...storyChanges(readChangesRef.current, state.storyId, state.revision) }
+              : null,
+          )
         }
         if (
           nextEntryState &&
@@ -706,17 +752,19 @@ export function useGeneratedReader({
     }
     const timer = setInterval(() => void poll(), 60_000)
     const invalidate = (event: Event) => {
-      const manual = event.type === "processing-reading-invalidated"
+      const manual = event.type !== "visibilitychange"
       if (pagingRef.current) invalidationPendingRef.current ||= manual
       else void poll(manual)
     }
     document.addEventListener("visibilitychange", invalidate)
     window.addEventListener("processing-reading-invalidated", invalidate)
+    window.addEventListener(localAutomationChanged, invalidate)
     return () => {
       pollRef.current?.abort()
       clearInterval(timer)
       document.removeEventListener("visibilitychange", invalidate)
       window.removeEventListener("processing-reading-invalidated", invalidate)
+      window.removeEventListener(localAutomationChanged, invalidate)
     }
   }, [enabled, publish, itemChanges])
 
@@ -728,6 +776,7 @@ export function useGeneratedReader({
       mutationsRef.current.add(request)
       setChanging(true)
       const key = item.kind === "story" ? `story:${item.storyId}` : generatedItemKey(item)
+      const roundup = item.kind === "story" && isContentRoundup(item.storyId)
       try {
         let updated: GeneratedStoryState | undefined
         if (item.kind === "story") {
@@ -766,14 +815,31 @@ export function useGeneratedReader({
         }
         // 晚返回的深链读取不能覆盖已经成功确认的操作，显式刷新清除覆盖值后也一样。
         mutationVersionRef.current++
-        readChangesRef.current.set(key, { ...readChangesRef.current.get(key), ...state })
+        const roundupRevision =
+          roundup && item.kind === "story" ? (item.revision ?? updated?.revision) : undefined
+        const readKey = item.kind === "story" ? roundupReadKey(item.storyId, roundupRevision) : null
+        if (readKey && state.read !== undefined)
+          readChangesRef.current.set(readKey, { read: state.read })
+        if (!readKey || state.collected !== undefined)
+          readChangesRef.current.set(key, {
+            ...readChangesRef.current.get(key),
+            ...(readKey ? { collected: state.collected } : state),
+          })
         if (item.kind === "entry") {
           readChangesRef.current.set(`original:${item.id}`, {
             ...readChangesRef.current.get(`original:${item.id}`),
             ...state,
           })
           updateOriginalReaderSessions(captured.owner, item.id, state)
-        } else updateReaderSessions(captured.owner, key, state)
+        } else
+          updateReaderSessions(
+            captured.owner,
+            key,
+            state,
+            roundupRevision === undefined
+              ? undefined
+              : { storyId: item.storyId, revision: roundupRevision },
+          )
         if (item.kind === "entry" && currentRef.current.targetEntryId === item.id) {
           setEntryState((previous) =>
             previous?.entryId === item.id && previous.item
@@ -783,9 +849,13 @@ export function useGeneratedReader({
         }
         const saved = sessionRef.current
         if (saved && saved.owner === captured.owner) {
-          const rows = saved.session.items.map((value) =>
-            generatedItemKey(value) === key ? { ...value, ...updated, ...state } : value,
-          )
+          const rows = saved.session.items.map((value) => {
+            if (generatedItemKey(value) !== key) return value
+            // 最新深链响应含独立修订；不能把旧行的版本字段改为新版本。
+            return roundup
+              ? { ...value, ...itemChanges(value) }
+              : { ...value, ...updated, ...state }
+          })
           publish(saved.session.page, rows, context())
         }
         const current = currentRef.current
@@ -804,7 +874,7 @@ export function useGeneratedReader({
         if (isOwnedMutation(captured, request)) setChanging(mutationsRef.current.size > 0)
       }
     },
-    [view, publish],
+    [view, publish, itemChanges],
   )
 
   const selectItem = (item: GeneratedReaderItem) => {
@@ -852,20 +922,28 @@ export function useGeneratedReader({
       }
     }
   }
-  const mutationTarget =
-    selected ??
-    (storyId && visibleDeepState
+  const activeRoundup = !!storyId && isContentRoundup(storyId)
+  const deepStoryTarget =
+    storyId && visibleDeepState
       ? {
           kind: "story" as const,
           storyId,
           revision:
-            visibleDeepState.link?.kind === "current"
+            visibleDeepState.revision ??
+            (visibleDeepState.link?.kind === "current"
               ? visibleDeepState.link.revision.revision
-              : undefined,
+              : undefined),
         }
-      : null)
-  const selectedRead = selected?.read ?? visibleDeepState?.read
-  const selectedCollected = selected?.collected ?? visibleDeepState?.collected
+      : null
+  const mutationTarget = (activeRoundup ? deepStoryTarget : null) ?? selected ?? deepStoryTarget
+  const selectedRead =
+    (activeRoundup ? visibleDeepState?.read : selected?.read) ??
+    selected?.read ??
+    visibleDeepState?.read
+  const selectedCollected =
+    (activeRoundup ? visibleDeepState?.collected : selected?.collected) ??
+    selected?.collected ??
+    visibleDeepState?.collected
   const syncOriginalState = useCallback(
     (item: Extract<GeneratedReaderItem | ReaderTarget, { kind: "entry" }>) => {
       const captured = context()
@@ -948,6 +1026,7 @@ export function useGeneratedReader({
     })
   return {
     active: enabled,
+    standalone: !!standaloneStoryId,
     nativeTimeline,
     owner,
     scope,

@@ -13,8 +13,7 @@ export function upgradeSemanticDraft(draft: RuleSet): RuleSet {
         (action) =>
           action.type === "reading_decision" ||
           action.type === "ai_classify" ||
-          ((action.type === "ai_aggregate" || action.type === "ai_dedupe") &&
-            hasSemanticCondition(action.scope)),
+          ("scope" in action && hasSemanticCondition(action.scope)),
       ),
   )
   return requiresVersion5 && draft.formatVersion !== 5 ? { ...draft, formatVersion: 5 } : draft

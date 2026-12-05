@@ -8,7 +8,7 @@ import { timelineContentModeAtom } from "~/modules/entry-column/atoms/processing
 
 import { useContentStoryPublications } from "./content-story-publications-client"
 import type { GeneratedReaderItem } from "./generated-feed-client"
-import { generatedItemKey } from "./generated-feed-identity"
+import { generatedItemKey, isContentRoundup } from "./generated-feed-identity"
 import {
   mergeNativeTimelineItems,
   sortTimelineItems,
@@ -19,6 +19,7 @@ import type { TimelineFrame } from "./native-timeline-snapshot"
 import {
   appendTimelineFrame,
   applyTimelineProcessing,
+  coveredTimelineEntryKeys,
   syncTimelineStates,
   timelineHasUpdates,
 } from "./native-timeline-snapshot"
@@ -28,8 +29,9 @@ import type { GeneratedReader } from "./use-generated-reader"
 type Snapshot = {
   key: string
   frame: TimelineFrame
+  fetchedTime?: number
+  storySnapshot?: string
   append: number
-  autoFill: boolean
   pages: number
   stories: number
   storyCursor: string | null
@@ -58,6 +60,8 @@ export function useNativeTimelineOverlay(
   const enabled = !!reader?.active && !!reader.nativeTimeline
   const query = reader?.query
   const sortOrder = query?.sortOrder ?? "desc"
+  const scopedSource = query?.sourceKeys?.length === 1 ? query.sourceKeys[0] : undefined
+  const listSource = scopedSource?.startsWith("list/") ? scopedSource : undefined
   const publications = useContentStoryPublications(reader?.owner ?? null, enabled, query)
   const refreshPublications = publications.refresh
   const key = JSON.stringify([reader?.owner, reader?.queryKey ?? reader?.query, mode])
@@ -65,6 +69,7 @@ export function useNativeTimelineOverlay(
   const [append, setAppend] = useState(0)
   const [refreshSignal, setRefreshSignal] = useState(0)
   const pagingRef = useRef(false)
+  const lastAutoPageRef = useRef<string | null>(null)
   const refreshTaskRef = useRef<RefreshTask | null>(null)
   const inventory = useMemo(
     () =>
@@ -78,9 +83,10 @@ export function useNativeTimelineOverlay(
                     kind: "entry",
                     origin: "original",
                     id,
-                    sourceKey: entry.inboxHandle
-                      ? `inbox/${entry.inboxHandle}`
-                      : `feed/${entry.feedId}`,
+                    // 列表条件按列表身份建立覆盖；SDK 的条目仍保留实际 Feed 身份。
+                    sourceKey:
+                      listSource ??
+                      (entry.inboxHandle ? `inbox/${entry.inboxHandle}` : `feed/${entry.feedId}`),
                     inputSeq: null,
                     decisionId: null,
                     storyIds: [],
@@ -95,28 +101,25 @@ export function useNativeTimelineOverlay(
                 ]
               : []
           }),
-    [enabled, entries.rawEntryIds, entries.entriesIds, data, collections],
+    [enabled, entries.rawEntryIds, entries.entriesIds, data, collections, listSource],
   )
   const publishedById = useMemo(
     () => new Map(publications.value?.items.map((item) => [item.storyId, item])),
     [publications.value],
   )
-  const covered = useMemo(
-    () =>
-      new Set(
-        mode === "processed"
-          ? publications.value?.coverage.map((item) => `${item.sourceKey}:${item.itemId}`)
-          : [],
-      ),
+  const coverage = useMemo(
+    () => (mode === "processed" ? (publications.value?.coverage ?? []) : []),
     [mode, publications.value],
   )
+  // 首次固定库存只应用已有的综述覆盖，汇总等双流共同确认卡片可达后再隐藏。
+  const covered = useMemo(() => coveredTimelineEntryKeys(coverage), [coverage])
   const visibleIds = useMemo(() => new Set(entries.entriesIds), [entries.entriesIds])
   const originals = useMemo(
     () => inventory.filter((item) => visibleIds.has(item.id)),
     [inventory, visibleIds],
   )
   const uncoveredOriginals = useMemo(
-    () => originals.filter((item) => !covered.has(`${item.sourceKey}:${item.id}`)),
+    () => originals.filter((item) => !covered.has(generatedItemKey(item))),
     [originals, covered],
   )
   const pageStories = useMemo(
@@ -132,6 +135,7 @@ export function useNativeTimelineOverlay(
     [query?.unreadOnly, collectionOnly],
   )
   const originalBoundary = entries.paginationBoundary ?? inventory.at(-1)?.publishedAt
+  const storySnapshot = reader?.failed ? undefined : reader?.page?.snapshotId
   const storyCursor = reader?.failed ? null : (reader?.page?.nextCursor ?? null)
   const storyHasNext = !!reader?.page && !reader.failed && reader.hasNextPage
   const liveFrame = useMemo<TimelineFrame>(() => {
@@ -174,12 +178,26 @@ export function useNativeTimelineOverlay(
   const pages = entries.paginationPageCount ?? 0
   const stories = reader?.items.length ?? 0
   const current = snapshot?.key === key ? snapshot : null
+  const readRoundupsInRange = useMemo(() => {
+    if (!current || mode !== "processed" || !query?.unreadOnly || collectionOnly) return []
+    // 汇总与原文的读态独立同步；覆盖仍随规则、搜索范围和当前双流页尾变化。
+    const end = Math.min(current.frame.originalEnd, current.frame.storyEnd)
+    return (
+      publications.value?.items.filter(
+        (item) =>
+          isContentRoundup(item.storyId) &&
+          item.read === true &&
+          timelinePosition(item.publishedAt, sortOrder) <= end,
+      ) ?? []
+    )
+  }, [current, mode, query?.unreadOnly, collectionOnly, publications.value, sortOrder])
   const processedFrame = useMemo(() => {
     if (!current) return null
     const rawIds = new Set(entries.rawEntryIds ?? entries.entriesIds)
     return applyTimelineProcessing(current.frame, {
       stories: [...publishedById.values()],
-      coverage: mode === "processed" ? (publications.value?.coverage ?? []) : [],
+      coverage,
+      readRoundupsInRange,
       authoritative: publications.value !== null,
       isEntryHidden: entries.isEntryHidden ?? ((id) => rawIds.has(id) && !visibleIds.has(id)),
       sortOrder,
@@ -193,7 +211,8 @@ export function useNativeTimelineOverlay(
     visibleIds,
     publishedById,
     publications.value,
-    mode,
+    coverage,
+    readRoundupsInRange,
     sortOrder,
     canAddStory,
   ])
@@ -223,14 +242,25 @@ export function useNativeTimelineOverlay(
             collected: same.collected,
             collectedAt: same.collectedAt,
           })
+        const deep = reader?.deepState
         if (
-          reader?.deepState?.storyId === item.storyId &&
+          reader &&
+          deep?.storyId === item.storyId &&
           readerItemMatchesTarget(item, reader.target)
-        )
-          result.set(generatedItemKey(item), {
-            read: reader.selectedRead,
-            collected: reader.selectedCollected,
-          })
+        ) {
+          // 深链状态读取最新版本，不把它的已读同步到另一个冻结版本。
+          if (!isContentRoundup(item.storyId))
+            result.set(generatedItemKey(item), {
+              read: reader.selectedRead,
+              collected: reader.selectedCollected,
+            })
+          else
+            result.set(generatedItemKey(item), {
+              ...result.get(generatedItemKey(item)),
+              ...(deep.revision === item.revision ? { read: deep.read } : {}),
+              collected: deep.collected,
+            })
+        }
       }
     }
     return result
@@ -253,30 +283,30 @@ export function useNativeTimelineOverlay(
     const newPage =
       reader?.failed ||
       (!reader?.loading && !!reader?.page && reader.page.snapshotId !== task?.previousSnapshot)
-    if (task?.key === key && task.inputsDone && ready && newPage) {
+    const refreshed = task?.key === key && task.inputsDone && newPage
+    // 空列表没有需要固定的阅读位置；后台首屏替换空缓存时，页数和分页游标可能都没变。
+    const replacedEmpty =
+      current &&
+      !frame?.items.length &&
+      !task &&
+      ((entries.fetchedTime !== undefined && entries.fetchedTime !== current.fetchedTime) ||
+        (storySnapshot !== undefined && storySnapshot !== current.storySnapshot))
+    if (ready && (!current || refreshed || replacedEmpty)) {
+      lastAutoPageRef.current = null
       setSnapshot({
         key,
         frame: liveFrame,
+        fetchedTime: entries.fetchedTime,
+        storySnapshot,
         append,
         pages,
         stories,
         storyCursor,
-        autoFill: !liveFrame.items.length && (entries.hasNextPage || storyHasNext),
       })
-      refreshTaskRef.current = null
-      task.done()
-      return
-    }
-    if (!current && ready) {
-      setSnapshot({
-        key,
-        frame: liveFrame,
-        append,
-        pages,
-        stories,
-        storyCursor,
-        autoFill: !liveFrame.items.length && (entries.hasNextPage || storyHasNext),
-      })
+      if (refreshed) {
+        refreshTaskRef.current = null
+        task.done()
+      }
       return
     }
     if (!current || !frame) return
@@ -303,7 +333,6 @@ export function useNativeTimelineOverlay(
         pages,
         stories,
         storyCursor,
-        autoFill: entries.hasNextPage || storyHasNext,
       })
       return
     }
@@ -319,14 +348,12 @@ export function useNativeTimelineOverlay(
       stories !== current.stories ||
       append !== current.append
     )
-      // 若请求结束但页还没推进，等待实际分页通知，避免全隐藏页上的空转重试。
       setSnapshot({
         ...current,
         frame,
         append,
         pages,
         stories,
-        autoFill: current.autoFill && current.append === append,
       })
   }, [
     enabled,
@@ -346,9 +373,9 @@ export function useNativeTimelineOverlay(
     stories,
     storyCursor,
     refreshSignal,
-    entries.hasNextPage,
+    entries.fetchedTime,
     entries.paginationPageCount,
-    storyHasNext,
+    storySnapshot,
   ])
   useEffect(
     () => () => {
@@ -360,19 +387,25 @@ export function useNativeTimelineOverlay(
     },
     [key],
   )
-  const loadMore = useCallback(async () => {
-    if (pagingRef.current) return
-    pagingRef.current = true
-    try {
-      await Promise.allSettled([
-        entries.hasNextPage && !entries.isFetchingNextPage ? entries.fetchNextPage() : undefined,
-        reader?.hasNextPage && !reader.failed ? reader.loadMore() : undefined,
-      ])
-    } finally {
-      pagingRef.current = false
-      setAppend((value) => value + 1)
-    }
-  }, [entries, reader])
+  const fetchPages = useCallback(
+    async (originals: boolean, stories: boolean) => {
+      if (pagingRef.current) return
+      pagingRef.current = true
+      try {
+        await Promise.allSettled([
+          originals && entries.hasNextPage && !entries.isFetchingNextPage
+            ? entries.fetchNextPage()
+            : undefined,
+          stories && reader?.hasNextPage && !reader.failed ? reader.loadMore() : undefined,
+        ])
+      } finally {
+        pagingRef.current = false
+        setAppend((value) => value + 1)
+      }
+    },
+    [entries, reader],
+  )
+  const loadMore = useCallback(() => fetchPages(true, true), [fetchPages])
   const refresh = useCallback(() => {
     if (refreshTaskRef.current?.key === key) return refreshTaskRef.current.promise
     let done!: () => void
@@ -396,33 +429,68 @@ export function useNativeTimelineOverlay(
     })
     return promise
   }, [key, reader, entries, refreshPublications])
+  const hasNextPage = entries.hasNextPage || storyHasNext
+  // 以折叠和去重后的可见行判断首屏是否填满；有后续页时不能先显示「全部已读」。
+  const fillingEmpty = !!frame && frame.items.length === 0 && hasNextPage && !entries.error
   useEffect(() => {
     if (
-      current?.autoFill &&
-      !frame?.items.length &&
-      !entries.isLoading &&
-      !entries.isFetchingNextPage &&
-      !reader?.loading &&
-      !entries.error &&
-      (entries.hasNextPage || (!reader?.failed && reader?.hasNextPage))
+      !fillingEmpty ||
+      !current ||
+      !frame ||
+      !ready ||
+      pagingRef.current ||
+      refreshTaskRef.current
     )
-      void loadMore()
-  }, [current, frame, entries, reader, loadMore])
+      return
+    // 两条流共用时间边界。只翻限制当前可见范围的一侧，避免把另一侧的汇总全部取完。
+    const originals = entries.hasNextPage && (!storyHasNext || frame.originalEnd <= frame.storyEnd)
+    const stories = storyHasNext && (!entries.hasNextPage || frame.storyEnd <= frame.originalEnd)
+    if ((originals && entries.isFetchingNextPage) || (stories && reader?.isFetchingNextPage)) return
+    // Promise 可能先于查询状态更新。每个实际游标只自动请求一次，手动刷新可重新尝试。
+    const cursor = JSON.stringify([
+      key,
+      originals ? (Number.isFinite(frame.originalEnd) ? frame.originalEnd : current.pages) : null,
+      stories ? current.storyCursor : null,
+    ])
+    if (lastAutoPageRef.current === cursor) return
+    lastAutoPageRef.current = cursor
+    void fetchPages(originals, stories)
+  }, [
+    fillingEmpty,
+    current,
+    frame,
+    ready,
+    key,
+    entries.hasNextPage,
+    entries.isFetchingNextPage,
+    reader?.isFetchingNextPage,
+    storyHasNext,
+    fetchPages,
+    append,
+  ])
   if (!enabled || !reader) return reader
   const items = frame?.items ?? []
   const selected =
     items.find((item) => readerItemMatchesTarget(item, reader.target)) ?? reader.selected
+  const currentRoundup = !!reader.storyId && isContentRoundup(reader.storyId) && !!reader.deepState
   return {
     ...reader,
     items,
     selected,
-    mutationTarget: selected ?? reader.mutationTarget,
-    selectedRead: selected?.read ?? reader.selectedRead,
-    selectedCollected: selected?.collected ?? reader.selectedCollected,
-    updatesAvailable: !!frame && timelineHasUpdates(frame, uncoveredOriginals),
-    hasNextPage: entries.hasNextPage || (!reader.failed && reader.hasNextPage),
+    // 汇总正文读取最新版本；工具栏匹配深链状态，列表本身继续使用各行版本。
+    mutationTarget: currentRoundup ? reader.mutationTarget : (selected ?? reader.mutationTarget),
+    selectedRead: currentRoundup ? reader.selectedRead : (selected?.read ?? reader.selectedRead),
+    selectedCollected: currentRoundup
+      ? reader.selectedCollected
+      : (selected?.collected ?? reader.selectedCollected),
+    updatesAvailable:
+      !!frame && timelineHasUpdates(frame, originals, coverage, readRoundupsInRange),
+    hasNextPage,
     loading:
-      !current && (entries.isLoading || !publications.ready || (reader.loading && !reader.failed)),
+      fillingEmpty ||
+      (!items.length && entries.isFetching && !entries.error) ||
+      (!current &&
+        (entries.isLoading || !publications.ready || (reader.loading && !reader.failed))),
     isFetchingNextPage: entries.isFetchingNextPage || reader.isFetchingNextPage,
     loadMore,
     refresh,

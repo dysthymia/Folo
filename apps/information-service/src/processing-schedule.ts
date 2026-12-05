@@ -391,6 +391,50 @@ export class ProcessingScheduleStore {
     return ownerId
   }
 
+  // 授权和空闲轮询只需总开关与版本，不展开动态计划的订阅清单。
+  activation() {
+    const row = this.db
+      .prepare(
+        "SELECT revision,json_extract(body,'$.enabled') AS enabled FROM processing_schedule WHERE id=1 AND owner_id=?",
+      )
+      .get(this.owner())
+    return { revision: Number(row?.revision ?? 0), enabled: row?.enabled === 1 }
+  }
+
+  // 总暂停也撤销旧自动队列，不能让历史任务绕过暂停；保留记录与所有处理材料。
+  cancelPausedAutomatic(): { id: string; status: "cancelled" } | null {
+    const config = this.activation()
+    if (!config.revision || config.enabled) return null
+    const queued = this.db
+      .prepare(
+        "SELECT id FROM processing_schedule_triggers WHERE owner_id=? AND kind<>'manual' AND status IN ('pending','running') ORDER BY created_at,id LIMIT 1",
+      )
+      .get(this.ownerId())
+    if (!queued) return null
+    this.db
+      .prepare(
+        "UPDATE processing_schedule_triggers SET status='cancelled',lease_token=NULL,lease_until=NULL,finished_at=?,error='schedule_paused' WHERE owner_id=? AND kind<>'manual' AND status IN ('pending','running')",
+      )
+      .run(new Date().toISOString(), this.ownerId())
+    return { id: String(queued.id), status: "cancelled" }
+  }
+
+  // 暂停自动规则后不做订阅发现或解析规则；只有新的显式手动批次可以唤醒执行器。
+  canRun(): boolean {
+    const config = this.activation()
+    if (!config.revision) return false
+    return (
+      Boolean(config.enabled) ||
+      Boolean(
+        this.db
+          .prepare(
+            "SELECT 1 FROM processing_schedule_triggers WHERE owner_id=? AND kind='manual' AND status IN ('pending','running') LIMIT 1",
+          )
+          .get(this.ownerId()),
+      )
+    )
+  }
+
   snapshot(): ProcessingScheduleSnapshot {
     const ownerId = this.ownerId()
     const row = this.db

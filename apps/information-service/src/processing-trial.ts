@@ -2,10 +2,12 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises"
 
 import {
   compileInstructions,
+  legacyProcessingRules,
   matchConditions,
   requiredSemanticTagIds,
   ruleInputFor,
   ruleSetSchema,
+  ruleUsesAI,
 } from "@follow/information-core"
 import { join } from "pathe"
 import { z } from "zod"
@@ -42,6 +44,7 @@ import {
 import { applySemanticTransforms } from "./processing-semantic-transform"
 import { sourceText } from "./service"
 import type { Store } from "./store"
+import { attachXDimMatches, isXDimRule } from "./x-dim-matches"
 
 const requestSchema = z
   .object({
@@ -69,11 +72,19 @@ export class ProcessingTrialError extends Error {
 function displayResult(
   decision: Pick<
     ProcessingDecision,
-    "title" | "summary" | "status" | "reason" | "policy" | "facts"
+    "title" | "summary" | "status" | "reason" | "policy" | "facts" | "xDimMatches"
   >,
 ) {
   const { title, summary, status, reason, policy, facts } = decision
-  return { title, summary, status, reason, policy, facts }
+  return {
+    title,
+    summary,
+    status,
+    reason,
+    policy,
+    facts,
+    ...(decision.xDimMatches && { xDimMatches: decision.xDimMatches }),
+  }
 }
 
 // 试运行复用正式模型、分块、引用及策略解析；只写用量账本，不修改规则、队列或已发布结果。
@@ -93,6 +104,71 @@ export class ProcessingTrial {
     const request = requestSchema.parse(body)
     const { store } = this.options
     const ownerId = store.ownerId
+    const enabledActions = request.config.rules
+      .filter((rule) => rule.enabled)
+      .flatMap((rule) => rule.actions)
+    if (
+      request.config.rules.some((rule) =>
+        rule.actions.some((action) => action.type === "group_entries"),
+      )
+    ) {
+      if (
+        !request.config.rules.some(isXDimRule) &&
+        enabledActions.every(
+          (action) => action.type === "group_entries" || !ruleUsesAI({ actions: [action] }),
+        )
+      ) {
+        const source = store.sources().find((item) => item.key === request.sourceKey)
+        const original = store.contentRoundups.previewSample(request.sourceKey, request.entryId)
+        if (!ownerId || request.config.ownerId !== ownerId || !source || !original)
+          throw new ProcessingTrialError("invalid_target")
+        const groups = store.contentRoundups.preview(
+          request.sourceKey,
+          request.entryId,
+          request.config.rules,
+        )
+        // 汇总试运行展示当前轻量材料能组成的卡片；即使尚无标签也不唤醒正文模型。
+        const result = (cards: typeof groups) => ({
+          title: original.title,
+          summary: cards
+            .map((card) =>
+              [card.title, ...card.sources.slice(0, 50).map((member) => member.title)].join("\n"),
+            )
+            .join("\n\n"),
+          status: cards.length ? ("hide" as const) : ("keep" as const),
+          reason: cards.length
+            ? "原文将合并到汇总并标为已读"
+            : "当前标签和规则范围内尚无可汇总的条目",
+          facts: [],
+          policy: {},
+        })
+        const active = store.automation.effective()
+        const before =
+          active.config &&
+          store.contentRoundups.preview(request.sourceKey, request.entryId, active.config.rules)
+        return {
+          entryId: request.entryId,
+          sourceKey: request.sourceKey,
+          original,
+          before: before?.length ? result(before) : null,
+          beforeReleaseVersion: active.releaseVersion,
+          after: result(groups),
+          model: "本地主题标签",
+          usage: null,
+          aggregation: [],
+        }
+      }
+      // 混合试运行里的其他动作沿用原执行器，轻量汇总从模型指令和候选范围中移除。
+      request.config = {
+        ...request.config,
+        rules: request.config.rules.flatMap((rule) => {
+          const actions = rule.actions.filter((action) => action.type !== "group_entries")
+          return actions.length ? [{ ...rule, actions }] : []
+        }),
+      }
+    }
+    // 内容引擎独立运行，单条试跑按与正式领取一致的规则集选择模型。
+    request.config = legacyProcessingRules(request.config)
     const input = store.automation.current(request.sourceKey, request.entryId)
     if (
       !ownerId ||
@@ -120,8 +196,30 @@ export class ProcessingTrial {
       const context = processingRuleInput(store, request.sourceKey, entry, text, true)
       const metadataVersion = store.subscriptionTags.snapshot().revision
       const instructions = compileInstructions(request.config, context)
-      const published = store.processingState.published()
-      const before = published.find((item) => item.input.seq === input.seq)
+      // 常规单条试跑只点读当前结果，聚合预览确需候选时再读取候选集。
+      const before = store.processingState.published([input.seq])[0]
+      // 在模型调用前冻结有效决定身份，避免等待期间换入新决定。
+      const validSeqs = new Set(
+        [...store.processingState.publishedDiagnosticSummaries()].map((item) => item.seq),
+      )
+      const pointers = store.processingState
+        .publishedPointers()
+        .filter((item) => validSeqs.has(item.seq))
+      const published = {
+        *[Symbol.iterator]() {
+          for (let offset = 0; offset < pointers.length; offset += 32) {
+            const batch = pointers.slice(offset, offset + 32)
+            const decisions = store.processingState.published(batch.map((item) => item.seq))
+            const actual = new Map(decisions.map((item) => [item.input.seq, item]))
+            for (const pointer of batch) {
+              const item = actual.get(pointer.seq)
+              if (!item || item.decisionId !== pointer.decisionId)
+                throw new ProcessingTrialError("stale_target")
+              yield item
+            }
+          }
+        },
+      }
       const ai = await this.options.aiConfig.read()
       const settings = ai.decisions ? decisionsSettings(ai.decisions) : defaultDecisionsSettings
       const pureDecisions =
@@ -311,6 +409,17 @@ export class ProcessingTrial {
         // 长文仍保留原文阅读，不把试运行综合产物变成替代正文。
         if (temporary) decision.policy.rewrite = "deny"
       }
+      // 试跑使用编辑中的规则版本，只返回展示结论，不写入正式决定或标签。
+      decision = await attachXDimMatches({
+        config: request.config,
+        decision,
+        entry: input.body,
+        purpose: "preview",
+        text,
+        aiConfig: this.options.aiConfig,
+        runtimeDir: this.options.runtimeDir,
+        signal,
+      })
       const current = store.automation.current(request.sourceKey, request.entryId)
       // 模型返回前账号、正文或标签已变化时丢弃结果，不能展示旧授权范围的试运行。
       if (
@@ -325,32 +434,49 @@ export class ProcessingTrial {
       const evaluated = decision.semanticProfile
         ? compileInstructions(request.config, decision.context)
         : instructions
+      const needsCandidates =
+        after.policy.aggregation !== "deny" &&
+        evaluated.aggregates.some(
+          (rule) =>
+            matchConditions(rule.scope, ruleInputFor(rule.ruleId, decision.context)).state ===
+            "match",
+        )
+      // 每条聚合规则重复遍历小批候选，只保留展示所需的前 50 项。
       const aggregation = evaluated.aggregates.map((rule) => {
-        const candidates =
-          after.policy.aggregation === "deny" ||
-          matchConditions(rule.scope, ruleInputFor(rule.ruleId, decision.context)).state !== "match"
-            ? []
-            : published.filter(
-                (item) =>
-                  item.input.seq !== input.seq &&
-                  inputReadState(item.input, store.entry.bind(store)) === false &&
-                  item.decision.policy.aggregation !== "deny" &&
-                  item.decision.status !== "needs_context" &&
-                  !store.stories.isMaterialWithdrawn(item.input.seq) &&
-                  matchConditions(rule.scope, ruleInputFor(rule.ruleId, item.decision.context))
-                    .state === "match",
-              )
-        return {
-          ruleId: rule.ruleId,
-          mode: rule.mode,
-          count: candidates.length,
-          candidates: candidates.slice(0, 50).map((item) => ({
-            inputSeq: item.input.seq,
-            title: item.decision.title,
-            sourceKey: item.input.sourceKey,
-            entryId: item.input.itemId,
-          })),
+        let count = 0
+        const candidates: Array<{
+          inputSeq: number
+          title: string
+          sourceKey: string
+          entryId: string
+        }> = []
+        if (
+          needsCandidates &&
+          after.policy.aggregation !== "deny" &&
+          matchConditions(rule.scope, ruleInputFor(rule.ruleId, decision.context)).state === "match"
+        ) {
+          for (const item of published) {
+            if (
+              item.input.seq === input.seq ||
+              inputReadState(item.input, store.entry.bind(store)) !== false ||
+              item.decision.policy.aggregation === "deny" ||
+              item.decision.status === "needs_context" ||
+              store.stories.isMaterialWithdrawn(item.input.seq) ||
+              matchConditions(rule.scope, ruleInputFor(rule.ruleId, item.decision.context))
+                .state !== "match"
+            )
+              continue
+            count++
+            if (candidates.length < 50)
+              candidates.push({
+                inputSeq: item.input.seq,
+                title: item.decision.title,
+                sourceKey: item.input.sourceKey,
+                entryId: item.input.itemId,
+              })
+          }
         }
+        return { ruleId: rule.ruleId, mode: rule.mode, count, candidates }
       })
       return {
         entryId: input.itemId,

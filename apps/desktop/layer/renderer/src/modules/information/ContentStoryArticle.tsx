@@ -1,74 +1,27 @@
 import { useWhoami } from "@follow/store/user/hooks"
-import { useUserStore } from "@follow/store/user/store"
 import { useEffect, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 
 import type { ContentStoryDigest } from "./content-stories-client"
 import { loadContentStory, restoreContentStorySource } from "./content-stories-client"
-import { getInformationReleaseMismatch } from "./request-init"
 
 // 引用地址必须为网页 URL；模型文本始终作为 React 文本节点，绝不注入 HTML。
 const originalUrl = (value: string | null) =>
   value && /^https?:\/\//iu.test(value) ? value : undefined
 
-type ContentStoryArticleProps = {
-  storyId: string
-  revision?: number
-  onReady?: (revision: number) => void
-}
-
-const digestCache = new Map<string, { digest: ContentStoryDigest; expiresAt: number }>()
-const digestCacheLimit = 24
-const digestCacheTtlMs = 5 * 60_000
-const digestLoadTimeoutMs = 10_000
-let digestAccountGeneration = 0
-const digestKey = (owner: string | undefined, storyId: string, revision?: number) =>
-  JSON.stringify([owner, storyId, revision])
-
-// 正文只存于当前页面内存；切换账号或退出登录时清空，包括之后重新登录同一账号。
-useUserStore.subscribe((next, previous) => {
-  if (next.whoami?.id === previous.whoami?.id) return
-  digestAccountGeneration++
-  digestCache.clear()
-})
-
-function cachedDigest(owner: string | undefined, storyId: string, revision?: number) {
-  // 未知修订时必须向服务端读取最新版本，不能把旧缓存当作最新正文。
-  if (!owner || revision === undefined || getInformationReleaseMismatch()) return null
-  const entry = digestCache.get(digestKey(owner, storyId, revision))
-  return entry && entry.expiresAt > Date.now() ? entry.digest : null
-}
-
-function rememberDigest(owner: string, digest: ContentStoryDigest) {
-  if (getInformationReleaseMismatch()) return
-  const key = digestKey(owner, digest.id, digest.revision)
-  digestCache.delete(key)
-  digestCache.set(key, { digest, expiresAt: Date.now() + digestCacheTtlMs })
-  const oldest = digestCache.keys().next().value
-  if (digestCache.size > digestCacheLimit && oldest !== undefined) digestCache.delete(oldest)
-}
-
 /** 已发布综述使用正常阅读版面，正文、原文引用和纠错都绑定实际展示的修订。 */
-export function ContentStoryArticle(props: ContentStoryArticleProps) {
-  const owner = useWhoami()?.id
-  // 文章、版本或账号更换时隔离阅读状态，不让上一条正文短暂出现在新条目中。
-  return (
-    <ContentStoryArticleBody
-      key={digestKey(owner, props.storyId, props.revision)}
-      owner={owner}
-      {...props}
-    />
-  )
-}
-
-function ContentStoryArticleBody({
+export function ContentStoryArticle({
   storyId,
   revision,
   onReady,
-  owner,
-}: ContentStoryArticleProps & { owner: string | undefined }) {
+}: {
+  storyId: string
+  revision?: number
+  onReady?: (revision: number) => void
+}) {
+  const owner = useWhoami()?.id
   const { t } = useTranslation("app")
-  const [digest, setDigest] = useState(() => cachedDigest(owner, storyId, revision))
+  const [digest, setDigest] = useState<ContentStoryDigest | null>(null)
   const [failed, setFailed] = useState(false)
   const [retry, setRetry] = useState(0)
   const [restored, setRestored] = useState<string[]>([])
@@ -77,44 +30,28 @@ function ContentStoryArticleBody({
   const readyRef = useRef(onReady)
   readyRef.current = onReady
   const restoreRef = useRef<AbortController | null>(null)
-  useEffect(() => () => restoreRef.current?.abort(), [])
   useEffect(() => {
-    setFailed(false)
-    const cached = cachedDigest(owner, storyId, revision)
-    if (cached) {
-      setDigest(cached)
-      readyRef.current?.(cached.revision)
-      return
-    }
     setDigest(null)
-    const accountGeneration = digestAccountGeneration
+    setFailed(false)
+    setRestored([])
+    setRestoring(null)
+    setRestoreFailed(false)
+    if (!owner) return
     const controller = new AbortController()
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(digestLoadTimeoutMs)])
-    // 即使还在等账号或共享会话，超时也立即显示重试入口，不等底层请求返回。
-    const onAbort = () => {
-      if (!controller.signal.aborted) setFailed(true)
-    }
-    signal.addEventListener("abort", onAbort, { once: true })
-    if (owner) {
-      void loadContentStory(storyId, signal, revision)
-        .then((response) => {
-          if (signal.aborted) return
-          // 注销后才返回的正文不能重新填入缓存，也不能确认旧请求已读。
-          if (accountGeneration !== digestAccountGeneration) throw new Error("Changed account")
-          if (response.id !== storyId || (revision !== undefined && response.revision !== revision))
-            throw new Error("Changed published content story")
-          rememberDigest(owner, response)
-          setDigest(response)
-          readyRef.current?.(response.revision)
-        })
-        .catch(() => {
-          if (!signal.aborted) setFailed(true)
-        })
-        .finally(() => signal.removeEventListener("abort", onAbort))
-    }
+    void loadContentStory(storyId, controller.signal, revision)
+      .then((response) => {
+        if (controller.signal.aborted) return
+        if (response.id !== storyId || (revision && response.revision !== revision))
+          throw new Error("Changed published content story")
+        setDigest(response)
+        readyRef.current?.(response.revision)
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true)
+      })
     return () => {
-      signal.removeEventListener("abort", onAbort)
       controller.abort()
+      restoreRef.current?.abort()
     }
   }, [owner, storyId, revision, retry])
   const restore = async (itemId: string) => {

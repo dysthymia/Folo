@@ -1,3 +1,4 @@
+import type { InformationSource } from "@follow/information-core"
 import type { EntryListRequest } from "@follow-app/client-sdk"
 import { FollowClient } from "@follow-app/client-sdk"
 import { z } from "zod"
@@ -6,23 +7,7 @@ import { inspectMaterialContext, requiredMaterialLinks } from "./material-contex
 import type { PublicArticle } from "./public-article"
 import { PublicArticleError, readPublicArticle } from "./public-article"
 
-export type Source = {
-  key: string
-  kind: "feed" | "list" | "inbox" | "x_search"
-  id: string
-  title: string
-  view: number
-  category: string | null
-  /** 订阅在主时间线的隐藏设置，供自动化选源使用。 */
-  hideFromTimeline?: boolean
-  siteUrl?: string | null
-  feedUrl?: string | null
-  platform?: string | null
-  // 生成综述来源只用于阅读投影，禁止重新进入原文采集。
-  origin?: "original" | "generated"
-  xUserId?: string | null
-  xUsername?: string | null
-}
+export type Source = InformationSource
 
 export type LinkedMaterial = {
   url: string
@@ -311,10 +296,139 @@ export class FoloReader {
     if (!entryIds.length || entryIds.length > 50 || entryIds.some((id) => !/^\d+$/u.test(id)))
       throw new FoloReadError("invalid-input")
     const result = parse(
-      z.object({ code: z.number() }),
+      z.object({ code: z.number(), lastSyncId: z.number().int().nonnegative().optional() }),
       await this.request(() => this.client.api.reads.markAsRead({ entryIds, isInbox }, { signal })),
     )
     if (result.code !== 0) throw new FoloReadError("upstream")
+    return result.lastSyncId
+  }
+
+  async readSyncHead(signal: AbortSignal) {
+    const result = data(
+      z.object({ lastSyncId: z.number().int().nonnegative() }),
+      await this.request(() => this.client.api.sync.state(undefined, { signal })),
+    )
+    return result.lastSyncId
+  }
+
+  async readChanges(cursor: number, signal: AbortSignal) {
+    // 与 Folo 客户端共用账号变更日志，只消费已提交的原文读态变更。
+    const result = data(
+      z.object({
+        actions: z.array(
+          z.object({
+            id: z.number().int().nonnegative(),
+            model: z.string(),
+            action: z.string(),
+            data: z.unknown(),
+          }),
+        ),
+        lastSyncId: z.number().int().nonnegative(),
+        hasMore: z.boolean(),
+        reset: z.boolean(),
+      }),
+      await this.request(() =>
+        this.client.api.sync.delta({ lastSyncId: cursor, limit: 200 }, { signal }),
+      ),
+    )
+    const changes: { syncId: number; inbox: boolean; ids: string[]; read: boolean }[] = []
+    if (!result.reset) {
+      let last = cursor
+      for (const action of result.actions) {
+        if (action.id <= last || action.id > result.lastSyncId)
+          throw new FoloReadError("invalid-response")
+        last = action.id
+        if (action.model !== "timeline" || action.action !== "U") continue
+        const value = parse(
+          z.object({
+            entryIds: z.array(identifier),
+            read: z.boolean(),
+            isInbox: z.boolean().optional(),
+          }),
+          action.data,
+        )
+        changes.push({
+          syncId: action.id,
+          inbox: value.isInbox === true,
+          ids: value.entryIds,
+          read: value.read,
+        })
+      }
+      if (result.lastSyncId < cursor || (result.hasMore && result.lastSyncId === cursor))
+        throw new FoloReadError("invalid-response")
+    }
+    return { changes, cursor: result.lastSyncId, more: result.hasMore, reset: result.reset }
+  }
+
+  async originalReadPage(
+    target: { sourceKey: string; publishedAt: string; id: string },
+    signal: AbortSignal,
+  ) {
+    // 单篇详情不返回账号读态，按目标发布时间读取附近一页，只保留条目 ID 和明确的读态。
+    const match = /^(feed|inbox|list)\/([^/\s]+)$/u.exec(target.sourceKey)
+    if (!match || !Number.isFinite(Date.parse(target.publishedAt)))
+      throw new FoloReadError("invalid-input")
+    const [, kind, id] = match
+    const publishedAfter = new Date(Date.parse(target.publishedAt) + 1).toISOString()
+    const params = { limit: 100, publishedAfter }
+    const page = async (filter?: "unread" | "archive") => {
+      const response = await this.request(() =>
+        kind === "inbox"
+          ? this.client.api.entries.inbox.list({ ...params, inboxId: id! }, { signal })
+          : this.client.api.entries.list(
+              {
+                ...params,
+                ...(kind === "list" ? { listId: id } : { feedId: id }),
+                ...(filter === "unread" && { read: false }),
+                ...(filter === "archive" && { isArchived: true }),
+                withContent: false,
+              },
+              { signal },
+            ),
+      )
+      const rows = data(
+        z.array(
+          z.object({
+            entries: z.object({ id: identifier, publishedAt: timestamp }),
+            feeds: z.object({ id: identifier, type: z.string() }),
+            read: z.boolean().nullish(),
+          }),
+        ),
+        response,
+      )
+      return rows.map((row) => {
+        if (
+          row.feeds.type !== (kind === "inbox" ? "inbox" : "feed") ||
+          (kind !== "list" && row.feeds.id !== id) ||
+          (filter === "unread" && row.read !== false)
+        )
+          throw new FoloReadError("invalid-response")
+        return { id: row.entries.id, read: row.read ?? null, publishedAt: row.entries.publishedAt }
+      })
+    }
+    const ordinary = await page()
+    const result = ordinary.map(({ id, read }) => ({ id, read }))
+    if (kind !== "feed" || result.some((row) => row.id === target.id && row.read !== null))
+      return result
+    // 归档页对仍然未读的原文也返回 true。只有官方未读页完整覆盖该原文的时间，
+    // 且同一来源的归档页明确返回这篇原文，才能确认它当前不在账号的未读条目中。
+    const unread = await page("unread")
+    const found = unread.find((row) => row.id === target.id)
+    if (found) return [...result, { id: found.id, read: false }]
+    const oldest = unread.at(-1)
+    if (
+      unread.length >= params.limit &&
+      oldest &&
+      Date.parse(oldest.publishedAt) >= Date.parse(target.publishedAt)
+    )
+      return result
+    const archived = (await page("archive")).find(
+      (row) =>
+        row.id === target.id &&
+        row.read === true &&
+        Date.parse(row.publishedAt) === Date.parse(target.publishedAt),
+    )
+    return archived ? [...result, { id: archived.id, read: true }] : result
   }
 
   async sources(): Promise<Source[]> {

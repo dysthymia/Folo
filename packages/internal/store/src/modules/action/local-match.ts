@@ -1,4 +1,5 @@
 import type { RuleInput, TagAssessment } from "@follow/information-core"
+import { visibleLength, xStatusId } from "@follow/information-core"
 import type { ActionFeedField, ActionFilterItem, ActionOperation } from "@follow-app/client-sdk"
 
 import { isEntryStarred } from "../collection/getter"
@@ -41,6 +42,38 @@ const sumAttachmentDuration = (entry: EntryModel) =>
 
 const buildEntryContent = (entry: EntryModel) =>
   [entry.description, entry.content, entry.readabilityContent].filter(Boolean).join("\n")
+
+// 列表 description 是预览，不代表全文；仅解析官方同步的原正文，显式截断不计长度。
+const inspectEntryBody = (content: string | null | undefined) => {
+  if (!content?.trim() || typeof document === "undefined") return null
+  const template = document.createElement("template")
+  template.innerHTML = content
+  const contextual = template.content.querySelector("blockquote") !== null
+  const htmlMedia =
+    template.content.querySelector("img,video,audio,picture,source,iframe,svg") !== null ||
+    [...template.content.querySelectorAll("a[href]")].some((link) =>
+      /^(?:https?:)?\/\/(?:pic\.twitter\.com|pbs\.twimg\.com|video\.twimg\.com)\//iu.test(
+        link.getAttribute("href") ?? "",
+      ),
+    )
+  for (const element of template.content.querySelectorAll("script,style,noscript,iframe"))
+    element.remove()
+  for (const element of template.content.querySelectorAll("p,div,br,li,h1,h2,h3,article,section"))
+    element.append("\n")
+  const text = (template.content.textContent ?? "").trim()
+  const incomplete =
+    /\b(?:show more|tweet unavailable|thread continues)\b|显示更多|展开全文|串文未完|线程内容未加载|引用原帖(?:未读取|不可用|见链接)|原帖不可用|(?:…|\.{3})$/iu.test(
+      text,
+    )
+  if (!text || incomplete) return null
+  // 串文、引用和依赖外链的材料由后台核验，不以客户端预览代替它们。
+  const relatedMaterial =
+    contextual ||
+    /(?:^|\n)\s*\d+\/(?:[2-9]|[1-9]\d+)\s|详见|原文见|正文见|全文见|read (?:the )?(?:full|complete)/iu.test(
+      text,
+    )
+  return { text, htmlMedia, relatedMaterial }
+}
 
 const getSubscriptionTitle = (subscription: SubscriptionModel | undefined, feedTitle: string) =>
   getTextValue(subscription?.title) || feedTitle
@@ -229,6 +262,7 @@ export const getLocalActionMatchedRules = (entryId: string) => getLocalMatchedRu
 export const getPublishedLocalActionResult = (
   entryId: string,
   entryTags?: readonly TagAssessment[] | null,
+  includeXText = true,
 ) => {
   const { snapshot } = usePublishedLocalFilterStore.getState()
   const { ownerKey, isHydrated } = useLocalActionStore.getState()
@@ -251,6 +285,19 @@ export const getPublishedLocalActionResult = (
         ? list.feedIds.includes(entry.feedId)
         : null
   }
+  const needsXBody =
+    includeXText &&
+    sourceKind === "feed" &&
+    !!entrySourceId &&
+    xStatusId(entry.url) !== null &&
+    snapshot.ruleSet.rules.some(
+      (rule) =>
+        rule.enabled &&
+        rule.actions.some(
+          (action) => action.type === "local_filter" && action.reviewMedia === "x_post",
+        ),
+    )
+  const body = needsXBody ? inspectEntryBody(entry.content) : null
   const input: RuleInput = {
     source_id: sourceId,
     contextId: sourceId ?? entryId,
@@ -279,19 +326,36 @@ export const getPublishedLocalActionResult = (
         : null,
     list_id: listMembership,
   }
-  return evaluatePublishedLocalFilters(snapshot.ruleSet, input)
+  // 只为 X 虚化补全原帖字段，不能给已有屏蔽／静音规则增加新的命中范围。
+  const xTextInput: RuleInput | undefined =
+    body &&
+    !body.relatedMaterial &&
+    !body.htmlMedia &&
+    context.entryMediaLength === 0 &&
+    !entry.attachments?.length
+      ? {
+          ...input,
+          platform: "x",
+          content_completeness: "complete",
+          visible_length: visibleLength(body.text, true),
+          entry_content: body.text,
+          // 通用标签还未在本机核验原帖版本；X 标签分支由含正文证据的后台结果决定。
+          entry_tag: null,
+        }
+      : undefined
+  return evaluatePublishedLocalFilters(snapshot.ruleSet, input, xTextInput)
 }
 
 export const isEntryBlockedByLocalActions = (entryId: string) =>
   getLocalMatchedRules(entryId).some((rule) => rule.result.block) ||
-  getPublishedLocalActionResult(entryId).blocked
+  getPublishedLocalActionResult(entryId, undefined, false).blocked
 
 export const isEntrySilencedByLocalActions = (entryId: string) => {
   if (isEntryBlockedByLocalActions(entryId)) return false
 
   return (
     getLocalMatchedRules(entryId).some((rule) => rule.result.silence) ||
-    getPublishedLocalActionResult(entryId).silenced
+    getPublishedLocalActionResult(entryId, undefined, false).silenced
   )
 }
 

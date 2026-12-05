@@ -78,7 +78,10 @@ export type StoryRepairResult = {
 export type StoryRepairOptions = {
   /** 列表事件只修复包含本次条目身份的既有 Story。 */
   targets?: readonly { sourceKey: string; itemId: string }[]
-  decisions: PublishedDecision[]
+  /** 可重复遍历的结果，修复只保留原 Story 身份对应的材料。 */
+  decisions: Iterable<PublishedDecision>
+  /** 修复按原身份查询当前代际，历史成员失效后仍能找到同条目的新版本。 */
+  decisionsForOrigins?: (origins: RepairingStory["memberOrigins"]) => Iterable<PublishedDecision>
   currentEntry?: ProcessingReadStateLookup
   // 兼容已有调用；接线后应传 releases，避免把最新规则套到历史 Story。
   ruleSets: RuleSet[]
@@ -104,7 +107,10 @@ export async function runStoryRepair(options: StoryRepairOptions): Promise<Story
       result.pending.push({ storyId: target.story.id, reason: "aborted" })
       continue
     }
-    const mapped = currentOriginCandidates(target, options.decisions)
+    const mapped = currentOriginCandidates(
+      target,
+      options.decisionsForOrigins?.(target.memberOrigins) ?? options.decisions,
+    )
     if (
       options.targets &&
       !mapped.some((candidate) =>
@@ -310,11 +316,15 @@ function findAction(
   return null
 }
 
-function currentOriginCandidates(target: RepairingStory, decisions: PublishedDecision[]) {
+function currentOriginCandidates(target: RepairingStory, decisions: Iterable<PublishedDecision>) {
+  const origins = new Set(
+    target.memberOrigins.map((origin) => `${origin.sourceKey}\u0000${origin.itemId}`),
+  )
   const byOrigin = new Map<string, PublishedDecision>()
   for (const decision of decisions) {
-    if (!eligible(decision)) continue
     const key = `${decision.input.sourceKey}\u0000${decision.input.itemId}`
+    // 无关材料不能被每个待修复 Story 的临时索引继续保留。
+    if (!origins.has(key) || !eligible(decision)) continue
     byOrigin.set(key, decision)
   }
   return target.memberOrigins.flatMap((origin) => {

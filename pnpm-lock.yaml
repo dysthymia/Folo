@@ -680,6 +680,9 @@ importers:
       '@lexical/react':
         specifier: 0.51.0
         version: 0.51.0(react-dom@19.2.8(react@19.2.8))(react@19.2.8)(typescript@6.0.3)(yjs@13.6.29)
+      '@noble/hashes':
+        specifier: 2.4.0
+        version: 2.4.0
       '@number-flow/react':
         specifier: 0.6.2
         version: 0.6.2(react-dom@19.2.8(react@19.2.8))(react@19.2.8)

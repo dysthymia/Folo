@@ -4,19 +4,37 @@ import type { DatabaseSync } from "node:sqlite"
 import { z } from "zod"
 
 import type { ContentAutomationPolicy } from "./content-automation-policy"
+import { ContentOriginalReads } from "./content-original-reads"
+import type {
+  ContentRoundupClassification,
+  ContentRoundupEntity,
+} from "./content-roundup-classification"
+import { ContentRoundupProfiles } from "./content-roundup-classification"
 import type { SourceEntry } from "./folo"
 import { sourceText } from "./service"
 
 export const CONTENT_TAG_VERSION = 1
 export const CONTENT_TAG_BATCH_SIZE = 8
 export const CONTENT_TAG_WAVE_BATCHES = 5
-const READ_WINDOW_MS = 48 * 60 * 60 * 1000
+export const CONTENT_TAG_READ_WINDOW_MS = 48 * 60 * 60 * 1000
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 const text = (value: string) => value.normalize("NFKC").replaceAll(/\s+/gu, " ").trim()
 const nameKey = (value: string) =>
   text(value)
     .toLowerCase()
     .replaceAll(/[\p{P}\s]+/gu, "")
+
+// 仅替换标签结尾同义的事件动作，主体和「传闻」「核实」等限定仍参与精确匹配。
+const deathEventVerbs = ["逝世", "去世", "离世", "辞世"]
+function equivalentNameKeys(key: string) {
+  const ending = deathEventVerbs.find((verb) => key.endsWith(verb) && key.length > verb.length)
+  return ending ? deathEventVerbs.map((verb) => key.slice(0, -ending.length) + verb) : []
+}
+
+// 在途旧 ID、历史命名及已付费的结果缓存都在同一次索引查询中解析到规范标签。
+const resolvedLabelSql = `SELECT c.id,c.name FROM content_tag_labels l
+  LEFT JOIN content_tag_aliases a ON a.owner_id=l.owner_id AND a.label_id=l.id
+  JOIN content_tag_labels c ON c.owner_id=l.owner_id AND c.id=coalesce(a.canonical_id,l.id)`
 
 export const contentTagEntrySchema = z
   .object({
@@ -33,6 +51,8 @@ export const contentTagEntrySchema = z
   })
   .strict()
 export type ContentTagEntry = z.infer<typeof contentTagEntrySchema>
+export const dedupeMetadataFields = ["author", "language", "collected", "feedId", "feedKind", "mediaLength", "attachmentsDuration", "updatedAt"] as const
+
 type IndexedTagEntry = ContentTagEntry &
   Pick<
     SourceEntry,
@@ -83,7 +103,23 @@ export const contentTagRequestSchema = z
 export const contentTagRefsSchema = z
   .array(contentTagEntrySchema.pick({ id: true, sourceKey: true }))
   .max(100)
-export type ContentTag = { id: string; name: string }
+export type ContentTag = { id: string; name: string; kind?: "person" | "organization" }
+// 实体与内容标签使用各自的 ID，同名时阅读页与原文接口只展示一次。
+export function contentTagDisplayLabels(
+  narrow: ContentTag[],
+  entities: ContentTag[],
+): ContentTag[] {
+  const names = new Set(narrow.map((label) => nameKey(label.name)))
+  const labels = [...narrow]
+  for (const entity of entities) {
+    const key = nameKey(entity.name)
+    if (!names.has(key)) {
+      labels.push(entity)
+      names.add(key)
+    }
+  }
+  return labels
+}
 // 候选语境只供后台模型核验，不改变客户端文章标签的数据结构。
 export type ContentTagCandidate = ContentTag & {
   examples: { title: string; publishedAt: string; description: string }[]
@@ -126,11 +162,13 @@ export function contentTagEligible(
   const published = Date.parse(entry.publishedAt)
   return (
     published <= now &&
-    (entry.read === false || (entry.read === true && published >= now - READ_WINDOW_MS))
+    (entry.read === false || (entry.read === true && published >= now - CONTENT_TAG_READ_WINDOW_MS))
   )
 }
 
 export class ContentTagStore {
+  readonly originalReads: ContentOriginalReads
+  private readonly roundupProfiles: ContentRoundupProfiles
   private scopeVersion = ""
   private scopeCursor: number | null = 0
 
@@ -158,6 +196,10 @@ export class ContentTagStore {
         owner_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, name_key TEXT NOT NULL,
         PRIMARY KEY(owner_id,id), UNIQUE(owner_id,name_key)
       );
+      CREATE TABLE IF NOT EXISTS content_tag_aliases (
+        owner_id TEXT NOT NULL,label_id TEXT NOT NULL,canonical_id TEXT NOT NULL,
+        PRIMARY KEY(owner_id,label_id),CHECK(label_id<>canonical_id)
+      );
       CREATE TABLE IF NOT EXISTS content_tag_terms (
         owner_id TEXT NOT NULL, term TEXT NOT NULL, label_id TEXT NOT NULL,
         PRIMARY KEY(owner_id,term,label_id)
@@ -173,6 +215,14 @@ export class ContentTagStore {
         status TEXT NOT NULL, item_count INTEGER NOT NULL, model TEXT, duration_ms INTEGER, usage TEXT
       );
     `)
+    this.roundupProfiles = new ContentRoundupProfiles(db, contentTagTerms)
+    this.originalReads = new ContentOriginalReads(
+      db,
+      (entry, now) =>
+        contentTagEligible(entry, now) &&
+        Boolean(entry.title || entry.description || entry.content) &&
+        this.canPrepare(entry),
+    )
   }
 
   private row(owner: string, sourceKey: string, id: string) {
@@ -183,8 +233,12 @@ export class ContentTagStore {
 
   query(refs: readonly Pick<ContentTagEntry, "id" | "sourceKey">[]): ContentTagView[] {
     const owner = this.ownerId()
+    // 原文接口按当前指纹附上实体；标签成员表仍仅包含去重和综述所需的一至两个窄标签。
+    const lookup = this.db.prepare(`SELECT i.status,i.labels,i.payload,p.entity_labels
+      FROM content_tag_items i LEFT JOIN content_tag_roundup_profiles p
+      USING(owner_id,identity_key,fingerprint) WHERE i.owner_id=? AND i.source_key=? AND i.item_id=?`)
     return refs.map(({ id, sourceKey }) => {
-      const row = owner ? this.row(owner, sourceKey, id) : undefined
+      const row = owner ? lookup.get(owner, sourceKey, id) : undefined
       const excluded =
         !!row &&
         this.policy &&
@@ -194,11 +248,16 @@ export class ContentTagStore {
             JSON.parse(String(row.payload)) as ContentTagEntry,
           ) ?? this.policy.allows("tags", JSON.parse(String(row.payload)) as ContentTagEntry)
         )
+      const labels: ContentTag[] = !excluded && row ? JSON.parse(String(row.labels)) : []
+      const entities: ContentTag[] =
+        !excluded && row?.status === "ready" && row.entity_labels
+          ? JSON.parse(String(row.entity_labels))
+          : []
       return {
         id,
         sourceKey,
         status: excluded ? "excluded" : row ? (String(row.status) as Status) : "missing",
-        labels: !excluded && row ? (JSON.parse(String(row.labels)) as ContentTag[]) : [],
+        labels: contentTagDisplayLabels(labels, entities),
       }
     })
   }
@@ -268,10 +327,13 @@ export class ContentTagStore {
       for (const incoming of entries) {
         const old = this.row(owner, incoming.sourceKey, incoming.id)
         const previous = old ? (JSON.parse(String(old.payload)) as IndexedTagEntry) : undefined
+        const officialRead = this.originalReads.known(owner, incoming.sourceKey, incoming.id)
         // 列表没有正文时保留已缓存材料，不能因切回列表反复使完整版本失效。
         const entry: IndexedTagEntry = {
           ...previous,
           ...incoming,
+          // 列表和预取可能缓冲了旧页；材料可复用，读态沿用最近一次官方核对。
+          read: officialRead === undefined ? incoming.read : officialRead,
           publishedAt: new Date(incoming.publishedAt).toISOString(),
           insertedAt: incoming.insertedAt ?? previous?.insertedAt,
           title: text(incoming.title).slice(0, 500),
@@ -312,13 +374,14 @@ export class ContentTagStore {
           contentTagEligible(entry, now) &&
           Boolean(entry.title || entry.description || entry.content) &&
           this.canPrepare(entry)
-        if (old?.fingerprint === fingerprint) {
+        if (old?.fingerprint === fingerprint && old.identity_key === identity) {
           // 读态只更新资格和关联索引，不进入模型缓存指纹，也不重置失败尝试。
           if (
             old.read_state !== read ||
             old.published_at !== entry.publishedAt ||
             previous?.materialVersion !== entry.materialVersion ||
             previous?.content !== entry.content ||
+            dedupeMetadataFields.some((field) => previous?.[field] !== entry[field]) ||
             (incoming.previewBased === true && String(old.payload) !== JSON.stringify(entry)) ||
             (eligible && old.status === "missing")
           ) {
@@ -376,6 +439,12 @@ export class ContentTagStore {
             labels,
             now,
           )
+        if (
+          !old &&
+          officialRead === undefined &&
+          Date.parse(entry.publishedAt) < now - CONTENT_TAG_READ_WINDOW_MS
+        )
+          this.originalReads.requireCheck(owner, entry.sourceKey, entry.id)
         this.setMembers(owner, entry, JSON.parse(labels) as ContentTag[])
       }
       this.db.exec("RELEASE content_tag_enqueue")
@@ -406,7 +475,7 @@ export class ContentTagStore {
         AND (m.read_state=0 OR (m.read_state=1 AND m.published_at>=?)))
       GROUP BY l.id ORDER BY score DESC,l.id LIMIT 40`,
       )
-      .all(owner, JSON.stringify(terms), new Date(now - READ_WINDOW_MS).toISOString())
+      .all(owner, JSON.stringify(terms), new Date(now - CONTENT_TAG_READ_WINDOW_MS).toISOString())
       .map((row) => ({ id: String(row.id), name: String(row.name) }))
     // 每个候选只取两条合格原文的短片段，避免只凭旧标签名猜测事实阶段或扫描完整正文。
     const examples = this.db.prepare(`SELECT
@@ -417,7 +486,7 @@ export class ContentTagStore {
       WHERE m.owner_id=? AND m.label_id=?
         AND m.read_state=? AND m.published_at>=? AND m.published_at<=?
       ORDER BY m.published_at DESC,m.item_id LIMIT 8`)
-    const cutoff = new Date(now - READ_WINDOW_MS).toISOString()
+    const cutoff = new Date(now - CONTENT_TAG_READ_WINDOW_MS).toISOString()
     return labels.map((label) => {
       // 已读与未读分别使用资格索引取最多八项，再在有限集合中去重，避免大主题全量分组扫描。
       const rows = [0, 1]
@@ -449,6 +518,15 @@ export class ContentTagStore {
           })),
       }
     })
+  }
+
+  roundupCandidates(jobs: readonly ContentTagJob[], now = Date.now()) {
+    const owner = this.ownerId()
+    return owner
+      ? this.roundupProfiles.candidates(owner, jobs, now, CONTENT_TAG_READ_WINDOW_MS, (entry) =>
+          this.canPrepare(entry),
+        )
+      : []
   }
 
   private canPrepare(entry: ContentTagEntry) {
@@ -519,11 +597,19 @@ export class ContentTagStore {
         )
         .get(owner, row.identity_key!, row.fingerprint!)
       if (completed) {
-        const labels = this.resolveLabels(
-          owner,
-          JSON.parse(String(completed.labels)) as { id: string | null; name: string }[],
-        )
-        this.writeRelatedLabels(owner, String(row.identity_key), String(row.fingerprint), labels)
+        // 恢复已付费的版本时，同一原文的所有镜像及成员关系一起发布。
+        this.db.exec("SAVEPOINT content_tag_replay")
+        try {
+          const labels = this.resolveLabels(
+            owner,
+            JSON.parse(String(completed.labels)) as { id: string | null; name: string }[],
+          )
+          this.writeRelatedLabels(owner, String(row.identity_key), String(row.fingerprint), labels)
+          this.db.exec("RELEASE content_tag_replay")
+        } catch (error) {
+          this.db.exec("ROLLBACK TO content_tag_replay; RELEASE content_tag_replay")
+          throw error
+        }
         continue
       }
       const key = `${row.identity_key}/${row.fingerprint}`
@@ -583,33 +669,62 @@ export class ContentTagStore {
         )
   }
 
-  finish(job: ContentTagJob, values: readonly { id: string | null; name: string }[] | null) {
+  finish(
+    job: ContentTagJob,
+    values: readonly { id: string | null; name: string }[] | null,
+    roundup?: ContentRoundupClassification,
+  ) {
     if (job.owner !== this.ownerId()) return
     const current = this.row(job.owner, job.entry.sourceKey, job.entry.id)
     if (
       !current ||
       current.fingerprint !== job.fingerprint ||
+      current.identity_key !== job.identity ||
       current.attempt !== job.attempt ||
       current.status !== "running"
     )
       return
-    if (!this.canPrepare(job.entry)) {
-      // 保留已经付费的迟到标签，当前不发布；恢复原范围后直接复用。
-      if (values?.length)
-        this.db
-          .prepare("INSERT OR REPLACE INTO content_tag_completed_labels VALUES(?,?,?,?)")
-          .run(job.owner, job.identity, job.fingerprint, JSON.stringify(values))
-      this.db
-        .prepare(
-          "UPDATE content_tag_items SET status='missing',attempt=NULL WHERE owner_id=? AND source_key=? AND item_id=? AND attempt=?",
-        )
-        .run(job.owner, job.entry.sourceKey, job.entry.id, job.attempt)
-      return
-    }
     this.db.exec("SAVEPOINT content_tag_finish")
     try {
+      const eligible = this.canPrepare(JSON.parse(String(current.payload)) as ContentTagEntry)
       const labels = this.resolveLabels(job.owner, values ?? [])
-      this.writeRelatedLabels(job.owner, job.identity, job.fingerprint, labels)
+      if (roundup && labels.length) {
+        // 主题复用已有名称及人工别名；实体显式分型，稳定 ID 只用于原文展示。
+        const topic = roundup.topic
+          ? this.resolveLabels(job.owner, [{ id: null, name: roundup.topic }])[0]
+          : undefined
+        const entities = new Map<string, ContentRoundupEntity>()
+        for (const [kind, names] of [
+          ["person", roundup.people],
+          ["organization", roundup.organizations],
+        ] as const) {
+          for (const value of names) {
+            const name = text(value).slice(0, 60)
+            const key = nameKey(name)
+            if (key && !entities.has(key))
+              entities.set(key, { id: `cte_${hash([job.owner, key]).slice(0, 24)}`, name, kind })
+          }
+        }
+        this.roundupProfiles.save(job, topic, text(roundup.section ?? "").slice(0, 60) || null, [
+          ...entities.values(),
+        ])
+      }
+      if (eligible) {
+        this.writeRelatedLabels(job.owner, job.identity, job.fingerprint, labels)
+      } else {
+        // 暂停后立刻恢复可能得到同一规则版本，下次领取也要重新检查本次转回库存的项目。
+        this.scopeCursor = 0
+        // 同一事务缓存已付费结果；范围恢复、原文重新就绪后才展示标签和汇总资料。
+        if (labels.length)
+          this.db
+            .prepare("INSERT OR REPLACE INTO content_tag_completed_labels VALUES(?,?,?,?)")
+            .run(job.owner, job.identity, job.fingerprint, JSON.stringify(labels))
+        this.db
+          .prepare(
+            "UPDATE content_tag_items SET status='missing',attempt=NULL WHERE owner_id=? AND source_key=? AND item_id=? AND attempt=?",
+          )
+          .run(job.owner, job.entry.sourceKey, job.entry.id, job.attempt)
+      }
       this.db.exec("RELEASE content_tag_finish")
     } catch (error) {
       this.db.exec("ROLLBACK TO content_tag_finish; RELEASE content_tag_finish")
@@ -622,11 +737,12 @@ export class ContentTagStore {
     results: readonly {
       job: ContentTagJob
       labels: readonly { id: string | null; name: string }[] | null
+      roundup?: ContentRoundupClassification
     }[],
   ) {
     this.db.exec("SAVEPOINT content_tag_wave")
     try {
-      for (const { job, labels } of results) this.finish(job, labels)
+      for (const { job, labels, roundup } of results) this.finish(job, labels, roundup)
       this.db.exec("RELEASE content_tag_wave")
     } catch (error) {
       this.db.exec("ROLLBACK TO content_tag_wave; RELEASE content_tag_wave")
@@ -670,15 +786,21 @@ export class ContentTagStore {
       if (!name || ["空泛观点", "原始数据", "有据分析", "纯推广", "纯闲聊"].includes(name)) continue
       const key = nameKey(name)
       const existing = value.id
-        ? this.db
-            .prepare("SELECT id,name FROM content_tag_labels WHERE owner_id=? AND id=?")
-            .get(owner, value.id)
+        ? this.db.prepare(`${resolvedLabelSql} WHERE l.owner_id=? AND l.id=?`).get(owner, value.id)
         : undefined
-      const same =
+      let same =
         existing ??
-        this.db
-          .prepare("SELECT id,name FROM content_tag_labels WHERE owner_id=? AND name_key=?")
-          .get(owner, key)
+        this.db.prepare(`${resolvedLabelSql} WHERE l.owner_id=? AND l.name_key=?`).get(owner, key)
+      if (!same) {
+        const alternatives = equivalentNameKeys(key)
+        if (alternatives.length)
+          same = this.db
+            .prepare(
+              `${resolvedLabelSql} JOIN json_each(?) k ON k.value=l.name_key
+                WHERE l.owner_id=? ORDER BY k.key LIMIT 1`,
+            )
+            .get(JSON.stringify(alternatives), owner)
+      }
       const label = same
         ? { id: String(same.id), name: String(same.name) }
         : { id: `ct_${hash([owner, key]).slice(0, 24)}`, name }
@@ -703,6 +825,11 @@ export class ContentTagStore {
     labels: readonly ContentTag[],
   ) {
     const status = labels.length ? "ready" : "failed"
+    // 版本暂时从所有来源消失后再出现，也可按原身份指纹复用人工校正后的最新结果。
+    if (labels.length)
+      this.db
+        .prepare("INSERT OR REPLACE INTO content_tag_completed_labels VALUES(?,?,?,?)")
+        .run(owner, identity, fingerprint, JSON.stringify(labels))
     // 相同原文跨Feed/List复用一次判定，但每个来源保留独立读态与身份。
     const siblings = this.db
       .prepare(

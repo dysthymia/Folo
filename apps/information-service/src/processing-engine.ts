@@ -70,6 +70,7 @@ import type { SharedAnalysisSession, SharedEntryMaterial } from "./processing-sh
 import type { TargetSnapshot } from "./processing-state"
 import { sourceText } from "./service"
 import type { Store } from "./store"
+import { attachXDimMatches, isXDimRule } from "./x-dim-matches"
 
 export { processingRuleInput } from "./processing-context"
 export { timeSensitivePriority } from "./processing-priority"
@@ -1490,9 +1491,19 @@ async function publishDecision(
   if (decision.classification) {
     const current = (await options.aiConfig.read()).decisions
     const settings = snapshot.decisions
-    const stillAuthorized =
+    // 与领取时相同，只复验单篇执行器有权处理的规则；独立内容分类的模型不代表单篇撤权。
+    const active = options.store.automation.effective?.().config
+    const authorizedConfig =
       release &&
-      allSemanticRulesUseDecisions(release, decision.context, current) &&
+      runnableReleasedConfig(
+        release,
+        active,
+        decision.context,
+        classificationAllowed(options, input),
+      )
+    const stillAuthorized =
+      authorizedConfig &&
+      allSemanticRulesUseDecisions(authorizedConfig, decision.context, current) &&
       current?.enabled &&
       current &&
       settings &&
@@ -1670,6 +1681,35 @@ async function publishDecision(
         options.store.semantics.assessments(input, decision.semanticProfile),
       )
     }
+  }
+  // 每个实际条目在共享分析和阅读策略完成后单独计算虚化，授权已变化的旧规则不能发起复核。
+  if (decision.xDimMatches) decision = { ...decision, xDimMatches: undefined }
+  if (release?.rules.some(isXDimRule)) {
+    const active = options.store.automation.effective()
+    const rules = release.rules.filter(
+      (rule) =>
+        isXDimRule(rule) &&
+        active.config?.rules.some(
+          (current) =>
+            current.id === rule.id && current.version === rule.version && isXDimRule(current),
+        ),
+    )
+    decision = await attachXDimMatches({
+      config: { ...release, rules },
+      decision,
+      entry: input.body,
+      text: originalText,
+      aiConfig: options.aiConfig,
+      runtimeDir: options.runtimeDir,
+      signal: options.signal,
+    })
+    // 等待视觉模型期间规则或订阅标签可能变更，旧范围的结论不再写入列表。
+    if (
+      decision.xDimMatches &&
+      (active.releaseVersion !== options.store.automation.effective().releaseVersion ||
+        snapshot.metadataVersion !== options.store.subscriptionTags.snapshot().revision)
+    )
+      decision = { ...decision, xDimMatches: undefined }
   }
   const mode = options.store.processingState
     .overrides()

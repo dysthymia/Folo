@@ -15,7 +15,9 @@ import { EntryContent } from "~/modules/entry-content/components/entry-content"
 import { EntryScrollingAndNavigationHandler } from "~/modules/entry-content/components/entry-content/EntryScrollingAndNavigationHandler"
 import { WrappedElementProvider } from "~/providers/wrapped-element-provider"
 
+import { ContentRoundupArticle } from "./ContentRoundupArticle"
 import { ContentStoryArticle } from "./ContentStoryArticle"
+import { isContentRoundup } from "./generated-feed-identity"
 import { GeneratedEntryControls } from "./GeneratedEntryControls"
 import { InformationIntegration } from "./InformationIntegration"
 import { useNativeReader } from "./native-reader-context"
@@ -34,7 +36,7 @@ export function NativeReaderContent({
 }) {
   const reader = useNativeReader()
   if (reader?.target?.kind === "story")
-    return <NativeStoryContent key={reader.storyId} className={className} />
+    return <NativeStoryContent key={`${reader.owner}:${reader.storyId}`} className={className} />
   return <NativeOriginalReaderContent entryId={entryId} className={className} />
 }
 
@@ -86,15 +88,49 @@ function NativeStoryContent({ className }: { className?: string }) {
     >(null)
   const renderStyle = useRenderStyle()
   const [tools, setTools] = useState(false)
-  const confirmRead = useCallback(
+  const [displayedRevision, setDisplayedRevision] = useState<number>()
+  const acknowledgedStoryRevisionRef = useRef<number>(undefined)
+  const acknowledgedRoundupRevisionRef = useRef<number>(undefined)
+  const storyId = reader?.storyId
+  const mutationTarget = reader?.mutationTarget
+  const roundup = !!storyId && isContentRoundup(storyId)
+  const listRevision = reader?.selected?.kind === "story" ? reader.selected.revision : undefined
+  const confirmRoundupRead = useCallback(
     (revision: number) => {
       const target = reader?.mutationTarget
-      if (target?.kind === "story" && !reader?.selectedRead)
-        // 深链当前版本与列表冻结版本可以不同，回执只能对应实际展示的正文。
-        void reader?.mutateItem({ ...target, revision }, { read: true })
+      if (
+        !reader?.active ||
+        acknowledgedRoundupRevisionRef.current === revision ||
+        target?.kind !== "story" ||
+        target.storyId !== storyId
+      )
+        return
+      // 深链正文和读态可并行完成；等待读态后，只确认实际展示的版本一次。
+      acknowledgedRoundupRevisionRef.current = revision
+      if (
+        !(reader.deepState?.revision === revision && reader.deepState.read) &&
+        !(listRevision === revision && reader.selected?.read)
+      )
+        void reader.mutateItem({ ...target, revision }, { read: true })
     },
-    [reader],
+    [reader, storyId, listRevision],
   )
+  const confirmRead = useCallback((revision: number) => setDisplayedRevision(revision), [])
+  useEffect(() => {
+    const target = mutationTarget
+    if (
+      displayedRevision === undefined ||
+      acknowledgedStoryRevisionRef.current === displayedRevision ||
+      target?.kind !== "story" ||
+      target.storyId !== storyId ||
+      !reader?.active
+    )
+      return
+    // 正文可先于深链读态返回；等目标就绪后确认已展示版本，不依赖列表或分页。
+    acknowledgedStoryRevisionRef.current = displayedRevision
+    if (!reader.selectedRead)
+      void reader.mutateItem({ ...target, revision: displayedRevision }, { read: true })
+  }, [displayedRevision, reader, storyId, mutationTarget])
   if (!reader?.storyId) return null
   const link = reader.deepState?.link
   return (
@@ -121,10 +157,19 @@ function NativeStoryContent({ className }: { className?: string }) {
             className={cn(readableContentMaxWidthClassName, "mx-auto mb-32 mt-20 px-4")}
             style={renderStyle}
           >
-            {reader.storyId.startsWith("cts_") ? (
+            {roundup ? (
+              <ContentRoundupArticle
+                storyId={reader.storyId}
+                // 独立页由正文接口取最新版本，深链读态返回不应取消已开始的正文请求。
+                listRevision={
+                  reader.standalone ? undefined : (reader.deepState?.revision ?? listRevision)
+                }
+                onReady={confirmRoundupRead}
+              />
+            ) : reader.storyId.startsWith("cts_") ? (
               <ContentStoryArticle
                 storyId={reader.storyId}
-                revision={reader.selected?.kind === "story" ? reader.selected.revision : undefined}
+                revision={listRevision}
                 onReady={confirmRead}
               />
             ) : link?.kind === "merged" ? (
@@ -146,12 +191,12 @@ function NativeStoryContent({ className }: { className?: string }) {
               <StoryDigestPanel
                 storyId={reader.storyId}
                 storyTitle={reader.selected?.title}
-                revision={reader.selected?.kind === "story" ? reader.selected.revision : undefined}
+                revision={listRevision}
                 embedded
                 onReady={confirmRead}
               />
             )}
-            {!reader.storyId.startsWith("cts_") && (
+            {!roundup && !reader.storyId.startsWith("cts_") && (
               <button
                 className="mt-5 text-xs text-text-secondary"
                 onClick={() => setTools((previous) => !previous)}

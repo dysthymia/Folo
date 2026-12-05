@@ -1,3 +1,4 @@
+import { progressScope, progressTargets } from "./processing-progress"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { chmodSync, mkdirSync } from "node:fs"
 import { DatabaseSync } from "node:sqlite"
@@ -11,12 +12,14 @@ import type { ProcessingInput } from "./automation-store"
 import { AutomationStore } from "./automation-store"
 import { RuleContentAutomationPolicy } from "./content-automation-policy"
 import { ContentDedupeStore } from "./content-dedupe"
+import { ContentRoundupStore } from "./content-roundups"
 import { ContentStoryStore } from "./content-stories"
 import { ContentStoryPublicationStore } from "./content-story-publications"
 import { ContentTagStore } from "./content-tags"
 import { ExportStore } from "./export-store"
 import type { Source, SourceEntry } from "./folo"
 import { HiddenReadOutbox } from "./hidden-read-sync"
+import { installReadRevision, readRevision } from "./processing-cache-revision"
 import { ProcessingDedupeStore } from "./processing-dedupe"
 import { normalizeEventMentions } from "./processing-event-mentions"
 import type { EventRecallMetadata } from "./processing-event-recall"
@@ -80,15 +83,42 @@ function ruleSetCategoryReferences(config: RuleSet) {
   return config.rules.flatMap((rule) => [
     ...categoryReferences(rule.when),
     ...rule.actions.flatMap((action) =>
-      action.type === "ai_aggregate" || action.type === "ai_dedupe"
-        ? categoryReferences(action.scope)
-        : [],
+      "scope" in action ? categoryReferences(action.scope) : [],
     ),
   ])
 }
 
+const startupTimeoutMs = 60_000
+
+function enableWriteAheadLogging(db: DatabaseSync) {
+  const deadline = performance.now() + startupTimeoutMs
+  const signal = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
+  for (;;) {
+    try {
+      // 正常启动只读当前模式；首次打开旧库时，SQLite 必须在事务外独占切换日志模式。
+      if (db.prepare("PRAGMA journal_mode").get()?.journal_mode !== "wal")
+        db.exec("PRAGMA journal_mode=WAL")
+      return
+    } catch (error) {
+      // 两个新连接可同时发现旧模式，SQLite 对这种锁升级会直接返回 BUSY，不调用 busy_timeout。
+      if (
+        !(
+          error instanceof Error &&
+          "errcode" in error &&
+          typeof error.errcode === "number" &&
+          (error.errcode & 255) === 5
+        ) ||
+        performance.now() >= deadline
+      )
+        throw error
+      Atomics.wait(signal, 0, 0, 25)
+    }
+  }
+}
+
 // 数据库只保存白名单业务字段；Folo 凭据由独立受限文件按次读取，不放进业务快照。
 export class Store {
+  private eventSweepOwner: string | undefined
   private readonly db: DatabaseSync
   readonly automation: AutomationStore
   readonly subscriptionTags: SubscriptionTagStore
@@ -100,6 +130,7 @@ export class Store {
   readonly contentDedupe: ContentDedupeStore
   readonly contentStories: ContentStoryStore
   readonly contentStoryPublications: ContentStoryPublicationStore
+  readonly contentRoundups: ContentRoundupStore
   readonly events: ProcessingEventRegistry
   readonly feedback: ProcessingFeedbackStore
   readonly exports: ExportStore
@@ -110,135 +141,192 @@ export class Store {
   readonly sourceSync: SourceSyncStore
   readonly stories: StoryStore
   readonly xQueries: XQueryStore
+  private scheduleSourceCache?: { version: string; scope: string; keys: string[] }
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-    this.db = new DatabaseSync(path, { timeout: 5_000 })
-    if (path !== ":memory:") chmodSync(path, 0o600)
-    this.db.exec(`
-      PRAGMA journal_mode=WAL;
-      CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS sources (key TEXT PRIMARY KEY, body TEXT NOT NULL, active INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS entries (source_key TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(source_key,id));
-      CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, body TEXT NOT NULL, status TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS results (id TEXT PRIMARY KEY, body TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS access_tokens (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, expires INTEGER NOT NULL);
-    `)
-    this.automation = new AutomationStore(
-      this.db,
-      () => this.ownerId,
-      (config) => this.categoryReferencesValid(config),
-    )
-    this.subscriptionTags = new SubscriptionTagStore(this.db, () => this.ownerId)
-    // 三个新操作共用已发布规则的条件与总开关，标签只作为候选索引。
-    this.contentAutomation = new RuleContentAutomationPolicy(
-      this.db,
-      () => this.ownerId,
-      () => this,
-    )
-    this.contentTags = new ContentTagStore(this.db, () => this.ownerId, this.contentAutomation)
-    // 去重拥有自己的关系与人工恢复记录，只定点查询来源名称。
-    this.contentDedupe = new ContentDedupeStore(
-      this.db,
-      () => this.ownerId,
-      (key) => {
-        const row = this.db
-          .prepare("SELECT json_extract(body,'$.title') AS title FROM sources WHERE key=?")
-          .get(key)
-        return row?.title ? String(row.title) : key
-      },
-      this.contentAutomation,
-    )
-    // 新综述只监听新标签与独立去重的变化，保留旧Story历史和暂停状态。
-    this.contentStories = new ContentStoryStore(this.db, () => this.ownerId, this.contentAutomation)
-    // 成功综述独立发布为私人文章，读态和原文恢复不回写官方条目。
-    this.contentStoryPublications = new ContentStoryPublicationStore(
-      this.db,
-      () => this.ownerId,
-      this.contentAutomation,
-    )
-    // 同一账号的队列、原文版本与派生 Story 共用事务数据库。
-    this.processingState = new ProcessingStateStore(this.db, this.automation)
-    this.events = new ProcessingEventRegistry(this.db, this.automation, () => this.ownerId)
-    this.semantics = new ProcessingSemanticStore(
-      this.db,
-      this.automation,
-      () => this.ownerId,
-      (input, decision, id) => this.events.publish(input, decision, id),
-    )
-    this.feedback = new ProcessingFeedbackStore(this.db, () => this.ownerId)
-    this.exports = new ExportStore(this.db, () => this.ownerId)
-    this.research = new ResearchStore(this.db, () => this.ownerId)
-    this.schedule = new ProcessingScheduleStore(
-      this.db,
-      () => this.ownerId,
-      (scope) => {
-        // 动态范围只在创建批次前展开；fixed 仍使用用户明确保存的名单。
-        if (scope.mode === "rules") return resolveAIRuleSourceKeys(this)
-        return this.sources()
-          .filter(
-            (source) =>
-              !source.hideFromTimeline &&
-              source.origin !== "generated" &&
-              !source.key.startsWith("generated:"),
+    // 网页和执行器可能同时升级大库索引，启动阶段等待另一个连接完成迁移。
+    this.db = new DatabaseSync(path, { timeout: startupTimeoutMs })
+    try {
+      if (path !== ":memory:") {
+        chmodSync(path, 0o600)
+        enableWriteAheadLogging(this.db)
+      }
+      // 所有子库共用一次启动写事务，另一进程等待迁移提交，避免从过期的读快照升级写锁。
+      this.db.exec("BEGIN IMMEDIATE")
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS sources (key TEXT PRIMARY KEY, body TEXT NOT NULL, active INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS entries (source_key TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(source_key,id));
+        CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, body TEXT NOT NULL, status TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS results (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS access_tokens (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, expires INTEGER NOT NULL);
+      `)
+      this.automation = new AutomationStore(
+        this.db,
+        () => this.ownerId,
+        (config) => this.categoryReferencesValid(config),
+      )
+      this.subscriptionTags = new SubscriptionTagStore(this.db, () => this.ownerId)
+      // 内容动作共用已发布规则的条件与总开关，标签只作为候选索引。
+      this.contentAutomation = new RuleContentAutomationPolicy(
+        this.db,
+        () => this.ownerId,
+        () => this,
+      )
+      this.contentTags = new ContentTagStore(this.db, () => this.ownerId, this.contentAutomation)
+      // 去重拥有自己的关系与人工恢复记录，只定点查询来源名称。
+      this.contentDedupe = new ContentDedupeStore(
+        this.db,
+        () => this.ownerId,
+        (key) => {
+          const row = this.db
+            .prepare("SELECT json_extract(body,'$.title') AS title FROM sources WHERE key=?")
+            .get(key)
+          return row?.title ? String(row.title) : key
+        },
+        this.contentAutomation,
+      )
+      // 新综述只监听新标签与独立去重的变化，保留旧Story历史和暂停状态。
+      this.contentStories = new ContentStoryStore(
+        this.db,
+        () => this.ownerId,
+        this.contentAutomation,
+      )
+      // 成功综述独立发布为私人文章，读态和原文恢复不回写官方条目。
+      this.contentStoryPublications = new ContentStoryPublicationStore(
+        this.db,
+        () => this.ownerId,
+        this.contentAutomation,
+      )
+      // 汇总只读已有主题和条目元数据，独立于综述发布与原文已读同步。
+      this.contentRoundups = new ContentRoundupStore(
+        this.db,
+        () => this.ownerId,
+        this.contentAutomation,
+      )
+      // 同一账号的队列、原文版本与派生 Story 共用事务数据库。
+      this.processingState = new ProcessingStateStore(this.db, this.automation)
+      this.events = new ProcessingEventRegistry(this.db, this.automation, () => this.ownerId)
+      this.semantics = new ProcessingSemanticStore(
+        this.db,
+        this.automation,
+        () => this.ownerId,
+        (input, decision, id) => this.events.publish(input, decision, id),
+      )
+      this.feedback = new ProcessingFeedbackStore(this.db, () => this.ownerId)
+      this.exports = new ExportStore(this.db, () => this.ownerId)
+      this.research = new ResearchStore(this.db, () => this.ownerId)
+      this.schedule = new ProcessingScheduleStore(
+        this.db,
+        () => this.ownerId,
+        (scope) => {
+          // 阅读页反复读取同一动态计划时复用选源结果；业务修订号保证订阅或规则变化立即生效。
+          const version = this.readVersion()
+          const key = JSON.stringify(scope)
+          if (
+            this.scheduleSourceCache?.version === version &&
+            this.scheduleSourceCache.scope === key
           )
-          .filter(
-            (source) =>
-              scope.mode !== "category" ||
-              (source.view === scope.view && source.category === scope.category),
-          )
-          .map((source) => source.key)
-      },
-    )
-    this.sourceSync = new SourceSyncStore(
-      this.db,
-      () => (this.ownerId ? this.xQueries.sources() : []),
-      () => this.ownerId,
-    )
-    this.stories = new StoryStore(this.db, (members) => {
-      // 完全未登记的旧 Story 维持兼容；已有归属时人工移出/拆分不能被重新拼回。
-      const registered = members.some((member) => {
-        const input = this.automation.inputs([member.inputSeq])[0]
-        return input && this.events.entryEvents(input).length > 0
+            return [...this.scheduleSourceCache.keys]
+          // 动态范围只在创建批次前展开；fixed 仍使用用户明确保存的名单。
+          const keys =
+            scope.mode === "rules"
+              ? resolveAIRuleSourceKeys(this)
+              : this.sources()
+                  .filter(
+                    // 限制动态计划的扫描范围，来源仍可在普通订阅中直接打开。
+                    (source) =>
+                      !source.hideFromTimeline &&
+                      source.origin !== "generated" &&
+                      !source.key.startsWith("generated:"),
+                  )
+                  .filter(
+                    (source) =>
+                      scope.mode !== "category" ||
+                      (source.view === scope.view && source.category === scope.category),
+                  )
+                  .map((source) => source.key)
+          this.scheduleSourceCache = { version, scope: key, keys }
+          return [...keys]
+        },
+      )
+      this.sourceSync = new SourceSyncStore(
+        this.db,
+        () => (this.ownerId ? this.xQueries.sources() : []),
+        () => this.ownerId,
+      )
+      this.stories = new StoryStore(this.db, (members) => {
+        // 完全未登记的旧 Story 维持兼容；已有归属时人工移出/拆分不能被重新拼回。
+        const registered = members.some((member) => {
+          const input = this.automation.inputs([member.inputSeq])[0]
+          return input && this.events.entryEvents(input).length > 0
+        })
+        return !registered || this.events.confirmedEventIdsForMembers(members).length > 0
       })
-      return !registered || this.events.confirmedEventIdsForMembers(members).length > 0
-    })
-    this.xQueries = new XQueryStore(this.db, () => this.ownerId)
-    this.dedupe = new ProcessingDedupeStore(this.db, () => this.automation.inputs())
-    this.reading = new ProcessingReadingStore(
-      this.db,
-      () => this.ownerId,
-      this.automation,
-      this.processingState,
-      this.stories,
-      this.dedupe,
-      () => this.schedule.snapshot().config,
-      // 已读参考无需单篇决定，但投影仍须核对当前分类、标签与显式规则。
-      {
-        sourceSync: this.sourceSync,
-        subscriptionTags: this.subscriptionTags,
-        sources: () => this.sources(),
-      },
-      this.contentStoryPublications,
-    )
-    // 首次增加版本层时迁入已有材料；新增表失败会保留旧库，不重建或清空数据。
-    if (
-      !this.db.prepare("SELECT 1 FROM metadata WHERE key='processing_inputs_initialized'").get()
-    ) {
-      this.transaction(() => {
-        for (const row of this.db.prepare("SELECT body FROM entries ORDER BY rowid").all())
+      this.xQueries = new XQueryStore(this.db, () => this.ownerId)
+      this.dedupe = new ProcessingDedupeStore(this.db, (seqs) => this.automation.inputs(seqs))
+      this.reading = new ProcessingReadingStore(
+        this.db,
+        () => this.ownerId,
+        this.automation,
+        this.processingState,
+        this.stories,
+        this.dedupe,
+        () => this.schedule.snapshot().config,
+        // 已读参考无需单篇决定，但投影仍须核对当前分类、标签与显式规则。
+        {
+          sourceSync: this.sourceSync,
+          subscriptionTags: this.subscriptionTags,
+          sources: () => this.sources(),
+        },
+        this.contentStoryPublications,
+        this.contentRoundups,
+      )
+      // 首次增加版本层时迁入已有材料；新增表失败会保留旧库，不重建或清空数据。
+      if (
+        !this.db.prepare("SELECT 1 FROM metadata WHERE key='processing_inputs_initialized'").get()
+      ) {
+        for (const row of this.db.prepare("SELECT body FROM entries ORDER BY rowid").iterate())
           this.automation.capture(JSON.parse(String(row.body)) as SourceEntry)
         this.db.prepare("INSERT INTO metadata VALUES('processing_inputs_initialized','1')").run()
-      })
+      }
+      this.hiddenRead = new HiddenReadOutbox(this.db, this.contentTags.originalReads)
+      installReadRevision(this.db)
+      this.db.exec("COMMIT")
+      // 迁移结束后恢复短锁等待，普通请求不继承启动阶段的长等待时间。
+      this.db.exec("PRAGMA busy_timeout=5000")
+    } catch (error) {
+      // 关闭连接将回滚尚未完成的整个迁移，下一次启动可重新执行。
+      this.db.close()
+      throw error
     }
-    this.hiddenRead = new HiddenReadOutbox(this.db)
+  }
+
+  // 本连接与其他进程的写入均使读取缓存失效；事务结果不能泄漏到事务外。
+  readVersion(): string {
+    return readRevision(this.db, this.ownerId)
   }
 
   // 只登记已保存的当前决定；不会补抓来源、扩展计划范围或请求模型。
   synchronizeEvents(inputSeqs?: readonly number[]) {
     if (!this.ownerId) return
-    for (const { input, decision, decisionId } of this.processingState.published(inputSeqs))
+    // 每个进程/账号只做一次旧格式完整核验；后续批次只同步缺失或指针已变化的发布结果。
+    const incremental = !inputSeqs && this.eventSweepOwner === this.ownerId
+    const seqs = incremental
+      ? this.db
+          .prepare(
+            `SELECT inputs.seq FROM processing_inputs inputs
+          LEFT JOIN processing_event_publications publication ON publication.input_seq=inputs.seq AND publication.content_version=inputs.content_version
+          WHERE inputs.current=1 AND inputs.status='succeeded' AND (publication.decision_id IS NULL OR publication.decision_id<>inputs.decision_id)`,
+          )
+          .all()
+          .map((row) => Number(row.seq))
+      : inputSeqs
+    for (const { input, decision, decisionId } of this.processingState.scanPublished(seqs))
       this.events.publish(input, decision, decisionId)
+    // 事务回滚后登记可能没有落库，不能把事务内扫描当作已完成的进程水位。
+    if (!inputSeqs && !this.db.isTransaction) this.eventSweepOwner = this.ownerId
     // 单篇结果读取只补登记目标事件；Story 关系由完整后台同步维护，避免读取时遍历所有综述。
     if (inputSeqs) return
     this.stories.synchronizeEventLinks((revision) =>
@@ -338,11 +426,25 @@ export class Store {
     )
   }
 
+  progressScope(scope: Parameters<typeof progressScope>[2]) {
+    return this.ownerId ? progressScope(this.db, this.ownerId, scope) : []
+  }
+
+  progressTargets(targets: Parameters<typeof progressTargets>[2]) {
+    return this.ownerId ? progressTargets(this.db, this.ownerId, targets) : []
+  }
+
   entry(sourceKey: string, id: string): SourceEntry | null {
     const row = this.db
       .prepare("SELECT body FROM entries WHERE source_key=? AND id=?")
       .get(sourceKey, id)
-    return row ? (JSON.parse(String(row.body)) as SourceEntry) : null
+    if (!row) return null
+    const entry = JSON.parse(String(row.body)) as SourceEntry
+    // 已采集的正文也可能较旧。读取原文时，与规则使用同一份已核对的读态。
+    const owner = this.ownerId
+    const read = owner ? this.contentTags.originalReads.known(owner, sourceKey, id) : undefined
+    if (read !== undefined) entry.read = read
+    return entry
   }
 
   saveEntry(entry: SourceEntry) {

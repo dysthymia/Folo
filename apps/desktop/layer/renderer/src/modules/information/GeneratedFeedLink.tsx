@@ -39,7 +39,7 @@ function PrivateSourceRow({ ownerId }: { ownerId: string }) {
   const [preferenceError, setPreferenceError] = useState(false)
   const [stats, setStats] = useState<Stats | null>(null)
   const [statsError, setStatsError] = useState(false)
-  const [aggregateRules, setAggregateRules] = useState<AutomationRule[]>([])
+  const [publicationRules, setPublicationRules] = useState<AutomationRule[]>([])
   const [groups, setGroups] = useState<string[]>([])
   const [menuOpen, setMenuOpen] = useState(false)
   const statsRequestRef = useRef<AbortController | null>(null)
@@ -93,11 +93,14 @@ function PrivateSourceRow({ ownerId }: { ownerId: string }) {
         .loadEffective(controller.signal)
         .then((value) => {
           if (disposed || controller.signal.aborted) return
-          // 生成来源没有原文 source_id；只能定位已经发布的综述规则。
-          setAggregateRules(
+          // 生成来源没有原文 source_id；只能定位已经发布的综述和汇总规则。
+          setPublicationRules(
             (value.config?.rules ?? []).filter(
               (rule) =>
-                rule.enabled && rule.actions.some((action) => action.type === "ai_aggregate"),
+                rule.enabled &&
+                rule.actions.some(
+                  (action) => action.type === "ai_aggregate" || action.type === "group_entries",
+                ),
             ),
           )
           setGroups(
@@ -112,7 +115,7 @@ function PrivateSourceRow({ ownerId }: { ownerId: string }) {
         })
         .catch(() => {
           if (disposed || controller.signal.aborted) return
-          setAggregateRules([])
+          setPublicationRules([])
           setGroups([])
         })
     }
@@ -160,14 +163,14 @@ function PrivateSourceRow({ ownerId }: { ownerId: string }) {
       const groupNames = [...new Set([...groups, preferences.group].filter(Boolean))]
       const items = [
         new MenuItemText({
-          label: t("processing.generated.title"),
+          label: t("processing.roundup.feed_title"),
           click: () => navigate("/events"),
         }),
         new MenuItemText({
           label: t("processing.generated.rules"),
-          ...(aggregateRules.length
+          ...(publicationRules.length
             ? {
-                submenu: aggregateRules.map(
+                submenu: publicationRules.map(
                   (rule) =>
                     new MenuItemText({
                       label: rule.name,
@@ -261,7 +264,7 @@ function PrivateSourceRow({ ownerId }: { ownerId: string }) {
           data-generated-feed-id="generated:events"
           data-active={isActive || menuOpen}
           aria-current={isActive ? "page" : undefined}
-          aria-label={t("processing.generated.title")}
+          aria-label={t("processing.roundup.feed_title")}
           className={preferences.group ? "pl-3" : "pl-1.5"}
           title={t("processing.generated.private_hint")}
           trailing={
@@ -289,7 +292,7 @@ function PrivateSourceRow({ ownerId }: { ownerId: string }) {
         >
           <i className="i-mgc-news-cute-re mr-1.5 size-4 shrink-0" aria-hidden />
           <EllipsisHorizontalTextWithTooltip className="truncate">
-            {t("processing.generated.title")}
+            {t("processing.roundup.feed_title")}
           </EllipsisHorizontalTextWithTooltip>
           <span className="ml-1 shrink-0 rounded bg-fill-secondary px-1 text-[0.6rem] text-text-secondary">
             {t("processing.generated.private")}

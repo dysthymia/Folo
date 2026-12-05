@@ -476,7 +476,6 @@ export function automationApi(store: Store, method: string, path: string, body: 
       )
     }
   }
-  if (path === "/inputs" && method === "GET")
-    return { inputs: repository.inputs().map(({ body: _body, ...input }) => input) }
+  if (path === "/inputs" && method === "GET") return { inputs: repository.inputSummaries() }
   throw new AutomationError("invalid_target")
 }

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import type { DatabaseSync } from "node:sqlite"
 
-import type { RuleInput } from "@follow/information-core"
+import type { RuleInput, XDimMatch } from "@follow/information-core"
 
 import type { AIProvider } from "./ai-config"
 import type { ReasoningEffort } from "./ai-reasoning"
@@ -42,6 +42,9 @@ type EntryResultIndex = ProcessingAttentionDecision &
     feedKind?: SourceEntry["feedKind"]
     hasSummary: boolean
     hasSemanticProfile: boolean
+    matchedRuleIds: string[]
+    xDimMatches?: XDimMatch[]
+    xDimBodyHash?: string
   }
 export class ProcessingStateStore {
   constructor(
@@ -351,7 +354,7 @@ export class ProcessingStateStore {
   publishedStatusSummaries() {
     const rows = this.db
       .prepare(
-        `SELECT inputs.seq,inputs.source_key,inputs.release_version,status.body AS summary
+        `SELECT inputs.seq,inputs.source_key,inputs.release_version,json_object('status',json_extract(status.body,'$.status'),'generatedAt',json_extract(status.body,'$.generatedAt'),'matchedRuleIds',json_extract(status.body,'$.matchedRuleIds'),'labels',json_extract(status.body,'$.labels'),'factCount',json_extract(status.body,'$.factCount'),'pendingPolicyFieldCount',json_extract(status.body,'$.pendingPolicyFieldCount'),'reason',json_extract(status.body,'$.reason'),'model',json_extract(status.body,'$.model'),'reused',json(CASE WHEN json_extract(status.body,'$.reused') THEN 'true' ELSE 'false' END),'publishedAt',json_extract(status.body,'$.publishedAt'),'title',json_extract(status.body,'$.title')) AS summary
          FROM processing_inputs inputs
          JOIN entry_decision_status status ON status.decision_id=inputs.decision_id
            AND status.input_seq=inputs.seq
@@ -447,44 +450,193 @@ export class ProcessingStateStore {
   }
 
   // 时间线结果索引只读已固化的小投影；历史升级须先执行 rebuild-projections status。
-  publishedEntryResults() {
-    const rows = this.db
-      .prepare(
-        `SELECT inputs.seq,inputs.source_key,inputs.item_id,inputs.content_version,
-          inputs.release_version,inputs.decision_id,status.body AS summary
-         FROM processing_inputs inputs
-         JOIN entry_decisions decisions INDEXED BY entry_decision_reader ON decisions.id=inputs.decision_id
-         LEFT JOIN entry_decision_status status ON status.decision_id=inputs.decision_id
-           AND status.input_seq=inputs.seq AND status.generation=inputs.generation
-           AND status.release_version=inputs.release_version
-         WHERE inputs.current=1 AND inputs.status='succeeded'
-           AND decisions.generation=inputs.generation AND decisions.release_version=inputs.release_version
-         ORDER BY inputs.seq`,
-      )
-      .all()
-    return rows.flatMap((row) => {
-      const summary = row.summary
-        ? (JSON.parse(String(row.summary)) as { resultIndex?: EntryResultIndex })
-        : null
-      const index = summary?.resultIndex
-      // 缺少新投影时明确失败，不能悄悄漏条目或回退为阻塞 HTTP 的全量正文扫描。
-      if (index?.version !== 1) throw new Error("entry_result_projection_not_ready")
-      if (!index.supportedSchema) return []
-      return [
-        {
+  *publishedEntryResults(inputSeqs?: readonly number[]): Generator<{
+    input: {
+      seq: number
+      sourceKey: string
+      itemId: string
+      contentVersion: string
+      releaseVersion: number
+      body: { feedId?: string; feedKind?: SourceEntry["feedKind"] }
+    }
+    decisionId: string
+    decision: EntryResultIndex
+  }> {
+    // 状态摘要仍包含每条规则的冗余判断；SQL 只投影列表需要的字段，且每批只解析32条。
+    let cursor = 0
+    while (true) {
+      const rows = this.db
+        .prepare(
+          `SELECT inputs.seq,inputs.source_key,inputs.item_id,inputs.content_version,
+        inputs.release_version,inputs.decision_id,
+        json_extract(status.body,'$.resultIndex.version') AS version,
+        json_extract(status.body,'$.resultIndex.supportedSchema') AS supported,
+        json_extract(status.body,'$.resultIndex.feedId') AS feed_id,
+        json_extract(status.body,'$.resultIndex.feedKind') AS feed_kind,
+        json_remove(json_extract(status.body,'$.resultIndex.context'),'$.ruleTagAssessments','$.entry_tag') AS context,
+        json_extract(status.body,'$.matchedRuleIds') AS matched,
+        json_extract(status.body,'$.resultIndex.policy') AS policy,
+        json_extract(status.body,'$.resultIndex.hasSummary') AS has_summary,
+        json_extract(status.body,'$.resultIndex.hasSemanticProfile') AS has_profile,
+        json_extract(status.body,'$.resultIndex.pendingPolicyFields') AS pending,
+        json_extract(status.body,'$.resultIndex.semanticProfile') AS profile,
+        json_extract(status.body,'$.resultIndex.xDimMatches') AS x_dim_matches,
+        json_extract(status.body,'$.resultIndex.xDimBodyHash') AS x_dim_body_hash
+        FROM processing_inputs inputs
+        JOIN entry_decisions decisions INDEXED BY entry_decision_reader ON decisions.id=inputs.decision_id
+        LEFT JOIN entry_decision_status status ON status.decision_id=inputs.decision_id
+          AND status.input_seq=inputs.seq AND status.generation=inputs.generation AND status.release_version=inputs.release_version
+        WHERE inputs.current=1 AND inputs.status='succeeded' AND inputs.seq>?
+          ${inputSeqs ? "AND inputs.seq IN (SELECT value FROM json_each(?))" : ""}
+          AND decisions.generation=inputs.generation AND decisions.release_version=inputs.release_version
+        ORDER BY inputs.seq LIMIT 32`,
+        )
+        .all(cursor, ...(inputSeqs ? [JSON.stringify(inputSeqs)] : []))
+      if (!rows.length) return
+      for (const row of rows) {
+        cursor = Number(row.seq)
+        if (row.version !== 1) throw new Error("entry_result_projection_not_ready")
+        if (!row.supported) continue
+        yield {
           input: {
-            seq: Number(row.seq),
+            seq: cursor,
             sourceKey: String(row.source_key),
             itemId: String(row.item_id),
             contentVersion: String(row.content_version),
             releaseVersion: Number(row.release_version),
-            body: { feedId: index.feedId, feedKind: index.feedKind },
+            body: {
+              feedId: row.feed_id == null ? undefined : String(row.feed_id),
+              feedKind:
+                row.feed_kind == null
+                  ? undefined
+                  : (String(row.feed_kind) as SourceEntry["feedKind"]),
+            },
           },
           decisionId: String(row.decision_id),
-          decision: index,
-        },
-      ]
-    })
+          decision: {
+            version: 1,
+            supportedSchema: true,
+            context: JSON.parse(String(row.context ?? "{}")) as RuleInput,
+            matchedRuleIds: JSON.parse(String(row.matched ?? "[]")) as string[],
+            policy: JSON.parse(String(row.policy ?? "{}")) as ProcessingDecision["policy"],
+            hasSummary: Boolean(row.has_summary),
+            hasSemanticProfile: Boolean(row.has_profile),
+            ...(row.x_dim_matches == null || typeof row.x_dim_body_hash !== "string"
+              ? {}
+              : {
+                  xDimMatches: JSON.parse(String(row.x_dim_matches)) as XDimMatch[],
+                  xDimBodyHash: row.x_dim_body_hash,
+                }),
+            ...(row.pending == null
+              ? {}
+              : {
+                  pendingPolicyFields: JSON.parse(
+                    String(row.pending),
+                  ) as ProcessingDecision["pendingPolicyFields"],
+                }),
+            ...(row.profile == null
+              ? {}
+              : {
+                  semanticProfile: JSON.parse(
+                    String(row.profile),
+                  ) as EntryResultIndex["semanticProfile"],
+                }),
+          },
+        }
+      }
+    }
+  }
+
+  // 阅读排序与列表只需展示字段；不能为标题、隐藏策略再次装入完整分析与证据。
+  presentationRows(inputSeqs?: readonly number[]) {
+    return this.db
+      .prepare(
+        `SELECT inputs.seq,decisions.id,
+      json_object('status',json_extract(decisions.body,'$.status'),
+        'title',json_extract(decisions.body,'$.title'),'summary',json_extract(decisions.body,'$.summary'),
+        'reason',json_extract(decisions.body,'$.reason'),'labels',json_extract(decisions.body,'$.labels'),
+        'policy',json_extract(decisions.body,'$.policy')) AS presentation
+      FROM processing_inputs inputs JOIN entry_decisions decisions ON inputs.decision_id=decisions.id
+      WHERE inputs.current=1 AND inputs.status='succeeded'
+        AND decisions.generation=inputs.generation AND decisions.release_version=inputs.release_version
+        AND json_extract(decisions.body,'$.schemaVersion') IN (1,2)
+        ${inputSeqs ? "AND inputs.seq IN (SELECT value FROM json_each(?))" : ""}
+      ORDER BY inputs.seq`,
+      )
+      .all(...(inputSeqs ? [JSON.stringify(inputSeqs)] : []))
+      .map((row) => ({
+        seq: Number(row.seq),
+        decisionId: String(row.id),
+        decision: JSON.parse(String(row.presentation)) as Pick<
+          ProcessingDecision,
+          "status" | "title" | "summary" | "reason" | "labels" | "policy"
+        >,
+      }))
+  }
+
+  // 跨阶段只保存有效发布指针，不让版本枚举和事件同步持有分析正文。
+  publishedPointers(inputSeqs?: readonly number[]) {
+    return this.db
+      .prepare(
+        `SELECT inputs.seq,inputs.release_version,inputs.decision_id FROM processing_inputs inputs ${inputSeqs ? "NOT INDEXED" : ""}
+        JOIN entry_decisions decisions ON inputs.decision_id=decisions.id
+        WHERE inputs.current=1 AND inputs.status='succeeded'
+          AND decisions.generation=inputs.generation AND decisions.release_version=inputs.release_version
+          ${inputSeqs ? "AND inputs.seq IN (SELECT value FROM json_each(?))" : ""}
+        ORDER BY inputs.seq`,
+      )
+      .all(...(inputSeqs ? [JSON.stringify(inputSeqs)] : []))
+      .map((row) => ({
+        seq: Number(row.seq),
+        releaseVersion: Number(row.release_version),
+        decisionId: String(row.decision_id),
+      }))
+  }
+
+  // 可重复遍历的小批读取保留全部历史语义；不跨异步模型调用持有 SQLite 游标或全库正文。
+  scanPublished(inputSeqs?: readonly number[]): Iterable<PublishedDecision> {
+    const seqs = this.publishedPointers(inputSeqs).map((item) => item.seq)
+    const read = (seqs: readonly number[]) => this.published(seqs)
+    return {
+      *[Symbol.iterator]() {
+        for (let offset = 0; offset < seqs.length; offset += 32)
+          yield* read(seqs.slice(offset, offset + 32))
+      },
+    }
+  }
+
+  // 诊断只读取有效决定的统计字段，不将完整决定载入内存。
+  *publishedDiagnosticSummaries() {
+    let cursor = 0
+    while (true) {
+      const rows = this.db
+        .prepare(
+          `SELECT inputs.seq,
+        json_extract(decisions.body,'$.reused') AS reused,
+        json_extract(decisions.body,'$.durationMs') AS duration_ms,
+        json_extract(decisions.body,'$.status') AS status,
+        json_array_length(decisions.body,'$.pendingPolicyFields') AS pending_count,
+        json_type(decisions.body,'$.repair') AS repair_type
+        FROM processing_inputs inputs JOIN entry_decisions decisions ON inputs.decision_id=decisions.id
+        WHERE inputs.current=1 AND inputs.status='succeeded' AND inputs.seq>?
+          AND decisions.generation=inputs.generation AND decisions.release_version=inputs.release_version
+          AND json_extract(decisions.body,'$.schemaVersion') IN (1,2)
+        ORDER BY inputs.seq LIMIT 128`,
+        )
+        .all(cursor)
+      if (!rows.length) return
+      for (const row of rows) {
+        cursor = Number(row.seq)
+        yield {
+          seq: cursor,
+          reused: Boolean(row.reused),
+          durationMs: Number(row.duration_ms),
+          status: String(row.status),
+          pendingCount: Number(row.pending_count ?? 0),
+          hasRepair: row.repair_type !== null,
+        }
+      }
+    }
   }
 
   published(inputSeqs?: readonly number[]): PublishedDecision[] {
@@ -569,7 +721,7 @@ export class ProcessingStateStore {
   }
 
   setOverride(seq: number, mode: "restore" | "hide" | "automatic", expectedRevision: number) {
-    const input = this.automation.inputs().find((entry) => entry.seq === seq)
+    const input = this.automation.inputs([seq])[0]
     if (!input) throw new AutomationError("invalid_target")
     const old = this.db
       .prepare(
@@ -593,7 +745,7 @@ export class ProcessingStateStore {
   }
 
   undoOverride(seq: number, expectedRevision: number) {
-    const input = this.automation.inputs().find((entry) => entry.seq === seq)
+    const input = this.automation.inputs([seq])[0]
     if (!input) throw new AutomationError("invalid_target")
     const row = this.db
       .prepare(

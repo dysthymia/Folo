@@ -273,6 +273,8 @@ export class ContentStoryPublicationStore {
       this.cache.policyVersion === policyVersion
     )
       return this.cache
+    // 同一批发布和覆盖判断共享规则快照；后台修改在下一批读取时立即校验。
+    const policy = this.policy?.readingSnapshot?.() ?? this.policy
     // 发布列表按当前规则的来源身份过滤；总暂停只恢复原文，历史正文仍可阅读。
     const entryCache = new Map<string, ContentDedupeItem["entry"] | null>()
     const currentEntry = (source: { sourceKey: string; id: string }) => {
@@ -319,9 +321,9 @@ export class ContentStoryPublicationStore {
         if (!digest.id.startsWith("cts_") || digest.sources.length < 2) return false
         const entries = currentEntries(digest)
         return (
-          !this.policy ||
+          !policy ||
           (entries.length === digest.sources.length &&
-            this.policy.allowsPublishedGroup("stories", entries))
+            policy.allowsPublishedGroup("stories", entries))
         )
       })
       // 优先复用当前范围内的最新成功修订；无须对旧安全材料重新付费。
@@ -366,7 +368,7 @@ export class ContentStoryPublicationStore {
     const coverage: ContentStoryCoverage[] = []
     for (const { digest, signatures } of publications) {
       const entries = currentEntries(digest)
-      if (this.policy && !this.policy.allowsGroup("stories", entries)) continue
+      if (policy && !policy.allowsGroup("stories", entries)) continue
       // 成功修订最多十二篇原文，逐篇按索引读取，只校验实际发布来源的完整正文。
       for (const source of digest.sources) {
         // 引用一项数据不代表替代整篇原文，部分覆盖的来源继续展示。
@@ -395,9 +397,8 @@ export class ContentStoryPublicationStore {
         if (
           material &&
           signatures.has(material.signature) &&
-          (!this.policy ||
-            (currentEntry(source) &&
-              this.policy.canHide("stories", currentEntry(source)!, entries)))
+          (!policy ||
+            (currentEntry(source) && policy.canHide("stories", currentEntry(source)!, entries)))
         )
           coverage.push({
             storyId: digest.id,

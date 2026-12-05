@@ -1,18 +1,10 @@
+import { informationSourceSchema } from "@follow/information-core"
 import { z } from "zod"
 
 // 在网络边界校验快照，避免把缺失或损坏的数据展示为正常结果。
 export const informationSnapshotSchema = z.object({
   ownerId: z.string().nullable(),
-  sources: z.array(
-    z.object({
-      key: z.string(),
-      kind: z.enum(["feed", "list", "inbox", "x_search"]),
-      id: z.string(),
-      title: z.string(),
-      view: z.number(),
-      category: z.string().nullable(),
-    }),
-  ),
+  sources: z.array(informationSourceSchema),
   items: z.array(
     z.object({
       id: z.string(),

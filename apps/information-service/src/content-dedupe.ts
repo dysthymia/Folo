@@ -2,10 +2,10 @@ import { createHash, randomUUID } from "node:crypto"
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite"
 
 import { AutomationError } from "./automation-store"
-import type { ContentAutomationPolicy } from "./content-automation-policy"
+import type { ContentAutomationPolicy, ReadingGroupRules } from "./content-automation-policy"
 import { contentDedupeCoverage } from "./content-dedupe-evidence"
 import type { ContentTag, ContentTagEntry } from "./content-tags"
-import { contentTagEligible, contentTagTerms } from "./content-tags"
+import { contentTagEligible, contentTagTerms, dedupeMetadataFields } from "./content-tags"
 import type { SourceEntry } from "./folo"
 import type { ProcessingDuplicateGroup } from "./processing-duplicates"
 import type { SemanticDuplicateEvaluation } from "./semantic-dedupe"
@@ -54,6 +54,8 @@ export type ContentDedupeRole = {
 
 /** 标签或同标题召回共用增量队列、完整材料与比较缓存，不读取旧决定。 */
 export class ContentDedupeStore {
+  private cachedRoles?: { key: string; version: string; roles: ContentDedupeRole[] }
+
   constructor(
     private readonly db: DatabaseSync,
     private readonly ownerId: () => string | null,
@@ -91,6 +93,7 @@ export class ContentDedupeStore {
       );
       CREATE TABLE IF NOT EXISTS content_dedupe_meta (key TEXT PRIMARY KEY);
     `)
+    this.installRoleRevision()
     // 只在首次安装接入已打好的标签；以后由变更事件推进，不在每轮扫描文章库。
     if (!db.prepare("SELECT 1 FROM content_dedupe_meta WHERE key='seed-v1'").get()) {
       db.exec(`INSERT OR IGNORE INTO content_dedupe_queue
@@ -152,14 +155,74 @@ export class ContentDedupeStore {
         throw error
       }
     }
+    this.installEligibilityQueue()
+  }
+
+  private installEligibilityQueue() {
+    const changed = (old: string, next: string, fields: readonly string[]) =>
+      fields.map((field) => `json_extract(${old},'$.${field}') IS NOT json_extract(${next},'$.${field}')`).join(" OR ")
+    const upsert = `ON CONFLICT(owner_id,source_key,item_id) DO UPDATE SET generation=generation+1`
+    if (!this.db.prepare("SELECT 1 FROM content_dedupe_meta WHERE key='eligibility-tag-v1'").get()) {
+      this.db.exec(`
+        DROP TRIGGER IF EXISTS content_dedupe_tag_update;
+        CREATE TRIGGER content_dedupe_tag_update AFTER UPDATE ON content_tag_items
+        WHEN (NEW.status='ready' AND OLD.status<>NEW.status) OR OLD.fingerprint<>NEW.fingerprint
+          OR OLD.labels<>NEW.labels OR OLD.read_state IS NOT NEW.read_state OR OLD.published_at<>NEW.published_at
+          OR ${changed("OLD.payload","NEW.payload",["materialVersion","content",...dedupeMetadataFields])}
+        BEGIN INSERT INTO content_dedupe_queue VALUES(NEW.owner_id,NEW.source_key,NEW.item_id,1)
+          ${upsert}; END;
+        INSERT INTO content_dedupe_meta VALUES('eligibility-tag-v1');
+      `)
+    }
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='entries'").get()) return
+    if (this.db.prepare("SELECT 1 FROM content_dedupe_meta WHERE key='eligibility-entries-v1'").get()) return
+    const fields = [...dedupeMetadataFields,"content","originalContent"]
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS content_dedupe_tag_entry_key ON content_tag_items(source_key,item_id);
+      CREATE TRIGGER content_dedupe_entry_insert BEFORE INSERT ON entries
+      WHEN EXISTS (SELECT 1 FROM content_tag_items t WHERE t.source_key=NEW.source_key AND t.item_id=NEW.id)
+        AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.source_key=NEW.source_key AND e.id=NEW.id
+        AND NOT (${changed("e.body","NEW.body",fields)}))
+      BEGIN INSERT INTO content_dedupe_queue
+        SELECT owner_id,source_key,item_id,1 FROM content_tag_items
+        WHERE source_key=NEW.source_key AND item_id=NEW.id
+        ${upsert}; END;
+      CREATE TRIGGER content_dedupe_entry_update AFTER UPDATE ON entries
+      WHEN EXISTS (SELECT 1 FROM content_tag_items t WHERE t.source_key=NEW.source_key AND t.item_id=NEW.id)
+        AND (${changed("OLD.body","NEW.body",fields)})
+      BEGIN INSERT INTO content_dedupe_queue
+        SELECT owner_id,source_key,item_id,1 FROM content_tag_items
+        WHERE source_key=NEW.source_key AND item_id=NEW.id
+        ${upsert}; END;
+      INSERT INTO content_dedupe_meta VALUES('eligibility-entries-v1');
+    `)
   }
 
   // 规则版本变化只重新召回候选，不删除已经付费的正文及比较结果。
   private refreshPolicy(owner: string) {
     if (!this.policy) return
-    const key = `policy:${owner}:${this.policy.version()}`
+    const version = this.policy.dedupeQueueVersion?.() ?? this.policy.queueVersion?.() ?? this.policy.version()
+    const prefix = `policy:${owner}:`
+    const key = prefix + version
     if (this.db.prepare("SELECT 1 FROM content_dedupe_meta WHERE key=?").get(key)) return
-    this.db.prepare("DELETE FROM content_dedupe_meta WHERE key LIKE ?").run(`policy:${owner}:%`)
+    // 旧版本按全局读修订记录复查。分类/视图条件不受文章级写入影响；
+    // 若规则配置摘要完全一致，可原地迁移标记而不再次重排库存。
+    // 任何文章/List 条件、配置变化或不能识别的旧版本仍走原有召回。
+    if (/^[a-f0-9]{64}$/.test(version) && this.policy.dedupeRoleVersion?.() === version) {
+      const oldKey = this.db.prepare("SELECT key FROM content_dedupe_meta WHERE key LIKE ?").get(prefix + "%")?.key
+      let legacyVersion = typeof oldKey === "string" ? oldKey.slice(prefix.length) : ""
+      if (legacyVersion.startsWith("[")) {
+        try {
+          const parsed: unknown = JSON.parse(legacyVersion)
+          legacyVersion = Array.isArray(parsed) && typeof parsed[0] === "string" ? parsed[0] : ""
+        } catch { legacyVersion = "" }
+      }
+      if (legacyVersion.split(":")[0] === version) {
+        this.db.prepare("UPDATE content_dedupe_meta SET key=? WHERE key=?").run(key, oldKey!)
+        return
+      }
+    }
+    this.db.prepare("DELETE FROM content_dedupe_meta WHERE key LIKE ?").run(prefix + "%")
     this.db
       .prepare(
         `INSERT INTO content_dedupe_queue
@@ -389,7 +452,7 @@ export class ContentDedupeStore {
         `SELECT i.*,t.payload AS current_payload,t.read_state AS current_read,t.published_at AS current_published
           FROM content_dedupe_items i JOIN content_tag_items t
       ON t.owner_id=i.owner_id AND t.source_key=i.source_key AND t.item_id=i.item_id
-      WHERE i.owner_id=? AND i.seq=? AND i.version=?
+      WHERE i.owner_id=? AND i.seq=? AND i.version=? 
         AND t.fingerprint=i.tag_fingerprint
         AND json_extract(t.payload,'$.materialVersion') IS json_extract(i.payload,'$.materialVersion')`,
       )
@@ -558,8 +621,39 @@ export class ContentDedupeStore {
       )
   }
 
+  private installRoleRevision() {
+    // 只有已确定的重复关系、人工恢复和它们引用的原文会影响时间线角色。
+    const involved = (item: string) =>
+      [
+        `${item}.restored=1`,
+        ...["left_seq", "right_seq"].map(
+          (side) =>
+            `EXISTS(SELECT 1 FROM content_dedupe_pairs p WHERE p.owner_id=${item}.owner_id
+          AND p.${side}=${item}.seq AND p.duplicate=1)`,
+        ),
+      ].join(" OR ")
+    const conditions = {
+      content_dedupe_pairs: (ref: string) => `${ref}.duplicate=1`,
+      content_dedupe_items: involved,
+      content_tag_items: (ref: string) =>
+        `EXISTS(SELECT 1 FROM content_dedupe_items i WHERE i.owner_id=${ref}.owner_id
+          AND i.source_key=${ref}.source_key AND i.item_id=${ref}.item_id AND (${involved("i")}))`,
+    }
+    this.db.exec(`CREATE TABLE IF NOT EXISTS content_dedupe_role_revision (
+      id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL);
+      INSERT OR IGNORE INTO content_dedupe_role_revision VALUES(1,0);`)
+    for (const [table, condition] of Object.entries(conditions))
+      for (const operation of ["INSERT", "UPDATE", "DELETE"]) {
+        const refs =
+          operation === "UPDATE" ? ["OLD", "NEW"] : [operation === "DELETE" ? "OLD" : "NEW"]
+        this.db.exec(`CREATE TRIGGER IF NOT EXISTS ${table}_roles_${operation.toLowerCase()}
+          AFTER ${operation} ON ${table} WHEN ${refs.map(condition).join(" OR ")}
+          BEGIN UPDATE content_dedupe_role_revision SET revision=revision+1 WHERE id=1; END;`)
+      }
+  }
+
   /** 角色只读取当前有效的独立关系；人工恢复优先，包含链必须最终指向可见代表。 */
-  private projection() {
+  private projection(policy: ReadingGroupRules | undefined) {
     const owner = this.ownerId()
     const items = new Map<number, ContentDedupeItem>()
     const restored = new Set<number>()
@@ -602,10 +696,10 @@ export class ContentDedupeStore {
         restored.has(hide) ||
         edges.has(hide) ||
         keep === hide ||
-        (this.policy &&
-          (!this.policy.allowsPair("dedupe", left.entry, right.entry) ||
+        (policy &&
+          (!policy.allowsPair("dedupe", left.entry, right.entry) ||
             !items.get(hide) ||
-            !this.policy.canHide("dedupe", items.get(hide)!.entry, [left.entry, right.entry])))
+            !policy.canHide("dedupe", items.get(hide)!.entry, [left.entry, right.entry])))
       )
         continue
       // 同一上游条目可能同时出现在Feed/List；恢复一个身份时所有视图都要恢复。
@@ -623,8 +717,9 @@ export class ContentDedupeStore {
     return { items, restored, edges }
   }
 
-  roles(): ContentDedupeRole[] {
-    const { items, restored, edges } = this.projection()
+  private buildRoles(): ContentDedupeRole[] {
+    const policy = this.policy?.readingSnapshot?.() ?? this.policy
+    const { items, restored, edges } = this.projection(policy)
     // 列表投影只读取轻量元数据，不能为了角标解析所有成员的完整正文。
     const byId = new Map([...items.values()].map((item) => [item.entry.id, item]))
     const roles = new Map<string, ContentDedupeRole>()
@@ -654,9 +749,9 @@ export class ContentDedupeStore {
       const keeper = items.get(keep)!
       // 包含链不能把不同规则的局部授权串成跨范围的最终隐藏关系。
       if (
-        this.policy &&
-        (!this.policy.allowsPair("dedupe", hidden.entry, keeper.entry) ||
-          !this.policy.canHide("dedupe", hidden.entry, [hidden.entry, keeper.entry]))
+        policy &&
+        (!policy.allowsPair("dedupe", hidden.entry, keeper.entry) ||
+          !policy.canHide("dedupe", hidden.entry, [hidden.entry, keeper.entry]))
       )
         continue
       if (keeper.entry.id === hidden.entry.id || roles.get(hidden.entry.id)?.kind === "restored")
@@ -690,6 +785,29 @@ export class ContentDedupeStore {
         })
       }
     return [...roles.values()]
+  }
+
+  private roleSnapshot() {
+    const key = JSON.stringify([
+      this.ownerId(),
+      this.policy?.dedupeRoleVersion?.() ?? this.policy?.version(),
+      this.db.prepare("SELECT revision FROM content_dedupe_role_revision WHERE id=1").get()
+        ?.revision,
+    ])
+    if (!this.db.isTransaction && this.cachedRoles?.key === key) return this.cachedRoles
+    const snapshot = { key, version: randomUUID(), roles: this.buildRoles() }
+    // 临时事务可回滚，不能把尚未提交的角色保存为下次轮询的依据。
+    if (!this.db.isTransaction) this.cachedRoles = snapshot
+    return snapshot
+  }
+
+  roles() {
+    return this.roleSnapshot().roles
+  }
+
+  roleUpdates(knownVersion: string) {
+    const { version, roles } = this.roleSnapshot()
+    return knownVersion === version ? { version, unchanged: true as const } : { version, roles }
   }
 
   group(

@@ -98,7 +98,7 @@ export const EntryListHeader: FC<{
   const originalHeaderTitle = useFeedHeaderTitle()
   const headerTitle =
     reader?.active && !reader.nativeTimeline && reader.scope.mode === "stories"
-      ? t("processing.generated.title")
+      ? t("processing.roundup.feed_title")
       : originalHeaderTitle
   const feedIcon = useFeedHeaderIcon()
 

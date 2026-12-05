@@ -7,7 +7,12 @@ import type {
   RuleInput,
   RuleSet,
 } from "@follow/information-core"
-import { compileInstructions, ruleRequiresSemantics, ruleSetSchema } from "@follow/information-core"
+import {
+  compileInstructions,
+  ruleRequiresSemantics,
+  ruleSetSchema,
+  xDimBodyProofInput,
+} from "@follow/information-core"
 import { z } from "zod"
 
 import type { SourceEntry } from "./folo"
@@ -132,6 +137,9 @@ export class AutomationStore {
       CREATE TABLE IF NOT EXISTS rule_set_releases (version INTEGER PRIMARY KEY AUTOINCREMENT, draft_revision INTEGER NOT NULL, activation_seq INTEGER NOT NULL, body TEXT NOT NULL, scope TEXT NOT NULL, targets TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS processing_inputs (seq INTEGER PRIMARY KEY AUTOINCREMENT, source_key TEXT NOT NULL, item_id TEXT NOT NULL, content_version TEXT NOT NULL, body TEXT NOT NULL, received_at TEXT NOT NULL, release_version INTEGER, generation INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', current INTEGER NOT NULL DEFAULT 1, decision_id TEXT);
       CREATE INDEX IF NOT EXISTS processing_input_identity ON processing_inputs(source_key,item_id,current);
+      CREATE INDEX IF NOT EXISTS processing_input_item_scope ON processing_inputs(current,item_id,seq);
+      -- 诊断按序号遍历所有状态，不能借用以 status 为前缀的索引反复排序全库。
+      CREATE INDEX IF NOT EXISTS processing_input_current_seq ON processing_inputs(current,seq);
       CREATE INDEX IF NOT EXISTS processing_input_queue ON processing_inputs(current,status,source_key);
       -- 列表库存和发布指针的元数据全部在索引中，避免扫描输入大正文所在表页。
       CREATE INDEX IF NOT EXISTS processing_input_reader ON processing_inputs(current,status,seq,source_key,item_id,content_version,release_version,generation,decision_id);
@@ -139,20 +147,22 @@ export class AutomationStore {
       -- 发布资格校验使用覆盖索引，避免列表轮询逐条回读含大正文的决定表页。
       CREATE INDEX IF NOT EXISTS entry_decision_reader ON entry_decisions(id,input_seq,generation,release_version);
       CREATE TABLE IF NOT EXISTS entry_decision_status (decision_id TEXT PRIMARY KEY, input_seq INTEGER NOT NULL, generation INTEGER NOT NULL, release_version INTEGER NOT NULL, body TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS entry_decision_schema_reader ON entry_decisions(id,generation,release_version,json_extract(body,'$.schemaVersion'));
       CREATE TABLE IF NOT EXISTS rule_activation_requests (id TEXT PRIMARY KEY, request TEXT NOT NULL, response TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS publication_requests (id TEXT PRIMARY KEY, revision INTEGER NOT NULL, scope TEXT NOT NULL, release_version INTEGER NOT NULL);
     `)
   }
 
   private transaction<T>(operation: () => T): T {
-    // SAVEPOINT 可嵌入扫描页面事务，避免条目与版本状态发生半提交。
-    this.db.exec("SAVEPOINT automation_write")
+    // 网页和后台会同时写入。先取得写锁，避免领取条目时从旧读快照升级而立即报忙。
+    const nested = this.db.isTransaction
+    this.db.exec(nested ? "SAVEPOINT automation_write" : "BEGIN IMMEDIATE")
     try {
       const value = operation()
-      this.db.exec("RELEASE automation_write")
+      this.db.exec(nested ? "RELEASE automation_write" : "COMMIT")
       return value
     } catch (error) {
-      this.db.exec("ROLLBACK TO automation_write; RELEASE automation_write")
+      this.db.exec(nested ? "ROLLBACK TO automation_write; RELEASE automation_write" : "ROLLBACK")
       throw error
     }
   }
@@ -599,6 +609,114 @@ export class AutomationStore {
     })
   }
 
+  // X来源绑定只需要链接与来源，不读取全库原文。
+  inputLinks() {
+    return this.db
+      .prepare(
+        "SELECT seq,source_key,json_extract(body,'$.url') AS url FROM processing_inputs WHERE current=1 ORDER BY seq",
+      )
+      .all()
+      .map((row) => ({
+        seq: Number(row.seq),
+        sourceKey: String(row.source_key),
+        body: { url: row.url == null ? null : String(row.url) },
+      }))
+  }
+
+  // 时间线只请求当前条目身份；同一原文的所有来源上下文都保留给客户端核验。
+  entryInputSeqs(entryIds: readonly string[]) {
+    return this.db
+      .prepare(
+        // 先按可见条目定位，再对少量命中排序，避免 SQLite 为了 seq 顺序遍历所有当前原文。
+        "SELECT seq FROM processing_inputs INDEXED BY processing_input_item_scope WHERE current=1 AND item_id IN (SELECT value FROM json_each(?)) ORDER BY seq",
+      )
+      .all(JSON.stringify(entryIds))
+      .map((row) => Number(row.seq))
+  }
+
+  // 扫描只保存输入主键，每批释放正文；全库历史数量不能决定执行器的常驻内存。
+  *scanInputs(
+    inputSeqs?: readonly number[],
+    sourceKeys?: readonly string[],
+  ): Generator<ProcessingInput> {
+    const seqs = this.db
+      .prepare(
+        `SELECT seq FROM processing_inputs ${inputSeqs ? "NOT INDEXED" : ""} WHERE current=1
+          ${inputSeqs ? "AND seq IN (SELECT value FROM json_each(?))" : ""}
+          ${sourceKeys ? "AND source_key IN (SELECT value FROM json_each(?))" : ""} ORDER BY seq`,
+      )
+      .all(
+        ...(inputSeqs ? [JSON.stringify(inputSeqs)] : []),
+        ...(sourceKeys ? [JSON.stringify(sourceKeys)] : []),
+      )
+      .map((row) => Number(row.seq))
+    for (let offset = 0; offset < seqs.length; offset += 32)
+      yield* this.inputs(seqs.slice(offset, offset + 32))
+  }
+
+  // 诊断按主键分批读取，只有已确认完整的材料才提取正文。
+  *diagnosticInputs() {
+    let cursor = 0
+    while (true) {
+      const rows = this.db
+        .prepare(
+          `SELECT i.seq,i.source_key,i.item_id,i.received_at,
+        json_extract(i.body,'$.id') AS body_id,json_extract(i.body,'$.sourceKey') AS body_source_key,
+        json_extract(i.body,'$.url') AS url,json_extract(i.body,'$.feedId') AS feed_id,
+        json_extract(i.body,'$.feedKind') AS feed_kind,json_extract(i.body,'$.publishedAt') AS published_at,
+        m.status AS material,CASE WHEN m.status='complete' THEN json_extract(i.body,'$.content') END AS content
+        FROM processing_inputs i LEFT JOIN processing_material_state m
+          ON m.source_key=i.source_key AND m.item_id=i.item_id AND m.content_version=i.content_version
+        WHERE i.current=1 AND i.seq>? ORDER BY i.seq LIMIT 32`,
+        )
+        .all(cursor)
+      if (!rows.length) return
+      for (const row of rows) {
+        cursor = Number(row.seq)
+        yield {
+          seq: cursor,
+          sourceKey: String(row.source_key),
+          receivedAt: String(row.received_at),
+          publishedAt: row.published_at == null ? null : String(row.published_at),
+          material: row.material == null ? null : String(row.material),
+          content: row.content == null ? null : String(row.content),
+          identity: {
+            id: String(row.body_id),
+            sourceKey: String(row.body_source_key),
+            url: row.url == null ? null : String(row.url),
+            feedId: row.feed_id == null ? undefined : String(row.feed_id),
+            feedKind:
+              row.feed_kind == null
+                ? undefined
+                : (String(row.feed_kind) as SourceEntry["feedKind"]),
+          },
+        }
+      }
+    }
+  }
+
+  // 列表只投影身份和处理状态，不从数据库取出正文。
+  inputSummaries(inputSeqs?: readonly number[]): Omit<ProcessingInput, "body">[] {
+    return this.db
+      .prepare(
+        `SELECT seq,source_key,item_id,content_version,received_at,release_version,generation,status,current
+         FROM processing_inputs ${inputSeqs ? "NOT INDEXED" : ""} WHERE current=1
+         ${inputSeqs ? "AND seq IN (SELECT value FROM json_each(?))" : ""} ORDER BY seq`,
+      )
+      .all(...(inputSeqs ? [JSON.stringify(inputSeqs)] : []))
+      .map((row) => ({
+        seq: Number(row.seq),
+        sourceKey: String(row.source_key),
+        itemId: String(row.item_id),
+        contentVersion: String(row.content_version),
+        receivedAt: String(row.received_at),
+        releaseVersion: row.release_version === null ? null : Number(row.release_version),
+        generation: Number(row.generation),
+        status: String(row.status),
+        current: Boolean(row.current),
+      }))
+  }
+
   inputs(inputSeqs?: readonly number[]): ProcessingInput[] {
     // 有明确身份范围时按主键点读；避免队列索引扫描所有当前输入并为正文做临时排序。
     return this.db
@@ -692,16 +810,21 @@ export class AutomationStore {
     // 来源元数据改变时只更新受影响输入代际；既有不可变决策保留作历史。
     return this.transaction(() => {
       const keys = new Set(sourceKeys)
-      const targets = this.inputs().filter(
-        (input) =>
-          keys.has(input.sourceKey) ||
-          (input.body.feedId && keys.has(`${input.body.feedKind ?? "feed"}/${input.body.feedId}`)),
-      )
+      // 来源变化只需身份投影，不能在 worker 失效重排时重新加载全库原文。
+      const targets = this.contextInputs()
+        .filter(
+          (input) =>
+            keys.has(input.sourceKey) ||
+            (input.body.feedId &&
+              keys.has(`${input.body.feedKind ?? "feed"}/${input.body.feedId}`)),
+        )
+        .map((input) => input.seq)
+        .sort((left, right) => left - right)
       const update = this.db.prepare(
         "UPDATE processing_inputs SET generation=generation+1,status='pending' WHERE seq=? AND release_version IS NOT NULL",
       )
-      for (const target of targets) update.run(target.seq)
-      return targets.map((target) => target.seq)
+      for (const seq of targets) update.run(seq)
+      return targets
     })
   }
 
@@ -800,7 +923,7 @@ export class AutomationStore {
       const update = this.db.prepare(
         "UPDATE processing_inputs SET release_version=?,generation=generation+1,status='pending' WHERE seq=? AND current=1",
       )
-      for (const input of this.inputs()) if (targets.has(input.seq)) update.run(version, input.seq)
+      for (const seq of targets) update.run(version, seq)
       return {
         version,
         draftRevision: draft.revision,
@@ -823,7 +946,7 @@ export class AutomationStore {
   }
 
   private publicationPlan(scope: PublicationScope): PublicationPreview {
-    const inputs = this.inputs()
+    const inputs = this.inputSummaries()
     const selected = scope.mode === "selected" ? new Set(scope.inputIds) : null
     if (selected && [...selected].some((id) => !inputs.some((input) => input.seq === id)))
       throw new AutomationError("invalid_target")
@@ -984,6 +1107,18 @@ export class AutomationStore {
           ? null
           : this.release(target.releaseVersion)
         : release
+    // 固化原帖证据哈希，不把正文或外链拼接材料带入时间线索引。
+    const xDimProof =
+      Array.isArray(record.xDimMatches) &&
+      record.xDimMatches.length &&
+      target.body.feedId &&
+      target.body.feedKind === "feed" &&
+      /^(?:feed|list)\//u.test(target.body.sourceKey)
+        ? xDimBodyProofInput({
+            ...target.body,
+            content: target.body.originalContent ?? target.body.content,
+          })
+        : null
     return {
       schemaVersion: Number(record.schemaVersion ?? 2),
       status: String(record.status ?? "keep"),
@@ -1014,6 +1149,12 @@ export class AutomationStore {
         hasSummary: typeof record.summary === "string" && record.summary.trim().length > 0,
         hasSemanticProfile: Boolean(profile),
         pendingPolicyFields: record.pendingPolicyFields,
+        ...(xDimProof
+          ? {
+              xDimMatches: record.xDimMatches,
+              xDimBodyHash: createHash("sha256").update(xDimProof).digest("hex"),
+            }
+          : {}),
         semanticProfile: profile
           ? {
               evidence: profile.evidence ?? {},
