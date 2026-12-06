@@ -32,6 +32,7 @@ export interface ContentAutomationPolicy {
   readingSnapshot?(): ReadingGroupRules
   queueVersion?(): string
   dedupeQueueVersion?(): string
+  previousDedupeQueueVersion?(): string
   dedupeLegacyQueueVersion?(): string | undefined
   dedupeRoleVersion?(): string
   operationEnabled?(operation: ContentOperation): boolean
@@ -93,7 +94,10 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
   private cached?: {
     readVersion: string
     configurationVersion: string
+    contentQueueVersion: string
+    dedupeConfigurationVersion: string
     categoryDedupeVersion: string
+    previousCategoryDedupeVersion: string
     readingPolicyVersion: string
     enabled: boolean
     config: RuleSet | null
@@ -138,20 +142,38 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
         )
         .digest("hex")
     const configurationVersion = configurationHash(sources)
+    const rules = (config?.rules ?? []).flatMap((rule) =>
+      rule.enabled
+        ? rule.actions.flatMap((action) =>
+            "engine" in action && action.engine === "content" ? [{ when: rule.when, action }] : [],
+          )
+        : [],
+    )
+    const dedupeRules = rules.filter(({ action }) => action.type === "ai_dedupe")
+    const eligibilityHash = (rules: unknown[], sourceProjection: unknown) =>
+      createHash("sha256")
+        .update(
+          JSON.stringify([
+            owner,
+            schedule.enabled,
+            [...new Set(rules.map((rule) => JSON.stringify(rule)))].sort(),
+            sourceProjection,
+            bindings,
+          ]),
+        )
+        .digest("hex")
     // 按分类去重只依赖来源身份、可见性和分类。保留标题供重复组预览显示。
     // 其他范围继续使用完整的来源快照，包括网址、平台和订阅标签。
-    const categoryDedupeVersion = configurationHash(
-      sources.map((source) => [
-        source.key,
-        source.kind,
-        source.id,
-        source.title,
-        source.view,
-        source.category,
-        source.hideFromTimeline,
-        source.origin,
-      ]),
-    )
+    const categorySources = sources.map((source) => [
+      source.key,
+      source.kind,
+      source.id,
+      source.title,
+      source.view,
+      source.category,
+      source.hideFromTimeline,
+      source.origin,
+    ])
     // List 成员增减会改变同一条原文的资格，即使订阅清单和已发布规则都保持原值。
     const contextVersion = [...fields].some((field) => !sourceFields.has(field))
       ? `${configurationVersion}:${version}`
@@ -165,7 +187,11 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
     this.cached = {
       readVersion: version,
       configurationVersion,
-      categoryDedupeVersion,
+      // 名称、发布序号、排序及其它动作与候选资格无关，保留游标和队列代次。
+      contentQueueVersion: eligibilityHash(rules, sources),
+      dedupeConfigurationVersion: eligibilityHash(dedupeRules, sources),
+      categoryDedupeVersion: eligibilityHash(dedupeRules, categorySources),
+      previousCategoryDedupeVersion: configurationHash(categorySources),
       readingPolicyVersion,
       enabled: !!owner && schedule.enabled,
       config,
@@ -177,35 +203,55 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
   }
 
   queueVersion() {
-    return this.snapshot().configurationVersion
+    return this.snapshot().contentQueueVersion
   }
   dedupeQueueVersion() {
     const snapshot = this.snapshot()
     if (this.categoryOnlyDedupe(snapshot)) return snapshot.categoryDedupeVersion
-    const listScoped = snapshot.config?.rules.some(
-      (rule) =>
-        rule.enabled &&
-        rule.actions.some((action) => action.type === "ai_dedupe" && action.engine === "content") &&
-        conditions(rule).some((condition) => condition.field === "list_id"),
+    return this.dedupeWithListVersion(snapshot, snapshot.dedupeConfigurationVersion)
+  }
+  previousDedupeQueueVersion() {
+    const snapshot = this.snapshot()
+    return this.categoryOnlyDedupe(snapshot, true)
+      ? snapshot.previousCategoryDedupeVersion
+      : this.dedupeWithListVersion(snapshot, snapshot.configurationVersion, true)
+  }
+  private dedupeWithListVersion(
+    snapshot: ReturnType<RuleContentAutomationPolicy["snapshot"]>,
+    base: string,
+    previous = false,
+  ) {
+    const listScoped = this.dedupeConditions(snapshot, previous).some(
+      (condition) => condition.field === "list_id",
     )
     return listScoped
       ? JSON.stringify([
-          snapshot.configurationVersion,
+          base,
           this.contextStore()
             .sourceSync.listMemberships()
             .map(({ listKey, revision }) => [listKey, revision]),
         ])
-      : snapshot.configurationVersion
+      : base
   }
-  private categoryOnlyDedupe(snapshot = this.snapshot()) {
-    const fields = this.actions("dedupe", true, snapshot).flatMap(({ rule }) =>
-      conditions(rule).map((condition) => condition.field),
+  private dedupeConditions(
+    snapshot: ReturnType<RuleContentAutomationPolicy["snapshot"]>,
+    previous: boolean,
+  ) {
+    return this.actions("dedupe", true, snapshot).flatMap(({ rule, action }) =>
+      previous
+        ? conditions(rule)
+        : [rule.when, ...(action.type === "ai_dedupe" ? [action.scope] : [])].flatMap((set) =>
+            "anyOf" in set ? set.anyOf.flatMap((group) => group.allOf) : [],
+          ),
     )
+  }
+  private categoryOnlyDedupe(snapshot = this.snapshot(), previous = false) {
+    const fields = this.dedupeConditions(snapshot, previous).map((condition) => condition.field)
     return fields.every((field) => ["category", "category_ref", "view"].includes(field))
   }
   dedupeLegacyQueueVersion() {
     const snapshot = this.snapshot()
-    return this.categoryOnlyDedupe(snapshot) ? snapshot.configurationVersion : undefined
+    return this.categoryOnlyDedupe(snapshot, true) ? snapshot.configurationVersion : undefined
   }
   dedupeRoleVersion() {
     const snapshot = this.snapshot()

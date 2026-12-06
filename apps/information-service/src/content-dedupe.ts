@@ -206,13 +206,19 @@ export class ContentDedupeStore {
     const prefix = `policy:${owner}:`
     const key = prefix + version
     if (this.db.prepare("SELECT 1 FROM content_dedupe_meta WHERE key=?").get(key)) return
+    const oldKey = this.db
+      .prepare("SELECT key FROM content_dedupe_meta WHERE key LIKE ?")
+      .get(`${prefix}%`)?.key
+    // 只有能证明旧标记就是当前规则时才原地换版本，保留所有在途代次。
+    const previous = this.policy.previousDedupeQueueVersion?.()
+    if (previous && oldKey === prefix + previous) {
+      this.db.prepare("UPDATE content_dedupe_meta SET key=? WHERE key=?").run(key, oldKey)
+      return
+    }
     // 旧版本按全局读修订记录复查。分类/视图条件不受文章级写入影响；
     // 若规则配置摘要完全一致，可原地迁移标记而不再次重排库存。
     // 任何文章/List 条件、配置变化或不能识别的旧版本仍走原有召回。
     if (/^[a-f0-9]{64}$/.test(version) && this.policy.dedupeRoleVersion?.() === version) {
-      const oldKey = this.db
-        .prepare("SELECT key FROM content_dedupe_meta WHERE key LIKE ?")
-        .get(prefix + "%")?.key
       let legacyVersion = typeof oldKey === "string" ? oldKey.slice(prefix.length) : ""
       if (legacyVersion.startsWith("[")) {
         try {
@@ -230,7 +236,7 @@ export class ContentDedupeStore {
         return
       }
     }
-    this.db.prepare("DELETE FROM content_dedupe_meta WHERE key LIKE ?").run(prefix + "%")
+    this.db.prepare("DELETE FROM content_dedupe_meta WHERE key LIKE ?").run(`${prefix}%`)
     this.db
       .prepare(
         `INSERT INTO content_dedupe_queue

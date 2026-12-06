@@ -338,12 +338,24 @@ it("后台去重保留既有队列，来源网址变更不会重排仅按分类�
   const version = store.contentAutomation.dedupeQueueVersion()
   fixtures
     .prepare("UPDATE content_dedupe_meta SET key = ? WHERE key = ?")
-    .run(`policy:${owner}:${previousVersion}`, `policy:${owner}:${version}`)
+    .run(
+      `policy:${owner}:${store.contentAutomation.previousDedupeQueueVersion()}`,
+      `policy:${owner}:${version}`,
+    )
   const insert = fixtures.prepare("INSERT INTO content_dedupe_queue VALUES (?,?,?,7)")
   for (const item of items.slice(0, 25)) insert.run(owner, item.sourceKey, item.id)
   // 用正常 worker 领取 24 条，未领取的一条仍保有原代次。
   await runWorker()
   expect(queue()).toEqual([{ item_id: items[24]!.id, generation: 7 }])
+  await runWorker()
+  expect(queue()).toEqual([])
+
+  // 保存名称和额外标签不改变去重资格。旧文章上的失败及已有比较不重新入队。
+  const activeBefore = store.automation.effective().config!.rules[0]!
+  publish([
+    { ...activeBefore, name: "重命名并加标签", actions: [...activeBefore.actions, classify] },
+  ])
+  expect(store.contentAutomation.dedupeQueueVersion()).toBe(version)
   await runWorker()
   expect(queue()).toEqual([])
 
