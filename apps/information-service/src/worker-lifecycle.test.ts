@@ -4,7 +4,12 @@ import { tmpdir } from "node:os"
 import { join } from "pathe"
 import { describe, expect, it, vi } from "vitest"
 
-import { runWorkerLoop, serviceRoles, workerReleaseChanged } from "./worker-lifecycle"
+import {
+  runWorkerLoop,
+  serviceRoles,
+  tryLockRoleProjection,
+  workerReleaseChanged,
+} from "./worker-lifecycle"
 
 describe("independent web and worker lifecycle", () => {
   it("慢综述不阻塞标签通道，发布切换会等待所有在途通道提交", async () => {
@@ -142,6 +147,25 @@ describe("independent web and worker lifecycle", () => {
       shouldReload: () => changed,
     })
     expect(runProcessing).not.toHaveBeenCalled()
+  })
+
+  it("角色重建互斥使用独立文件，先占者结束后其他连接可以领取", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "folo-role-lock-"))
+    try {
+      const lock = join(directory, "roles.sqlite")
+      const release = tryLockRoleProjection(lock)
+      expect(release).toBeTypeOf("function")
+      try {
+        expect(tryLockRoleProjection(lock)).toBeUndefined()
+      } finally {
+        release?.()
+      }
+      const next = tryLockRoleProjection(lock)
+      expect(next).toBeTypeOf("function")
+      next?.()
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
   })
 
   it("detects an atomic runtime switch while retaining the old release", async () => {

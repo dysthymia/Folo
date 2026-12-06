@@ -1,3 +1,4 @@
+import * as childProcess from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { DatabaseSync, StatementSync } from "node:sqlite"
 
@@ -16,6 +17,11 @@ import { semanticDuplicatePairKey } from "./semantic-dedupe"
 import { Store } from "./store"
 import { sourceSpanFragmentId } from "./story-store"
 
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("node:child_process")>()),
+  spawn: vi.fn(),
+}))
+
 const stores: Store[] = []
 const source = {
   key: "feed/f1",
@@ -25,6 +31,43 @@ const source = {
   view: 0,
   category: null,
 }
+
+it("角色投影过期时后台派生进程，在途请求和已更新指纹都复用已有结果", () => {
+  const store = fixture()
+  const child = new childProcess.ChildProcess()
+  vi.spyOn(child, "unref").mockImplementation(() => {})
+  const spawn = vi.mocked(childProcess.spawn).mockReturnValue(child)
+  const argv = process.argv
+  const time = vi.spyOn(Date, "now").mockReturnValue(100_000)
+  try {
+    vi.stubEnv("VITEST", undefined)
+    process.argv = [process.execPath, "/fixture/index.mjs"]
+    const rebuild = vi.spyOn(store.reading, "rebuildRoleProjection")
+    store.reading.requestRoleProjectionRefresh()
+    expect(spawn).toHaveBeenCalledOnce()
+    expect(spawn.mock.calls[0]?.[1]).toEqual(["/fixture/index.mjs", "rebuild-projections", "roles"])
+    expect(rebuild).not.toHaveBeenCalled()
+
+    // 两分钟长的索引重建期间，不因新的规则结案再次生成任务。
+    time.mockReturnValue(230_000)
+    store.reading.requestRoleProjectionRefresh()
+    expect(spawn).toHaveBeenCalledOnce()
+    store.reading.rebuildRoleProjection()
+    child.emit("close")
+    store.reading.requestRoleProjectionRefresh()
+    expect(spawn).toHaveBeenCalledOnce()
+
+    // 接下来真正有变化才需要下一次刷新。
+    store.saveEntry(entry("after-refresh", "2026-12-06T00:00:00.000Z"))
+    store.reading.requestRoleProjectionRefresh()
+    expect(spawn).toHaveBeenCalledTimes(2)
+  } finally {
+    process.argv = argv
+    spawn.mockReset()
+    vi.unstubAllEnvs()
+    vi.restoreAllMocks()
+  }
+})
 
 function fixture() {
   const store = new Store(":memory:")

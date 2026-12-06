@@ -328,6 +328,7 @@ export class ProcessingReadingStore {
   }
   // 同一进程内限制刷新频率，避免每次轮询都拉起重建进程。
   private roleRefreshStartedAt = 0
+  private roleRefreshActive = false
   private statsCache?: {
     version: string
     result: ReturnType<ProcessingReadingStore["rebuildGeneratedStats"]>
@@ -1850,7 +1851,7 @@ export class ProcessingReadingStore {
     }
     if (!cached) this.roleProjection = projection
     // 交给独立进程重建，请求线程只返回上一版，避免几十秒的同步读取。
-    if (String(row.fingerprint) !== this.roleFingerprint()) this.scheduleProjectionRefresh()
+    if (String(row.fingerprint) !== this.roleFingerprint()) this.requestRoleProjectionRefresh()
     return projection
   }
 
@@ -1989,19 +1990,36 @@ export class ProcessingReadingStore {
     return JSON.stringify([this.ownerId(), Number(row?.revision ?? 0)])
   }
 
-  private scheduleProjectionRefresh() {
-    // 测试与未打包运行不拉起子进程；那里直接同步重建，语义不变。
-    if (process.env.VITEST) return
+  requestRoleProjectionRefresh() {
+    if (process.env.VITEST || this.roleRefreshActive) return
     const entry = process.argv[1] ?? ""
-    if (!/(?:\.mjs|\.js)$/u.test(entry)) return
+    if (!/\.(?:mjs|js)$/u.test(entry)) return
+    const owner = this.ownerId()
+    if (!owner) return
     const now = Date.now()
     if (now - this.roleRefreshStartedAt < ROLE_REFRESH_INTERVAL_MS) return
+    // 新发布指纹已落库时直接跳过，避免仅因一次轮询或调度结案反复派生子进程。
+    if (
+      this.db
+        .prepare("SELECT 1 FROM processing_role_projection WHERE owner_id=? AND fingerprint=?")
+        .get(owner, this.roleFingerprint())
+    )
+      return
     this.roleRefreshStartedAt = now
     try {
       const child = spawn(process.execPath, [entry, "rebuild-projections", "roles"], {
         detached: true,
-        stdio: "ignore",
+        stdio:
+          process.env.FOLO_INFORMATION_PROCESS_ROLE === "worker"
+            ? ["ignore", "inherit", "ignore"]
+            : "ignore",
       })
+      this.roleRefreshActive = true
+      const settled = () => {
+        this.roleRefreshActive = false
+      }
+      child.once("error", settled)
+      child.once("close", settled)
       child.unref()
     } catch {
       // 拉不起子进程时保留上一版投影，下一次轮询再试。

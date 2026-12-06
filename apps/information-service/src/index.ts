@@ -1,5 +1,13 @@
 import { execFile } from "node:child_process"
-import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs"
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs"
 import { homedir } from "node:os"
 import { parseArgs } from "node:util"
 
@@ -34,7 +42,12 @@ import { createInformationServer, verifyWebBuild } from "./server"
 import { errorCode, InformationService, readCredential } from "./service"
 import { Store } from "./store"
 import { createWebAuthenticator } from "./web-auth"
-import { runWorkerLoop, serviceRoles, workerReleaseChanged } from "./worker-lifecycle"
+import {
+  runWorkerLoop,
+  serviceRoles,
+  tryLockRoleProjection,
+  workerReleaseChanged,
+} from "./worker-lifecycle"
 import { createXApi } from "./x-api"
 import { createXSearchClient } from "./x-client"
 
@@ -61,6 +74,14 @@ if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error("inv
 const publicOrigin = new URL(process.env.FOLO_INFORMATION_PUBLIC_ORIGIN ?? "http://local.folo.is")
   .origin
 if (!/^https?:\/\//.test(publicOrigin)) throw new Error("invalid_public_origin")
+const command = positionals[0] ?? "status"
+let releaseProjectionLock: (() => void) | undefined
+if (command === "rebuild-projections" && positionals[1] === "roles") {
+  // 在打开业务库前排除另一重建进程，避免网页和 worker 重复扫描。
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 })
+  releaseProjectionLock = tryLockRoleProjection(join(dataDir, "role-projection.lock.sqlite"))
+  if (!releaseProjectionLock) process.exit(0)
+}
 const store = new Store(join(dataDir, "information.sqlite"))
 const webCredentialPath = join(dataDir, "web-credential.json")
 const aiConfig = new AIConfigStore(join(dataDir, "ai-config.json"))
@@ -75,7 +96,6 @@ const service = new InformationService({
   // 主站登录更新后台凭据后优先使用；只有尚未接入时兼容原 CLI 凭据。
   reader,
 })
-const command = positionals[0] ?? "status"
 const print = (value: object) => process.stdout.write(`${JSON.stringify(value, null, 2)}\n`)
 
 function workerLock() {
@@ -289,8 +309,10 @@ async function main() {
               signal,
             )
             if (processing) {
-              // 执行器持久化新角色供网页读取，角标由网页按实际读态和发布版本更新。
-              print({ roles: store.reading.rebuildRoleProjection() })
+              // 全量投影可能持续数分钟，独立进程处理，避免阻塞模型结果与超时回调。
+              if (roles.once || !/\.(?:mjs|js)$/u.test(process.argv[1] ?? ""))
+                print({ roles: store.reading.rebuildRoleProjection() })
+              else store.reading.requestRoleProjectionRefresh()
               print({ processing })
             }
           },
@@ -480,5 +502,9 @@ try {
   })
   process.exitCode = 1
 } finally {
-  store.close()
+  try {
+    store.close()
+  } finally {
+    releaseProjectionLock?.()
+  }
 }

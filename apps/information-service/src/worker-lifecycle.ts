@@ -1,4 +1,5 @@
 import { realpathSync } from "node:fs"
+import { DatabaseSync } from "node:sqlite"
 import { setTimeout } from "node:timers/promises"
 
 // 网页进程不获取执行锁或恢复队列，避免更新页面时误判另一个进程的任务已中断。
@@ -14,6 +15,20 @@ export function workerReleaseChanged(pointer?: string, runtime?: string) {
   if (!pointer || !runtime) return false
   // 界面更新也切换发布目录。外层在现有批次提交后退出，随后从新指针启动。
   return realpathSync(pointer) !== realpathSync(runtime)
+}
+
+// 用独立的空数据库做跨进程互斥。重建期间不持有业务库写锁，进程退出自动解锁。
+export function tryLockRoleProjection(path: string): (() => void) | undefined {
+  const lock = new DatabaseSync(path, { timeout: 0 })
+  try {
+    lock.exec("BEGIN IMMEDIATE")
+    return () => lock.close()
+  } catch (error) {
+    lock.close()
+    const code = error instanceof Error && "errcode" in error ? error.errcode : undefined
+    if (typeof code === "number" && (code & 255) === 5) return undefined
+    throw error
+  }
 }
 
 export async function runWorkerLoop(options: {
