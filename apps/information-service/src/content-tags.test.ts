@@ -35,7 +35,83 @@ const setup = () => {
   }
 }
 afterEach(() => {
+  vi.restoreAllMocks()
   for (const db of connections.splice(0)) db.close()
+})
+
+describe("标签安全补领", () => {
+  it("退避、同原文版本上限和全局节奏重启后仍然有效", () => {
+    const { tags, db } = setup()
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now)
+    const one = entry("one")
+    tags.enqueue([one], now)
+    tags.finish(tags.claim(now)[0]!, null, undefined, true)
+    expect(tags.claimRecovery(now + 5 * 60_000 - 1)).toEqual([])
+    const mirror = { ...one, id: "mirror", sourceKey: "feed/other" }
+    expect(tags.enqueue([mirror], now)[0]?.status).toBe("failed")
+    expect(tags.claim(now)).toEqual([])
+    const reopened = new ContentTagStore(db, () => "owner")
+    const first = now + 5 * 60_000
+    clock.mockReturnValue(first)
+    const recover = reopened.claimRecovery(first)
+    expect(recover).toHaveLength(1)
+    const two = entry("two")
+    reopened.enqueue([two], now)
+    reopened.finish(reopened.claim(first)[0]!, null, undefined, true)
+    reopened.finish(recover[0]!, null, undefined, true)
+    expect(reopened.claimRecovery(first + 8 * 60_000)).toEqual([])
+    const nextSlot = first + 15 * 60_000
+    clock.mockReturnValue(nextSlot)
+    const next = reopened.claimRecovery(nextSlot)
+    expect(next.map((job) => job.entry.id)).toEqual(["two"])
+    reopened.finish(next[0]!, [{ id: null, name: "另一项正常完成" }])
+    const second = first + 30 * 60_000
+    clock.mockReturnValue(second)
+    const final = reopened.claimRecovery(second)
+    expect(final).toHaveLength(1)
+    reopened.finish(final[0]!, null, undefined, true)
+    expect(reopened.claimRecovery(second + 86_400_000)).toEqual([])
+    expect(reopened.query([one, mirror]).map((item) => item.status)).toEqual(["failed", "failed"])
+  })
+
+  it("补领中断结果不明时仍失败，不能因读态或规则版本刷新重发", () => {
+    const { tags, db } = setup()
+    vi.spyOn(Date, "now").mockReturnValue(now)
+    const doc = entry("ambiguous")
+    tags.enqueue([doc], now)
+    tags.finish(tags.claim(now)[0]!, null, undefined, true)
+    const claimAt = now + 5 * 60_000
+    expect(tags.claimRecovery(claimAt)).toHaveLength(1)
+    const restarted = new ContentTagStore(db, () => "owner")
+    expect(restarted.claim(claimAt + 16 * 60_000)).toEqual([])
+    expect(restarted.query([doc])[0]?.status).toBe("failed")
+    expect(restarted.claimRecovery(claimAt + 16 * 60_000)).toEqual([])
+  })
+
+  it("范围不符的队头不会抢补领批次，且不修改文章读态", () => {
+    const { db } = setup()
+    let allowOld = true
+    const tags = new ContentTagStore(db, () => "owner", {
+      version: () => String(allowOld),
+      allows: (_op, entry) => allowOld || entry.id !== "old",
+      allowsPair: () => false,
+      allowsGroup: () => false,
+      allowsPublishedGroup: () => false,
+      canHide: () => false,
+    })
+    vi.spyOn(Date, "now").mockReturnValue(now)
+    const old = entry("old", { publishedAt: "2020-01-01T00:00:00Z" })
+    const keep = entry("keep")
+    tags.enqueue([old, keep], now)
+    for (const job of tags.claim(now)) tags.finish(job, null, undefined, true)
+    allowOld = false
+    const claimAt = now + 5 * 60_000
+    expect(tags.claimRecovery(claimAt).map((job) => job.entry.id)).toEqual(["keep"])
+    expect(tags.query([old])[0]?.status).toBe("excluded")
+    expect(db.prepare("SELECT DISTINCT read_state FROM content_tag_items").all()).toEqual([
+      { read_state: 0 },
+    ])
+  })
 })
 
 describe("独立内容标签缓存和候选范围", () => {

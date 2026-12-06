@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { AIConfigStore } from "./ai-config"
 import type { CodexJsonOptions } from "./codex"
+import { CodexRunError } from "./codex"
 import { ContentModelDeferred } from "./content-model-backoff"
 import type {
   ContentRoundupCandidate,
@@ -594,6 +595,120 @@ describe("五批标签波次", () => {
     expect(db.prepare("SELECT COUNT(*) AS n FROM content_tag_runs").get()?.n).toBe(2)
     await expect(runContentTagWorker(options)).resolves.toBeNull()
     expect(calls).toBe(2)
+  })
+
+  it("只恢复明确未启动的旧未读；正常队列先取，满载时第五组留给到期补领", async () => {
+    const { tags, aiConfig, db } = setup(0)
+    const clock = vi.spyOn(Date, "now")
+    const start = Date.parse("2026-12-06T10:00:00Z")
+    clock.mockReturnValue(start)
+    const recovery = { ...entry("safe-recovery"), title: "安全恢复样本" }
+    const legacy = entry("legacy")
+    tags.enqueue([recovery, legacy], start)
+    for (const job of tags.claim(start))
+      tags.finish(job, null, undefined, job.entry.id === recovery.id)
+    const unread = Array.from({ length: 40 }, (_, index) => entry(`fresh-${index}`))
+    tags.enqueue(unread, start)
+    clock.mockReturnValue(start + 5 * 60_000)
+    const generate: string[][] = []
+    await runContentTagWorker({
+      tags,
+      aiConfig,
+      runtimeDir: "/unused",
+      signal: new AbortController().signal,
+      execute: async <T>({ prompt }: CodexJsonOptions<T>) => {
+        if (prompt.includes("\n文章：")) {
+          const rows = inputRows(prompt)
+          generate.push(rows.map((row) => row.title))
+          return response<T>(output(rows.length, "奥特曼访谈"))
+        }
+        throw new CodexRunError("INVALID_OUTPUT")
+      },
+    })
+    expect(generate.map((batch) => batch.length)).toEqual([8, 8, 8, 8, 1])
+    expect(generate.at(-1)).toEqual([recovery.title])
+    expect(tags.query([legacy, recovery]).map((item) => item.status)).toEqual(["failed", "ready"])
+    expect(tags.query(unread).filter((item) => item.status === "pending")).toHaveLength(8)
+    expect(db.prepare("SELECT COUNT(*) AS n FROM content_tag_safe_retries").get()?.n).toBe(0)
+  })
+
+  it.each([
+    "TIMEOUT",
+    "PROCESS_FAILED",
+    "AUTHORIZATION",
+    "RATE_LIMIT",
+    "CONNECTION",
+    "INVALID_OUTPUT",
+    "SPAWN_FAILED",
+  ] as const)("%s 不允许补领，不能用没有用量回执推断未执行", async (code) => {
+    const { tags, aiConfig, entries, db } = setup(1)
+    const report = await runContentTagWorker({
+      tags,
+      aiConfig,
+      runtimeDir: "/unused",
+      signal: new AbortController().signal,
+      execute: async () => {
+        throw new CodexRunError(code)
+      },
+    })
+    expect(report).toEqual({ processed: 0, failed: 1 })
+    expect(tags.query(entries)[0]?.status).toBe("failed")
+    expect(db.prepare("SELECT COUNT(*) AS n FROM content_tag_safe_retries").get()?.n).toBe(0)
+  })
+
+  it("补领发送前读态变化时不运行模型，也不写回已读状态", async () => {
+    const { tags, aiConfig, entries, db } = setup(1)
+    const from = Date.now()
+    await runContentTagWorker({
+      tags,
+      aiConfig,
+      runtimeDir: "/unused",
+      signal: new AbortController().signal,
+      execute: async () => {
+        throw new CodexRunError("SPAWN_RESOURCE_UNAVAILABLE")
+      },
+    })
+    vi.spyOn(Date, "now").mockReturnValue(from + 6 * 60_000)
+    vi.mocked(aiConfig.read).mockImplementation(async () => {
+      tags.enqueue([{ ...entries[0]!, read: true }])
+      return { provider: "codex", model: "test" }
+    })
+    const execute = vi.fn()
+    const result = await runContentTagWorker({
+      tags,
+      aiConfig,
+      runtimeDir: "/unused",
+      signal: new AbortController().signal,
+      execute,
+    })
+    expect(result).toEqual({ processed: 0, failed: 0, deferred: 1 })
+    expect(execute).not.toHaveBeenCalled()
+    expect(tags.query(entries)[0]?.status).toBe("failed")
+    expect(db.prepare("SELECT read_state FROM content_tag_items").get()?.read_state).toBe(1)
+  })
+
+  it("校准超时仍发布已生成的标签，不创建补领任务", async () => {
+    const { tags, aiConfig, db } = setup(0)
+    tags.enqueue([entry("history")])
+    tags.finish(tags.claim()[0]!, [{ id: null, name: "奥特曼谈算力投资" }])
+    const doc = entry("current")
+    tags.enqueue([doc])
+    const timing = vi.fn<NonNullable<Parameters<typeof runContentTagWorker>[0]["reportTiming"]>>()
+    const report = await runContentTagWorker({
+      tags,
+      aiConfig,
+      runtimeDir: "/unused",
+      signal: new AbortController().signal,
+      reportTiming: timing,
+      execute: async <T>({ prompt }: CodexJsonOptions<T>) => {
+        if (prompt.includes("\n文章：")) return response<T>(output(1, "奥特曼访谈"))
+        throw new CodexRunError("TIMEOUT")
+      },
+    })
+    expect(report).toEqual({ processed: 1, failed: 0 })
+    expect(tags.query([doc])[0]?.labels[0]?.name).toBe("奥特曼访谈")
+    expect(timing.mock.calls[0]?.[0].calibration?.failureCode).toBe("TIMEOUT")
+    expect(db.prepare("SELECT COUNT(*) AS n FROM content_tag_safe_retries").get()?.n).toBe(0)
   })
 
   it.each(["细标签ID", "汇总文章key"])("未知%s时保留已付费输出和审阅用量", async (invalid) => {

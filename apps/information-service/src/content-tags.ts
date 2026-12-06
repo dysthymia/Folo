@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto"
-import type { DatabaseSync } from "node:sqlite"
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite"
 
 import { z } from "zod"
 
@@ -134,7 +134,12 @@ export type ContentTagJob = {
   entry: ContentTagEntry
   queuedAt?: number
   claimedAt?: number
+  retryAt?: number
 }
+
+// 只给确认未发出请求的同一正文两次补领机会，历史失败没有默认补领资格。
+const SAFE_RETRY_BACKOFF = [5 * 60_000, 30 * 60_000] as const
+const SAFE_RETRY_INTERVAL = 15 * 60_000
 
 // 词项倒排只负责召回少量候选；模型仍须确认标签是否描述同一事件或实际问题。
 export function contentTagTerms(value: string): string[] {
@@ -192,6 +197,16 @@ export class ContentTagStore {
       CREATE INDEX IF NOT EXISTS content_tag_queue ON content_tag_items(owner_id,status,updated_at);
       CREATE INDEX IF NOT EXISTS content_tag_oldest_pending ON content_tag_items(owner_id,status,read_state,published_at,item_id);
       CREATE INDEX IF NOT EXISTS content_tag_exact ON content_tag_items(owner_id,identity_key,fingerprint,status);
+      CREATE TABLE IF NOT EXISTS content_tag_safe_retries (
+        owner_id TEXT NOT NULL, identity_key TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        failure_count INTEGER NOT NULL, retry_at INTEGER,
+        PRIMARY KEY(owner_id,identity_key,fingerprint)
+      );
+      CREATE INDEX IF NOT EXISTS content_tag_safe_retries_due ON content_tag_safe_retries(owner_id,retry_at)
+        WHERE retry_at IS NOT NULL;
+      CREATE TABLE IF NOT EXISTS content_tag_safe_retry_budget (
+        owner_id TEXT PRIMARY KEY, next_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS content_tag_labels (
         owner_id TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, name_key TEXT NOT NULL,
         PRIMARY KEY(owner_id,id), UNIQUE(owner_id,name_key)
@@ -412,15 +427,24 @@ export class ContentTagStore {
           if (eligible && old.status === "missing") queued++
           continue
         }
-        const cached = this.db
+        // 一次查询确认旧成果或已有补领记录；镜像不能绕开同一正文的限额。
+        const prior = this.db
           .prepare(
-            "SELECT labels FROM content_tag_items WHERE owner_id=? AND identity_key=? AND fingerprint=? AND status='ready' LIMIT 1",
+            `SELECT
+              (SELECT labels FROM content_tag_items WHERE owner_id=:owner AND identity_key=:identity AND fingerprint=:fingerprint AND status='ready' LIMIT 1) AS labels,
+              EXISTS(SELECT 1 FROM content_tag_safe_retries WHERE owner_id=:owner AND identity_key=:identity AND fingerprint=:fingerprint) AS tracked`,
           )
-          .get(owner, identity, fingerprint)
-        const status = cached ? "ready" : eligible ? "pending" : "missing"
+          .get({ ":owner": owner, ":identity": identity, ":fingerprint": fingerprint })
+        const status = prior?.labels
+          ? "ready"
+          : prior?.tracked
+            ? "failed"
+            : eligible
+              ? "pending"
+              : "missing"
         // 只计入本次新增的待处理项，避免旧缓存或已有任务提前耗尽本轮预算。
         if (status === "pending" && old?.status !== "pending" && old?.status !== "running") queued++
-        const labels = cached ? String(cached.labels) : "[]"
+        const labels = String(prior?.labels ?? "[]")
         this.db
           .prepare(
             `INSERT INTO content_tag_items VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL)
@@ -579,16 +603,65 @@ export class ContentTagStore {
           ORDER BY read_state,published_at,item_id LIMIT 64`,
       )
       .all(owner)
+    return this.claimRows(owner, rows, now, false)
+  }
+
+  claimRecovery(now = Date.now()): ContentTagJob[] {
+    const owner = this.ownerId()
+    if (!owner) return []
+    const next = this.db
+      .prepare("SELECT next_at FROM content_tag_safe_retry_budget WHERE owner_id=?")
+      .get(owner)
+    if (next && Number(next.next_at) > now) return []
+    this.db.exec("SAVEPOINT content_tag_recovery_claim")
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT i.*,r.retry_at AS safe_retry_at
+        FROM content_tag_safe_retries r CROSS JOIN content_tag_items i USING(owner_id,identity_key,fingerprint)
+        WHERE r.owner_id=? AND r.retry_at<=? AND i.status='failed' AND i.read_state=0
+          AND NOT EXISTS(SELECT 1 FROM content_tag_items k WHERE k.owner_id=r.owner_id
+            AND k.identity_key=r.identity_key AND k.fingerprint=r.fingerprint AND k.status='running')
+        ORDER BY r.retry_at,i.published_at,i.item_id LIMIT 64`,
+        )
+        .all(owner, now)
+      const jobs = this.claimRows(owner, rows, now, true)
+      // 持久化占用窗口，重启也不能连续补领。领取失败则整个事务撤回。
+      if (jobs.length)
+        this.db
+          .prepare("INSERT OR REPLACE INTO content_tag_safe_retry_budget VALUES(?,?)")
+          .run(owner, now + SAFE_RETRY_INTERVAL)
+      this.db.exec("RELEASE content_tag_recovery_claim")
+      return jobs
+    } catch (error) {
+      this.db.exec("ROLLBACK TO content_tag_recovery_claim; RELEASE content_tag_recovery_claim")
+      throw error
+    }
+  }
+
+  private claimRows(
+    owner: string,
+    rows: Record<string, SQLOutputValue>[],
+    now: number,
+    recovery: boolean,
+  ): ContentTagJob[] {
     const jobs: ContentTagJob[] = []
     const identities = new Set<string>()
+    const skipped: typeof rows = []
     for (const row of rows) {
       const entry = JSON.parse(String(row.payload)) as ContentTagEntry
-      if (!contentTagEligible(entry, now) || !this.canPrepare(entry)) {
-        this.db
-          .prepare(
-            "UPDATE content_tag_items SET status='missing' WHERE owner_id=? AND source_key=? AND item_id=?",
-          )
-          .run(owner, entry.sourceKey, entry.id)
+      if (
+        !contentTagEligible(entry, now) ||
+        !this.canPrepare(entry) ||
+        (recovery && entry.read !== false)
+      ) {
+        if (recovery) skipped.push(row)
+        else
+          this.db
+            .prepare(
+              "UPDATE content_tag_items SET status='missing' WHERE owner_id=? AND source_key=? AND item_id=?",
+            )
+            .run(owner, entry.sourceKey, entry.id)
         continue
       }
       const completed = this.db
@@ -618,9 +691,17 @@ export class ContentTagStore {
       const attempt = randomUUID()
       this.db
         .prepare(
-          "UPDATE content_tag_items SET status='running',attempt=?,updated_at=? WHERE owner_id=? AND source_key=? AND item_id=? AND status='pending'",
+          "UPDATE content_tag_items SET status='running',attempt=?,updated_at=? WHERE owner_id=? AND source_key=? AND item_id=? AND status=?",
         )
-        .run(attempt, now, owner, entry.sourceKey, entry.id)
+        .run(attempt, now, owner, entry.sourceKey, entry.id, recovery ? "failed" : "pending")
+      const retryAt = recovery ? Number(row.safe_retry_at) : undefined
+      // 领取时先关闭重试资格：进程若崩溃且请求去向不明，重启不得再次付费。
+      if (recovery)
+        this.db
+          .prepare(
+            "UPDATE content_tag_safe_retries SET retry_at=NULL WHERE owner_id=? AND identity_key=? AND fingerprint=?",
+          )
+          .run(owner, row.identity_key!, row.fingerprint!)
       jobs.push({
         owner,
         attempt,
@@ -629,20 +710,45 @@ export class ContentTagStore {
         entry,
         queuedAt: Number(row.updated_at),
         claimedAt: now,
+        ...(retryAt !== undefined && { retryAt }),
       })
       if (jobs.length >= CONTENT_TAG_BATCH_SIZE) break
     }
+    // 暂停或来源出范围不改已有状态，只让这些记录暂时离开队头，给其它来源机会。
+    for (const row of skipped)
+      this.db
+        .prepare(
+          "UPDATE content_tag_safe_retries SET retry_at=? WHERE owner_id=? AND identity_key=? AND fingerprint=? AND retry_at=?",
+        )
+        .run(
+          now + SAFE_RETRY_INTERVAL,
+          owner,
+          row.identity_key!,
+          row.fingerprint!,
+          row.safe_retry_at!,
+        )
     return jobs
+  }
+
+  canRunRecovery(job: ContentTagJob, now = Date.now()) {
+    if (job.retryAt === undefined) return true
+    if (this.ownerId() !== job.owner) return false
+    const row = this.row(job.owner, job.entry.sourceKey, job.entry.id)
+    if (!row || row.status !== "running" || row.attempt !== job.attempt || row.read_state !== 0)
+      return false
+    const entry = JSON.parse(String(row.payload)) as ContentTagEntry
+    return entry.read === false && contentTagEligible(entry, now) && this.canPrepare(entry)
   }
 
   // 退避拒绝的是尚未发送的批次，归还领取资格并保留原来排队时间。
   defer(job: ContentTagJob) {
     if (this.ownerId() !== job.owner) return
-    this.db
+    const result = this.db
       .prepare(
-        "UPDATE content_tag_items SET status='pending',attempt=NULL,updated_at=? WHERE owner_id=? AND source_key=? AND item_id=? AND fingerprint=? AND status='running' AND attempt=?",
+        "UPDATE content_tag_items SET status=?,attempt=NULL,updated_at=? WHERE owner_id=? AND source_key=? AND item_id=? AND fingerprint=? AND status='running' AND attempt=?",
       )
       .run(
+        job.retryAt === undefined ? "pending" : "failed",
         job.queuedAt ?? Date.now(),
         job.owner,
         job.entry.sourceKey,
@@ -650,6 +756,12 @@ export class ContentTagStore {
         job.fingerprint,
         job.attempt,
       )
+    if (result.changes && job.retryAt !== undefined)
+      this.db
+        .prepare(
+          "UPDATE content_tag_safe_retries SET retry_at=? WHERE owner_id=? AND identity_key=? AND fingerprint=?",
+        )
+        .run(job.retryAt, job.owner, job.identity, job.fingerprint)
   }
 
   private setMembers(owner: string, entry: ContentTagEntry, labels: readonly ContentTag[]) {
@@ -673,6 +785,7 @@ export class ContentTagStore {
     job: ContentTagJob,
     values: readonly { id: string | null; name: string }[] | null,
     roundup?: ContentRoundupClassification,
+    retryableBeforeStart = false,
   ) {
     if (job.owner !== this.ownerId()) return
     const current = this.row(job.owner, job.entry.sourceKey, job.entry.id)
@@ -686,7 +799,8 @@ export class ContentTagStore {
       return
     this.db.exec("SAVEPOINT content_tag_finish")
     try {
-      const eligible = this.canPrepare(JSON.parse(String(current.payload)) as ContentTagEntry)
+      const entry = JSON.parse(String(current.payload)) as ContentTagEntry
+      const eligible = this.canPrepare(entry)
       const labels = this.resolveLabels(job.owner, values ?? [])
       if (roundup && labels.length) {
         // 主题复用已有名称及人工别名；实体显式分型，稳定 ID 只用于原文展示。
@@ -711,19 +825,39 @@ export class ContentTagStore {
       }
       if (eligible) {
         this.writeRelatedLabels(job.owner, job.identity, job.fingerprint, labels)
+        if (
+          !labels.length &&
+          retryableBeforeStart &&
+          entry.read === false &&
+          current.read_state === 0
+        )
+          this.scheduleSafeRetry(job)
       } else {
         // 暂停后立刻恢复可能得到同一规则版本，下次领取也要重新检查本次转回库存的项目。
         this.scopeCursor = 0
         // 同一事务缓存已付费结果；范围恢复、原文重新就绪后才展示标签和汇总资料。
-        if (labels.length)
+        if (labels.length) {
           this.db
             .prepare("INSERT OR REPLACE INTO content_tag_completed_labels VALUES(?,?,?,?)")
             .run(job.owner, job.identity, job.fingerprint, JSON.stringify(labels))
+          this.db
+            .prepare(
+              "DELETE FROM content_tag_safe_retries WHERE owner_id=? AND identity_key=? AND fingerprint=?",
+            )
+            .run(job.owner, job.identity, job.fingerprint)
+        }
         this.db
           .prepare(
-            "UPDATE content_tag_items SET status='missing',attempt=NULL WHERE owner_id=? AND source_key=? AND item_id=? AND attempt=?",
+            "UPDATE content_tag_items SET status=?,attempt=NULL WHERE owner_id=? AND source_key=? AND item_id=? AND attempt=?",
           )
-          .run(job.owner, job.entry.sourceKey, job.entry.id, job.attempt)
+          // 补领结果不明时仍保持失败，不能因规则恢复把它变回正常待处理。
+          .run(
+            job.retryAt !== undefined && !labels.length ? "failed" : "missing",
+            job.owner,
+            job.entry.sourceKey,
+            job.entry.id,
+            job.attempt,
+          )
       }
       this.db.exec("RELEASE content_tag_finish")
     } catch (error) {
@@ -732,17 +866,32 @@ export class ContentTagStore {
     }
   }
 
+  private scheduleSafeRetry(job: ContentTagJob) {
+    const current = this.db
+      .prepare(
+        "SELECT failure_count FROM content_tag_safe_retries WHERE owner_id=? AND identity_key=? AND fingerprint=?",
+      )
+      .get(job.owner, job.identity, job.fingerprint)
+    const failures = Number(current?.failure_count ?? 0) + 1
+    const delay = SAFE_RETRY_BACKOFF[failures - 1]
+    this.db
+      .prepare("INSERT OR REPLACE INTO content_tag_safe_retries VALUES(?,?,?,?,?)")
+      .run(job.owner, job.identity, job.fingerprint, failures, delay ? Date.now() + delay : null)
+  }
+
   // 波次审阅结束后在一个事务中发布，任何查询都不会看到只发布一批的中间状态。
   finishWave(
     results: readonly {
       job: ContentTagJob
       labels: readonly { id: string | null; name: string }[] | null
       roundup?: ContentRoundupClassification
+      retryableBeforeStart?: boolean
     }[],
   ) {
     this.db.exec("SAVEPOINT content_tag_wave")
     try {
-      for (const { job, labels, roundup } of results) this.finish(job, labels, roundup)
+      for (const { job, labels, roundup, retryableBeforeStart } of results)
+        this.finish(job, labels, roundup, retryableBeforeStart)
       this.db.exec("RELEASE content_tag_wave")
     } catch (error) {
       this.db.exec("ROLLBACK TO content_tag_wave; RELEASE content_tag_wave")
@@ -826,10 +975,16 @@ export class ContentTagStore {
   ) {
     const status = labels.length ? "ready" : "failed"
     // 版本暂时从所有来源消失后再出现，也可按原身份指纹复用人工校正后的最新结果。
-    if (labels.length)
+    if (labels.length) {
       this.db
         .prepare("INSERT OR REPLACE INTO content_tag_completed_labels VALUES(?,?,?,?)")
         .run(owner, identity, fingerprint, JSON.stringify(labels))
+      this.db
+        .prepare(
+          "DELETE FROM content_tag_safe_retries WHERE owner_id=? AND identity_key=? AND fingerprint=?",
+        )
+        .run(owner, identity, fingerprint)
+    }
     // 相同原文跨Feed/List复用一次判定，但每个来源保留独立读态与身份。
     const siblings = this.db
       .prepare(

@@ -49,6 +49,7 @@ export type CodexRunErrorCode =
   | "ABORTED"
   | "TIMEOUT"
   | "SPAWN_FAILED"
+  | "SPAWN_RESOURCE_UNAVAILABLE"
   | "PROCESS_FAILED"
   | "INVALID_SCHEMA"
   | "AUTHORIZATION"
@@ -73,6 +74,16 @@ export class CodexRunError extends Error {
     super(`Codex run failed: ${code}`)
     this.name = "CodexRunError"
   }
+}
+
+export function classifyCodexSpawnError(
+  pid: number | undefined,
+  code: string | undefined,
+): CodexRunErrorCode {
+  // 只有进程确定未启动且资源错误可恢复时，才允许业务层稍后补领。
+  return pid === undefined && ["EAGAIN", "EMFILE", "ENFILE", "ENOMEM"].includes(code ?? "")
+    ? "SPAWN_RESOURCE_UNAVAILABLE"
+    : "SPAWN_FAILED"
 }
 
 export interface CodexUsage {
@@ -406,7 +417,9 @@ const execute = ({
       countOutput(chunk.byteLength)
     })
     child.stdin.on("error", () => stop("PROCESS_FAILED"))
-    child.on("error", () => stop("SPAWN_FAILED"))
+    child.on("error", (error: NodeJS.ErrnoException) =>
+      stop(classifyCodexSpawnError(child.pid, error.code)),
+    )
     child.on("close", (code) => {
       clearTimeout(timeout)
       clearTimeout(completionTimer)

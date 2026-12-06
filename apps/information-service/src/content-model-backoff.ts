@@ -49,6 +49,7 @@ export class ContentModelBackoff {
           "TIMEOUT",
           "PROCESS_FAILED",
           "SPAWN_FAILED",
+          "SPAWN_RESOURCE_UNAVAILABLE",
         ].includes(error.code)
       ) {
         const base =

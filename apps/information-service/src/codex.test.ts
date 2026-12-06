@@ -6,7 +6,15 @@ import { setTimeout as delay } from "node:timers/promises"
 
 import { join } from "pathe"
 
-import { CodexRunError, runCodexJson } from "./codex.js"
+import { classifyCodexSpawnError, CodexRunError, runCodexJson } from "./codex.js"
+
+test("仅未启动的资源错误可安全补领，权限错误和已启动的进程不能重发", () => {
+  assert.equal(classifyCodexSpawnError(undefined, "EAGAIN"), "SPAWN_RESOURCE_UNAVAILABLE")
+  assert.equal(classifyCodexSpawnError(undefined, "EMFILE"), "SPAWN_RESOURCE_UNAVAILABLE")
+  assert.equal(classifyCodexSpawnError(undefined, "ENOENT"), "SPAWN_FAILED")
+  assert.equal(classifyCodexSpawnError(undefined, "EACCES"), "SPAWN_FAILED")
+  assert.equal(classifyCodexSpawnError(1234, "EAGAIN"), "SPAWN_FAILED")
+})
 
 const temporaryDirs: string[] = []
 afterEach(async () => {

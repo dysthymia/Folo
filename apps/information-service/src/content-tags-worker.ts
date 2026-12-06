@@ -2,7 +2,7 @@ import { z } from "zod"
 
 import type { AIConfigStore } from "./ai-config"
 import { aiReasoningEffort } from "./ai-reasoning"
-import { runCodexJson } from "./codex"
+import { CodexRunError, runCodexJson } from "./codex"
 import { ContentModelDeferred } from "./content-model-backoff"
 import type {
   ContentRoundupCandidate,
@@ -47,6 +47,7 @@ const normalizedLabelName = (name: string) =>
     .toLowerCase()
     .replaceAll(/[\p{P}\s]+/gu, "")
 type StagedItem = {
+  retryableBeforeStart?: boolean
   job: ContentTagJob
   labels: LabelValue[] | null
   roundup?: ContentRoundupClassification
@@ -161,7 +162,12 @@ const reconciliationSchema = z
   })
   .strict()
 
-type TagPhase = { submittedAt: number; returnedAt: number; executionMs?: number }
+type TagPhase = {
+  submittedAt: number
+  returnedAt: number
+  executionMs?: number
+  failureCode?: string
+}
 
 export async function runContentTagWorker(options: {
   tags: ContentTagStore
@@ -182,10 +188,17 @@ export async function runContentTagWorker(options: {
   if (options.signal.aborted) return null
   const batches: ContentTagJob[][] = []
   // 同步领取整波，领取器排除已运行的原文版本，最多处理五批四十篇。
-  for (let i = 0; i < CONTENT_TAG_WAVE_BATCHES; i++) {
+  for (let i = 0; i < CONTENT_TAG_WAVE_BATCHES - 1; i++) {
     const jobs = options.tags.claim()
     if (!jobs.length) break
     batches.push(jobs)
+  }
+  // 补领最多占最后一组，保留前四组给正常库存；没有补领时仍按原五组运行。
+  const last = options.tags.claimRecovery()
+  if (last.length) batches.push(last)
+  else if (batches.length === CONTENT_TAG_WAVE_BATCHES - 1) {
+    const fresh = options.tags.claim()
+    if (fresh.length) batches.push(fresh)
   }
   if (!batches.length) return null
   const jobs = batches.flat()
@@ -215,7 +228,14 @@ export async function runContentTagWorker(options: {
     generationStarted = true
     staged = (
       await Promise.all(
-        batches.map(async (batch): Promise<StagedItem[]> => {
+        batches.map(async (claimed): Promise<StagedItem[]> => {
+          // 配置读取期间用户可能已读或规则已变，补领发送前重新确认。
+          const batch = claimed.filter((job) => {
+            if (options.tags.canRunRecovery(job)) return true
+            deferred.add(job)
+            return false
+          })
+          if (!batch.length) return []
           const submittedAt = Date.now()
           try {
             const candidates = options.tags.candidates(batch)
@@ -261,10 +281,17 @@ export async function runContentTagWorker(options: {
               for (const job of batch) deferred.add(job)
               return batch.map((job) => ({ job, labels: null }))
             }
-            if (!batchPhases.has(batch))
-              batchPhases.set(batch, { submittedAt, returnedAt: Date.now() })
+            const failureCode = error instanceof CodexRunError ? error.code : "internal_error"
+            batchPhases.set(batch, {
+              ...(batchPhases.get(batch) ?? { submittedAt, returnedAt: Date.now() }),
+              failureCode,
+            })
             options.tags.recordRun(batch[0]!.owner, batch.length, "failed")
-            return batch.map((job) => ({ job, labels: null }))
+            return batch.map((job) => ({
+              job,
+              labels: null,
+              retryableBeforeStart: failureCode === "SPAWN_RESOURCE_UNAVAILABLE",
+            }))
           }
         }),
       )
@@ -392,7 +419,10 @@ export async function runContentTagWorker(options: {
       } catch (error) {
         // 保留已付费输出，精确同名交给存储层统一；只统计实际提交后的校准失败。
         if (!(error instanceof ContentModelDeferred)) {
-          calibration ??= { submittedAt, returnedAt: Date.now() }
+          calibration = {
+            ...(calibration ?? { submittedAt, returnedAt: Date.now() }),
+            failureCode: error instanceof CodexRunError ? error.code : "internal_error",
+          }
           options.tags.recordRun(jobs[0]!.owner, reviewedCount, "reconciliation_failed")
         }
       }
@@ -400,7 +430,11 @@ export async function runContentTagWorker(options: {
   } catch {
     // 准备失败才将整波标失败；生成后发生的审阅准备异常不能丢弃已付费输出。
     if (!generationStarted) {
-      for (const batch of batches) options.tags.recordRun(batch[0]!.owner, batch.length, "failed")
+      for (const batch of batches) {
+        const fresh = batch.filter((job) => job.retryAt === undefined)
+        for (const job of batch) if (job.retryAt !== undefined) deferred.add(job)
+        if (fresh.length) options.tags.recordRun(fresh[0]!.owner, fresh.length, "failed")
+      }
     } else {
       options.tags.recordRun(
         jobs[0]!.owner,
