@@ -1,10 +1,13 @@
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { DatabaseSync } from "node:sqlite"
 
+import { join } from "pathe"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { AIConfigStore } from "./ai-config"
 import type { CodexJsonOptions } from "./codex"
-import { CodexRunError } from "./codex"
+import { CodexRunError, runCodexJson } from "./codex"
 import { ContentModelDeferred } from "./content-model-backoff"
 import type {
   ContentRoundupCandidate,
@@ -19,6 +22,7 @@ import {
   prepareContentTagReviewLabels,
   runContentTagWorker,
 } from "./content-tags-worker"
+import { startLegacyWorker } from "./legacy-worker-lane"
 
 const connections: DatabaseSync[] = []
 const entry = (id: string): ContentTagEntry => ({
@@ -709,6 +713,68 @@ describe("五批标签波次", () => {
     expect(tags.query([doc])[0]?.labels[0]?.name).toBe("奥特曼访谈")
     expect(timing.mock.calls[0]?.[0].calibration?.failureCode).toBe("TIMEOUT")
     expect(db.prepare("SELECT COUNT(*) AS n FROM content_tag_safe_retries").get()?.n).toBe(0)
+  })
+
+  it("旧线程同步执行 SQLite 时，校准仍按时结束并发布已生成标签", async () => {
+    const { tags, aiConfig } = setup(0)
+    tags.enqueue([entry("history")])
+    tags.finish(tags.claim()[0]!, [{ id: null, name: "奥特曼谈算力投资" }])
+    const doc = entry("current")
+    tags.enqueue([doc])
+    const dir = mkdtempSync(join(tmpdir(), "folo-calibration-isolation-"))
+    const active = join(dir, "active")
+    const stop = join(dir, "stop")
+    const command = join(dir, "fake-codex")
+    writeFileSync(command, "#!/bin/sh\nexec /bin/sleep 10\n", { mode: 0o700 })
+    // 子线程在 SQLite 回调里模拟持续的同步工作，等待测试显式释放。
+    const script = `
+      import { existsSync, writeFileSync } from "node:fs";
+      import { DatabaseSync } from "node:sqlite";
+      import { serveLegacyWorker } from ${JSON.stringify(new URL("./legacy-worker-lane.ts", import.meta.url).href)};
+      const db = new DatabaseSync(":memory:");
+      db.function("blocked", () => {
+        writeFileSync(${JSON.stringify(active)}, "1");
+        const limit = performance.now() + 4000;
+        while (!existsSync(${JSON.stringify(stop)}) && performance.now() < limit)
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+        return 1;
+      });
+      await serveLegacyWorker({
+        job: async () => {},
+        processing: async () => { db.prepare("SELECT blocked()").get(); },
+      });
+      db.close();
+    `
+    const legacy = startLegacyWorker(new URL(`data:text/javascript,${encodeURIComponent(script)}`))
+    const signal = new AbortController().signal
+    let legacyFinished = false
+    const blocked = legacy.run("processing", signal).then(() => {
+      legacyFinished = true
+    })
+    try {
+      await vi.waitFor(() => expect(existsSync(active)).toBe(true))
+      const result = await runContentTagWorker({
+        tags,
+        aiConfig,
+        runtimeDir: dir,
+        signal,
+        execute: async <T>(options: CodexJsonOptions<T>) => {
+          if (options.prompt.includes("\n文章：")) return response<T>(output(1, "奥特曼访谈"))
+          return runCodexJson({ ...options, command, timeoutMs: 80 })
+        },
+      })
+      expect(result).toEqual({ processed: 1, failed: 0 })
+      expect(tags.query([doc])[0]?.labels[0]?.name).toBe("奥特曼访谈")
+      expect(legacyFinished).toBe(false)
+    } finally {
+      writeFileSync(stop, "1")
+      try {
+        await blocked
+      } finally {
+        await legacy.close()
+        rmSync(dir, { recursive: true, force: true })
+      }
+    }
   })
 
   it.each(["细标签ID", "汇总文章key"])("未知%s时保留已付费输出和审阅用量", async (invalid) => {

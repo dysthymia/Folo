@@ -376,6 +376,12 @@ setInterval(() => {},1000);`)
   const pid = Number(await waitForFile(join(f.root, "pid")))
   await rejected
   assertStopped(pid)
+  const ledger = JSON.parse(
+    (await readFile(join(f.runtimeDir, "codex-usage.jsonl"), "utf8")).trim(),
+  )
+  // 计时器延后和等待结束分别落账，慢退出也有独立耗时。
+  assert.ok(Number.isInteger(ledger.timeoutCallbackDelayMs) && ledger.timeoutCallbackDelayMs >= 0)
+  assert.ok(Number.isInteger(ledger.timeoutShutdownMs) && ledger.timeoutShutdownMs >= 200)
   assert.deepEqual(
     (await readdir(f.runtimeDir)).filter((name) => name !== "codex-usage.jsonl"),
     [],

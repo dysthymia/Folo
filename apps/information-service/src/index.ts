@@ -32,6 +32,7 @@ import {
   scanRecentHiddenReads,
 } from "./hidden-read-rules"
 import { syncNewHiddenReads } from "./hidden-read-sync"
+import { isLegacyWorker, serveLegacyWorker, startLegacyWorker } from "./legacy-worker-lane"
 import { nativeReaderApi } from "./native-reader-api"
 import { diagnosticsApi } from "./processing-diagnostics"
 import { refreshSourceSnapshot } from "./processing-source-sync"
@@ -119,8 +120,32 @@ function workerLock() {
   return () => unlinkSync(path)
 }
 
+const runLegacyJob = async (signal: AbortSignal) => {
+  const job = store.nextJob()
+  if (job) {
+    await service.run(job, signal)
+    print({ jobId: job.id, status: job.status, error: job.error })
+  }
+}
+const runLegacyProcessing = async (signal: AbortSignal) => {
+  const processing = await runProcessingWorker(
+    { store, aiConfig, reader, runtimeDir: join(dataDir, "runtime") },
+    signal,
+  )
+  if (processing) {
+    // 单次命令按依赖顺序提交；常驻执行沿用已有的投影子进程。
+    if (command === "run-once" || !/\.(?:mjs|js)$/u.test(process.argv[1] ?? ""))
+      print({ roles: store.reading.rebuildRoleProjection() })
+    else store.reading.requestRoleProjectionRefresh()
+    print({ processing })
+  }
+}
+
 async function main() {
-  if (command === "sync") {
+  if (isLegacyWorker()) {
+    print({ legacyWorker: "ready" })
+    await serveLegacyWorker({ job: runLegacyJob, processing: runLegacyProcessing })
+  } else if (command === "sync") {
     const { sources } = await service.sync()
     print({ ownerId: store.ownerId, sources })
   } else if (command === "scan" || command === "process") {
@@ -253,6 +278,7 @@ async function main() {
           ],
         )
       : null
+    let legacy: ReturnType<typeof startLegacyWorker> | undefined
     try {
       if (server)
         await new Promise<void>((resolveListen, reject) => {
@@ -295,27 +321,12 @@ async function main() {
             store.recover()
             store.processingState.recover()
             activateHiddenReads()
+            // 先完成状态恢复，再给独立线程打开业务库。旧调度的同步读库不占模型事件循环。
+            if (!roles.once) legacy = startLegacyWorker(new URL(import.meta.url))
           },
-          runJob: async (signal) => {
-            const job = store.nextJob()
-            if (job) {
-              await service.run(job, signal)
-              print({ jobId: job.id, status: job.status, error: job.error })
-            }
-          },
-          runProcessing: async (signal) => {
-            const processing = await runProcessingWorker(
-              { store, aiConfig, reader, runtimeDir: join(dataDir, "runtime") },
-              signal,
-            )
-            if (processing) {
-              // 全量投影可能持续数分钟，独立进程处理，避免阻塞模型结果与超时回调。
-              if (roles.once || !/\.(?:mjs|js)$/u.test(process.argv[1] ?? ""))
-                print({ roles: store.reading.rebuildRoleProjection() })
-              else store.reading.requestRoleProjectionRefresh()
-              print({ processing })
-            }
-          },
+          runJob: (signal) => legacy?.run("job", signal) ?? runLegacyJob(signal),
+          runProcessing: (signal) =>
+            legacy?.run("processing", signal) ?? runLegacyProcessing(signal),
           // 三个后台通道独立推进，模型请求统一受同一runtime的五槽位限制。
           lanes: [
             // 独立拉取官方读态，用户在其他设备阅读以及暂停规则期间的变化都能跟上。
@@ -472,11 +483,15 @@ async function main() {
         })
       }
     } finally {
-      if (server?.listening)
-        await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
-      unlock()
-      process.removeListener("SIGTERM", stop)
-      process.removeListener("SIGINT", stop)
+      try {
+        await legacy?.close()
+        if (server?.listening)
+          await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+      } finally {
+        unlock()
+        process.removeListener("SIGTERM", stop)
+        process.removeListener("SIGINT", stop)
+      }
     }
   } else throw new Error("unknown_command")
 }

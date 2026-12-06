@@ -245,6 +245,7 @@ const execute = ({
   signal,
   environment,
   reportReconnect,
+  reportTimeout,
 }: {
   args: string[]
   command: string
@@ -254,6 +255,7 @@ const execute = ({
   signal?: AbortSignal
   environment?: NodeJS.ProcessEnv
   reportReconnect: () => void
+  reportTimeout: (timing: { timeoutCallbackDelayMs: number; timeoutShutdownMs: number }) => void
 }): Promise<{
   usage: CodexUsage | null
   toolCalls: number
@@ -285,9 +287,18 @@ const execute = ({
     let toolCalls = 0
     let closed = false
     let exitCode: number | null = null
+    let timeoutAt: number | undefined
+    const deadline = performance.now() + timeoutMs
 
     const finish = () => {
       if (!closed || killTimer) return
+      if (timeoutAt !== undefined) {
+        // 把到点后等回调的延迟与回调后等进程退出的延迟分开记录。
+        reportTimeout({
+          timeoutCallbackDelayMs: Math.max(0, Math.round(timeoutAt - deadline)),
+          timeoutShutdownMs: Math.max(0, Math.round(performance.now() - timeoutAt)),
+        })
+      }
       if (failure) rejectRun(new CodexRunError(failure.code, usage))
       else if (reconnecting && !turnCompleted) rejectRun(new CodexRunError("CONNECTION", usage))
       else if (exitCode !== 0 && !completionCleanup)
@@ -320,7 +331,11 @@ const execute = ({
       terminate()
     }
     const onAbort = () => stop("ABORTED")
-    const timeout = setTimeout(() => stop("TIMEOUT"), timeoutMs)
+    const timeout = setTimeout(() => {
+      if (failure) return
+      timeoutAt = performance.now()
+      stop("TIMEOUT")
+    }, timeoutMs)
 
     const parseLine = (line: string) => {
       if (failure || !line.trim()) return
@@ -516,6 +531,7 @@ const runCodexJsonUnlocked = async <T>(
   let completionCleanup = false
   let resultSource: "file" | "jsonl" | null = null
   let reconnectNotices = 0
+  let timeoutTiming: { timeoutCallbackDelayMs: number; timeoutShutdownMs: number } | undefined
   let bridge: Awaited<ReturnType<typeof startQianwenResponsesBridge>> | undefined
   try {
     await writeFile(schemaPath, JSON.stringify(schema), { mode: 0o600 })
@@ -607,6 +623,9 @@ const runCodexJsonUnlocked = async <T>(
       reportReconnect: () => {
         reconnectNotices++
       },
+      reportTimeout: (timing) => {
+        timeoutTiming = timing
+      },
     })
     completionCleanup = execution.completionCleanup
     recordedUsage = bridge ? bridge.getUsage() : execution.usage
@@ -669,6 +688,7 @@ const runCodexJsonUnlocked = async <T>(
             queueDurationMs: startedAt - queuedAt,
             executionDurationMs: Date.now() - startedAt,
             timeoutMs,
+            ...timeoutTiming,
             completionCleanup,
             resultSource,
             reconnectNotices,
