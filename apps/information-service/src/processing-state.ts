@@ -351,7 +351,7 @@ export class ProcessingStateStore {
   }
 
   // 状态页只读发布时固化的摘要；不再解析全部决定正文（本机约 300 MB）。
-  publishedStatusSummaries() {
+  publishedStatusSummaries(after = 0, limit = 256) {
     const rows = this.db
       .prepare(
         `SELECT inputs.seq,inputs.source_key,inputs.release_version,json_object('status',json_extract(status.body,'$.status'),'generatedAt',json_extract(status.body,'$.generatedAt'),'matchedRuleIds',json_extract(status.body,'$.matchedRuleIds'),'labels',json_extract(status.body,'$.labels'),'factCount',json_extract(status.body,'$.factCount'),'pendingPolicyFieldCount',json_extract(status.body,'$.pendingPolicyFieldCount'),'reason',json_extract(status.body,'$.reason'),'model',json_extract(status.body,'$.model'),'reused',json(CASE WHEN json_extract(status.body,'$.reused') THEN 'true' ELSE 'false' END),'publishedAt',json_extract(status.body,'$.publishedAt'),'title',json_extract(status.body,'$.title')) AS summary
@@ -360,10 +360,10 @@ export class ProcessingStateStore {
            AND status.input_seq=inputs.seq
            AND status.generation=inputs.generation
            AND status.release_version=inputs.release_version
-         WHERE inputs.current=1 AND inputs.status='succeeded'
-         ORDER BY inputs.seq`,
+         WHERE inputs.current=1 AND inputs.status='succeeded' AND inputs.seq>?
+         ORDER BY inputs.seq LIMIT ?`,
       )
-      .all() as Array<{
+      .all(after, limit) as Array<{
       seq: number
       source_key: string
       release_version: number

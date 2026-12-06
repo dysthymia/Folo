@@ -435,7 +435,7 @@ export class ProcessingScheduleStore {
     )
   }
 
-  snapshot(): ProcessingScheduleSnapshot {
+  snapshot({ resolveSources = true } = {}): ProcessingScheduleSnapshot {
     const ownerId = this.ownerId()
     const row = this.db
       .prepare("SELECT owner_id,revision,body FROM processing_schedule WHERE id=1")
@@ -444,7 +444,7 @@ export class ProcessingScheduleStore {
     if (String(row.owner_id) !== ownerId) throw new ProcessingScheduleError("owner_mismatch")
     const config = normalizeConfig(JSON.parse(String(row.body)))
     // 每次读取按当前规则与订阅解析，让后来新增的匹配来源自动进入下一轮。
-    if (config.scope.mode !== "fixed" && this.resolveRuleSources)
+    if (resolveSources && config.scope.mode !== "fixed" && this.resolveRuleSources)
       config.sourceKeys = this.resolveRuleSources(config.scope)
     return { revision: Number(row.revision), config }
   }

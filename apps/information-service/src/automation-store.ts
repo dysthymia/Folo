@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto"
 import type { DatabaseSync } from "node:sqlite"
+import { setTimeout } from "node:timers/promises"
 
 import type {
   AttentionSettings,
@@ -164,6 +165,25 @@ export class AutomationStore {
     } catch (error) {
       this.db.exec(nested ? "ROLLBACK TO automation_write; RELEASE automation_write" : "ROLLBACK")
       throw error
+    }
+  }
+
+  async waitForRuleWrite<T>(write: () => T) {
+    const waitMs = Number(this.db.prepare("PRAGMA busy_timeout").get()?.timeout ?? 0)
+    const deadline = performance.now() + waitMs
+    for (;;) {
+      this.db.exec("PRAGMA busy_timeout=0")
+      try {
+        return write()
+      } catch (error) {
+        const code = error instanceof Error && "errcode" in error ? error.errcode : undefined
+        if (typeof code !== "number" || (code & 255) !== 5 || performance.now() >= deadline)
+          throw error
+      } finally {
+        this.db.exec(`PRAGMA busy_timeout=${waitMs}`)
+      }
+      // 保持原来的等待预算，让其它 HTTP 请求和模型事件在写锁等待期间继续处理。
+      await setTimeout(Math.min(50, Math.max(0, deadline - performance.now())))
     }
   }
 
@@ -729,18 +749,30 @@ export class AutomationStore {
       .map((row) => this.inputFromRow(row))
   }
 
-  // 调试计数仅读取身份、状态和时间，不加载任何原文正文。
-  inputMetadata() {
+  // 覆盖范围外的计数只读索引，只有范围内的待处理项需要检查文章发布时间。
+  inputSourceCounts() {
     return this.db
       .prepare(
-        `SELECT seq,source_key,status,
-      json_extract(body,'$.publishedAt') AS published_at FROM processing_inputs WHERE current=1`,
+        `SELECT source_key,COUNT(*) AS count FROM processing_inputs INDEXED BY processing_input_queue
+         WHERE current=1 GROUP BY source_key`,
       )
       .all()
+      .map((row) => ({ sourceKey: String(row.source_key), count: Number(row.count) }))
+  }
+
+  pendingInputMetadata(sourceKeys: readonly string[]) {
+    if (!sourceKeys.length) return []
+    return this.db
+      .prepare(
+        `SELECT seq,source_key,json_extract(body,'$.publishedAt') AS published_at
+         FROM processing_inputs INDEXED BY processing_input_queue
+         WHERE current=1 AND status IN ('pending','running')
+           AND source_key IN (SELECT value FROM json_each(?))`,
+      )
+      .all(JSON.stringify(sourceKeys))
       .map((row) => ({
         seq: Number(row.seq),
         sourceKey: String(row.source_key),
-        status: String(row.status),
         body: { publishedAt: String(row.published_at) },
       }))
   }

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { setImmediate } from "node:timers/promises"
 
 import {
   attentionSettingsSchema,
@@ -14,12 +15,39 @@ import { processingApi } from "./processing-api"
 import { processingRuleInput } from "./processing-engine"
 import { nextProcessingRunAt } from "./processing-next-run"
 import { activateRuleSchedule, resolveAIRuleSourceKeys } from "./processing-rule-scope"
-import { legacyRuleUpgradePreview, prepareLegacyRuleUpgrade } from "./processing-rule-upgrade"
+import {
+  legacyRuleUpgradePreview,
+  prepareLegacyRuleUpgrade,
+  requiresLegacyRuleUpgrade,
+} from "./processing-rule-upgrade"
 import { sourceText } from "./service"
 import type { Store } from "./store"
 
 const revision = z.number().int().nonnegative()
 const configUpdate = z.object({ expectedRevision: revision, config: ruleSetSchema }).strict()
+
+type StatusSummary = ReturnType<Store["processingState"]["publishedStatusSummaries"]>[number]
+const statusScans = new WeakMap<Store, Promise<StatusSummary[]>>()
+
+function statusSummaries(store: Store) {
+  const active = statusScans.get(store)
+  if (active) return active
+  const scan = (async () => {
+    const rows: StatusSummary[] = []
+    const size = 256
+    let after = 0
+    for (;;) {
+      const batch = store.processingState.publishedStatusSummaries(after, size)
+      rows.push(...batch)
+      if (batch.length < size) return rows
+      after = batch.at(-1)!.input.seq
+      // 调试和状态面板共用在途读取，每小批归还线程给保存和普通网页请求。
+      await setImmediate()
+    }
+  })().finally(() => statusScans.delete(store))
+  statusScans.set(store, scan)
+  return scan
+}
 
 export function automationApi(store: Store, method: string, path: string, body: unknown) {
   const processing = processingApi(store, method, path, body)
@@ -60,119 +88,122 @@ export function automationApi(store: Store, method: string, path: string, body: 
     }
   }
   if (["/automation/status", "/automation/debug"].includes(path) && method === "GET") {
-    const effective = repository.effective().config
-    const scheduleConfig = store.schedule.snapshot().config
-    // 尚未迁移的旧固定计划仍按明确名单展示覆盖，不能把 ALL 草稿暗示为全订阅已启用。
-    const actualRange = (keys: string[]) =>
-      scheduleConfig && scheduleConfig.scope.mode !== "rules"
-        ? keys.filter((key) => scheduleConfig.sourceKeys.includes(key))
-        : keys
-    const sourceKeys = actualRange(resolveAIRuleSourceKeys(store, effective))
-    const covered = new Set(sourceKeys)
-    const inputs = repository.inputMetadata()
-    const published = store.processingState.publishedStatusSummaries()
-    const processed = new Set(published.map((item) => item.input.seq))
-    const schedule = store.schedule.readingStatus()
-    const now = Date.now()
-    const inScheduledRange = (input: { sourceKey: string; body: { publishedAt: string } }) =>
-      covered.has(input.sourceKey) &&
-      (!scheduleConfig ||
-        Date.parse(input.body.publishedAt) >= Date.parse(scheduleConfig.historySince)) &&
-      Date.parse(input.body.publishedAt) <= now
-    // 命中规则在发布时按当时的规则集固化，状态页不再逐条重放上下文。
-    const rules = (effective?.rules ?? []).map((rule) => {
-      const keys = actualRange(resolveAIRuleSourceKeys(store, { ...effective!, rules: [rule] }))
-      const matching = published.filter((item) => item.decision.matchedRuleIds.includes(rule.id))
+    return statusSummaries(store).then((published) => {
+      const effective = repository.effective().config
+      const scheduleConfig = store.schedule.snapshot().config
+      // 尚未迁移的旧固定计划仍按明确名单展示覆盖，不能把 ALL 草稿暗示为全订阅已启用。
+      const actualRange = (keys: string[]) =>
+        scheduleConfig && scheduleConfig.scope.mode !== "rules"
+          ? keys.filter((key) => scheduleConfig.sourceKeys.includes(key))
+          : keys
+      const sourceKeys = actualRange(resolveAIRuleSourceKeys(store, effective))
+      const covered = new Set(sourceKeys)
+      const processed = new Set(published.map((item) => item.input.seq))
+      const schedule = store.schedule.readingStatus()
+      const now = Date.now()
+      const inScheduledRange = (input: { sourceKey: string; body: { publishedAt: string } }) =>
+        covered.has(input.sourceKey) &&
+        (!scheduleConfig ||
+          Date.parse(input.body.publishedAt) >= Date.parse(scheduleConfig.historySince)) &&
+        Date.parse(input.body.publishedAt) <= now
+      // 命中规则在发布时按当时的规则集固化，状态页不再逐条重放上下文。
+      const rules = (effective?.rules ?? []).map((rule) => {
+        const keys = actualRange(resolveAIRuleSourceKeys(store, { ...effective!, rules: [rule] }))
+        const matching = published.filter((item) => item.decision.matchedRuleIds.includes(rule.id))
+        return {
+          ruleId: rule.id,
+          sourceKeys: keys,
+          unknownSourceKeys: keys.filter(
+            (key) =>
+              store.sourceSync.contextFor(key, {
+                id: "status",
+                sourceKey: key,
+                title: "",
+                url: null,
+                publishedAt: "1970-01-01T00:00:00Z",
+                read: null,
+                content: null,
+                description: null,
+              }).metadata.sourceSyncedAt === null,
+          ),
+          processed: matching.length,
+          lastProcessedAt:
+            matching
+              .map((item) => item.decision.generatedAt)
+              .sort()
+              .at(-1) ?? null,
+        }
+      })
+      const status = {
+        sourceInventory: {
+          available: store.sources().length,
+          covered: sourceKeys.length,
+          unknown: new Set(rules.flatMap((rule) => rule.unknownSourceKeys)).size,
+        },
+        counts: {
+          processed: published.filter((item) => covered.has(item.input.sourceKey)).length,
+          pending: repository
+            .pendingInputMetadata(sourceKeys)
+            .filter((input) => inScheduledRange(input) && !processed.has(input.seq)).length,
+          needsContext: published.filter(
+            (item) => inScheduledRange(item.input) && item.decision.status === "needs_context",
+          ).length,
+          uncovered: repository
+            .inputSourceCounts()
+            .reduce(
+              (total, { sourceKey, count }) => total + (covered.has(sourceKey) ? 0 : count),
+              0,
+            ),
+        },
+        nextRunAt: nextProcessingRunAt(schedule),
+        scheduleEnabled: schedule.enabled,
+        timeZone: schedule.timeZone,
+        nextScheduledStartLocal: schedule.nextScheduledStartLocal,
+        nextPollAt: schedule.nextPollAt,
+        rules,
+      }
+      if (path === "/automation/status") return status
+      const { run, ...queue } = store.schedule.debugRun()
+      // 调试结果只取生效配置和已发布决定；不触发抓取、模型调用或读态变更。
       return {
-        ruleId: rule.id,
-        sourceKeys: keys,
-        unknownSourceKeys: keys.filter(
-          (key) =>
-            store.sourceSync.contextFor(key, {
-              id: "status",
-              sourceKey: key,
-              title: "",
-              url: null,
-              publishedAt: "1970-01-01T00:00:00Z",
-              read: null,
-              content: null,
-              description: null,
-            }).metadata.sourceSyncedAt === null,
-        ),
-        processed: matching.length,
-        lastProcessedAt:
-          matching
-            .map((item) => item.decision.generatedAt)
-            .sort()
-            .at(-1) ?? null,
+        ownerId: store.ownerId,
+        observedAt: new Date().toISOString(),
+        status,
+        releaseVersion: repository.effective().releaseVersion,
+        rules: (effective?.rules ?? []).map(({ id, name, enabled, actions }) => ({
+          id,
+          name,
+          enabled,
+          actions: actions.map((action) => action.type),
+        })),
+        outcomes: {
+          total: published.length,
+          hidden: published.filter(({ decision }) => decision.status === "hide").length,
+          tagged: published.filter(({ decision }) => decision.labels.length > 0).length,
+          facts: published.reduce((sum, { decision }) => sum + decision.factCount, 0),
+          policyPending: published.filter(({ decision }) => decision.pendingPolicyFieldCount)
+            .length,
+        },
+        queue,
+        run,
+        report: run ? (store.processingState.reports(run.id)[0]?.report ?? null) : null,
+        recent: [...published]
+          .sort((a, b) => b.decision.generatedAt.localeCompare(a.decision.generatedAt))
+          .slice(0, 3)
+          .map(({ input, decision }) => ({
+            inputSeq: input.seq,
+            title: input.body.title,
+            status: decision.status,
+            reason: decision.reason,
+            labels: decision.labels,
+            model: decision.model,
+            reused: decision.reused,
+          })),
       }
     })
-    const status = {
-      sourceInventory: {
-        available: store.sources().length,
-        covered: sourceKeys.length,
-        unknown: new Set(rules.flatMap((rule) => rule.unknownSourceKeys)).size,
-      },
-      counts: {
-        processed: published.filter((item) => covered.has(item.input.sourceKey)).length,
-        pending: inputs.filter(
-          (input) =>
-            inScheduledRange(input) &&
-            !processed.has(input.seq) &&
-            ["pending", "running"].includes(input.status),
-        ).length,
-        needsContext: published.filter(
-          (item) => inScheduledRange(item.input) && item.decision.status === "needs_context",
-        ).length,
-        uncovered: inputs.filter((input) => !covered.has(input.sourceKey)).length,
-      },
-      nextRunAt: nextProcessingRunAt(schedule),
-      scheduleEnabled: schedule.enabled,
-      timeZone: schedule.timeZone,
-      nextScheduledStartLocal: schedule.nextScheduledStartLocal,
-      nextPollAt: schedule.nextPollAt,
-      rules,
-    }
-    if (path === "/automation/status") return status
-    const { run, ...queue } = store.schedule.debugRun()
-    // 调试结果只取生效配置和已发布决定；不触发抓取、模型调用或读态变更。
-    return {
-      ownerId: store.ownerId,
-      observedAt: new Date().toISOString(),
-      status,
-      releaseVersion: repository.effective().releaseVersion,
-      rules: (effective?.rules ?? []).map(({ id, name, enabled, actions }) => ({
-        id,
-        name,
-        enabled,
-        actions: actions.map((action) => action.type),
-      })),
-      outcomes: {
-        total: published.length,
-        hidden: published.filter(({ decision }) => decision.status === "hide").length,
-        tagged: published.filter(({ decision }) => decision.labels.length > 0).length,
-        facts: published.reduce((sum, { decision }) => sum + decision.factCount, 0),
-        policyPending: published.filter(({ decision }) => decision.pendingPolicyFieldCount).length,
-      },
-      queue,
-      run,
-      report: run ? (store.processingState.reports(run.id)[0]?.report ?? null) : null,
-      recent: [...published]
-        .sort((a, b) => b.decision.generatedAt.localeCompare(a.decision.generatedAt))
-        .slice(0, 3)
-        .map(({ input, decision }) => ({
-          inputSeq: input.seq,
-          title: input.body.title,
-          status: decision.status,
-          reason: decision.reason,
-          labels: decision.labels,
-          model: decision.model,
-          reused: decision.reused,
-        })),
-    }
   }
   if ((path === "/rules/activate-batch" || path === "/rules/reorder-active") && method === "POST") {
-    if (legacyRuleUpgradePreview(store).required)
+    if (requiresLegacyRuleUpgrade(store))
       throw new AutomationError("legacy_scope_migration_required")
     const input = (
       path === "/rules/activate-batch"
@@ -228,7 +259,7 @@ export function automationApi(store: Store, method: string, path: string, body: 
   const activationId = /^\/rules\/([^/]+)\/activate$/.exec(path)?.[1]
   if (activationId && (method === "PUT" || method === "DELETE")) {
     // 先显式继承旧范围，避免保存任意新规则时把旧 ALL 规则静默扩大到全部订阅。
-    if (legacyRuleUpgradePreview(store).required)
+    if (requiresLegacyRuleUpgrade(store))
       throw new AutomationError("legacy_scope_migration_required")
     const input = (
       method === "PUT"

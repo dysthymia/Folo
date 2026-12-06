@@ -1,7 +1,12 @@
 import { randomUUID } from "node:crypto"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { DatabaseSync } from "node:sqlite"
+import { setTimeout } from "node:timers/promises"
 
 import type { AutomationRule, Condition, RuleInput, RuleSet } from "@follow/information-core"
 import { compileInstructions } from "@follow/information-core"
+import { join } from "pathe"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { automationApi } from "./automation-api"
@@ -61,6 +66,35 @@ function effective(store: Store): RuleSet {
 }
 
 describe("统一规则的单条保存生效", () => {
+  it("另一连接占用写锁时允许继续读取，释放后原子提交同一份规则", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "folo-rule-lock-test-"))
+    const path = join(dir, "rules.sqlite")
+    const store = new Store(path)
+    const writer = new DatabaseSync(path)
+    try {
+      store.bindOwner("owner")
+      store.replaceSources([source])
+      writer.exec("BEGIN IMMEDIATE")
+      const requestId = randomUUID()
+      const saving = store.automation.waitForRuleWrite(() => activate(store, rule(), requestId, 0))
+      try {
+        await setTimeout(5)
+        expect(store.automation.draft().revision).toBe(0)
+        expect(store.automation.effective().config).toBeNull()
+      } finally {
+        writer.exec("COMMIT")
+      }
+      const result = await saving
+      expect(result).toMatchObject({ revision: 1 })
+      expect(activate(store, rule(), requestId, 0)).toMatchObject({ revision: 1 })
+      expect(store.automation.releases()).toHaveLength(1)
+    } finally {
+      writer.close()
+      store.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it("选源只读取一次订阅快照，新增来源在下一次请求立即参与匹配", () => {
     const store = fixture()
     activate(store, rule("active"))
@@ -74,7 +108,7 @@ describe("统一规则的单条保存生效", () => {
     expect(sources).toHaveBeenCalledTimes(2)
   })
 
-  it("运行概览只统计有效规则覆盖，未发布草稿不扩大范围", () => {
+  it("运行概览只统计有效规则覆盖，未发布草稿不扩大范围", async () => {
     const store = fixture()
     activate(store, rule("active"))
     const draft = store.automation.draft()
@@ -92,7 +126,7 @@ describe("统一规则的单条保存生效", () => {
       content: "正文",
       description: null,
     })
-    const status = automationApi(store, "GET", "/automation/status", undefined)
+    const status = await automationApi(store, "GET", "/automation/status", undefined)
     expect(status).toMatchObject({
       sourceInventory: { available: 1, covered: 1, unknown: 0 },
       counts: { processed: 0, pending: 1, needsContext: 0, uncovered: 0 },

@@ -233,7 +233,7 @@ export function createInformationServer(
                 ? Number(url.searchParams.get("revision"))
                 : undefined,
             }
-            return json(response, 200, automationApi(store, method, path, input))
+            return json(response, 200, await automationApi(store, method, path, input))
           }
           if (path === "/processing/content-stories" && method === "GET") {
             // 批量状态读取不排队、不触发模型；综述只由独立后台通道自动推进。
@@ -264,7 +264,7 @@ export function createInformationServer(
           }
           // 收藏的本地分页直接读缓存，不能借由原生同步处理器偷偷触发官方抓取。
           if (localRead && path === "/processing/generated-feed/items")
-            return json(response, 200, automationApi(store, method, path, body))
+            return json(response, 200, await automationApi(store, method, path, body))
           if (path === "/rules/trial" && method === "POST") {
             if (!ai?.trial) return json(response, 503, { error: "ai_not_configured" })
             const controller = new AbortController()
@@ -294,7 +294,17 @@ export function createInformationServer(
             response.removeListener("close", abort)
             ai?.signal?.removeEventListener("abort", abort)
           }
-          return json(response, 200, automationApi(store, method, path, body))
+          const writeRule =
+            ((method === "PUT" || method === "DELETE") &&
+              /^\/rules\/[^/]+\/activate$/.test(path)) ||
+            (method === "POST" &&
+              ["/rules/activate-batch", "/rules/reorder-active", "/rules/upgrade"].includes(path))
+          const result = writeRule
+            ? await store.automation.waitForRuleWrite(() =>
+                automationApi(store, method, path, body),
+              )
+            : await automationApi(store, method, path, body)
+          return json(response, 200, result)
         } catch (error) {
           if (error instanceof FoloReadError)
             return json(response, error.code === "unauthorized" ? 401 : 502, { error: error.code })

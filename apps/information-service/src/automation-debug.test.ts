@@ -39,7 +39,50 @@ function fixture() {
 
 // 调试查询必须保持只读，并且只能读取当前有效发布结果和指定一轮报告。
 describe("自动化规则调试快照", () => {
-  it("汇总标签、过滤、事实和待定策略，忽略私人草稿且不改变输入", () => {
+  it("调试和状态请求复用分批扫描，保存请求能在扫描途中提交", async () => {
+    const store = fixture()
+    const batch = Array.from({ length: 256 }, (_, index) => ({
+      input: {
+        seq: index + 1,
+        sourceKey: "feed/1",
+        releaseVersion: 1,
+        current: true,
+        body: { publishedAt: new Date().toISOString(), title: null },
+      },
+      decision: {
+        status: "keep" as const,
+        generatedAt: new Date().toISOString(),
+        matchedRuleIds: ["active"],
+        labels: [],
+        factCount: 0,
+        pendingPolicyFieldCount: 0,
+        reason: "",
+        model: "",
+        reused: false,
+      },
+    }))
+    const scan = vi.spyOn(store.processingState, "publishedStatusSummaries")
+    scan.mockReturnValueOnce(batch).mockReturnValueOnce([])
+    const first = automationApi(store, "GET", "/automation/debug", undefined)
+    const second = automationApi(store, "GET", "/automation/status", undefined)
+    expect(scan).toHaveBeenCalledExactlyOnceWith(0, 256)
+    const draft = store.automation.draft()
+    automationApi(store, "PUT", "/rules/active/activate", {
+      expectedRevision: draft.revision,
+      requestId: randomUUID(),
+      rule: { ...draft.config.rules[0], name: "扫描期间保存" },
+    })
+    expect(await first).toMatchObject({
+      releaseVersion: 2,
+      rules: [{ name: "扫描期间保存" }],
+      outcomes: { total: 256 },
+    })
+    expect(await second).toMatchObject({ counts: { processed: 256 } })
+    expect(scan).toHaveBeenCalledTimes(2)
+    expect(scan).toHaveBeenLastCalledWith(256, 256)
+  })
+
+  it("汇总标签、过滤、事实和待定策略，忽略私人草稿且不改变输入", async () => {
     const store = fixture()
     const draft = store.automation.draft()
     store.automation.saveDraft(
@@ -82,7 +125,7 @@ describe("自动化规则调试快照", () => {
     const before = store.automation.inputs()
     const originalInputs = vi.spyOn(store.automation, "inputs")
     const fullDecisions = vi.spyOn(store.processingState, "published")
-    const result = automationApi(store, "GET", "/automation/debug", undefined)
+    const result = await automationApi(store, "GET", "/automation/debug", undefined)
     expect(originalInputs).not.toHaveBeenCalled()
     expect(fullDecisions).not.toHaveBeenCalled()
     expect(result).toMatchObject({
@@ -101,13 +144,13 @@ describe("自动化规则调试快照", () => {
     expect(store.automation.inputs()).toEqual(before)
     // 正文换版后旧决定退出当前概览，调试信息不能继续冒充新内容的结果。
     store.saveEntry({ ...input.body, content: "更新后的正文" })
-    expect(automationApi(store, "GET", "/automation/debug", undefined)).toMatchObject({
+    expect(await automationApi(store, "GET", "/automation/debug", undefined)).toMatchObject({
       outcomes: { total: 0, tagged: 0, hidden: 0 },
       recent: [],
     })
   })
 
-  it("优先展示运行中批次，按 id 读取一轮报告，不加载全部历史运行与报告", () => {
+  it("优先展示运行中批次，按 id 读取一轮报告，不加载全部历史运行与报告", async () => {
     const store = fixture()
     const first = store.schedule.manual(randomUUID(), "2026-10-14T00:00:00Z")
     const running = store.schedule.claim("2026-10-14T00:00:01Z")!
@@ -116,7 +159,7 @@ describe("自动化规则调试快照", () => {
     store.processingState.report(running.id, { phase: "entries", entries: { completed: 2 } })
     const history = vi.spyOn(store.schedule, "triggers")
     const reports = vi.spyOn(store.processingState, "reports")
-    expect(automationApi(store, "GET", "/automation/debug", undefined)).toMatchObject({
+    expect(await automationApi(store, "GET", "/automation/debug", undefined)).toMatchObject({
       queue: { running: 1, pending: 1 },
       run: { id: running.id, status: "running" },
       report: { phase: "entries", entries: { completed: 2 } },

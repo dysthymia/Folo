@@ -45,6 +45,15 @@ function constrain(when: ConditionSet, inherited: Condition | null): ConditionSe
   }
 }
 
+export function requiresLegacyRuleUpgrade(store: Store) {
+  const schedule = store.schedule.snapshot({ resolveSources: false }).config
+  return (
+    !!schedule &&
+    schedule.scope.mode !== "rules" &&
+    (store.automation.effective().config?.rules.some(ruleUsesAI) ?? false)
+  )
+}
+
 export function legacyRuleUpgradePreview(store: Store): RuleUpgradePreview {
   const draft = store.automation.draft()
   const active = store.automation.effective().config

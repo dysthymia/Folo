@@ -115,7 +115,9 @@ export function matchesAIRule(config: RuleSet, context: RuleInput): boolean {
 }
 
 export function activateRuleSchedule(store: Store) {
-  const previous = store.schedule.snapshot()
+  // 已上线统一规则时，只核对配置；动态选源放在事务外的状态读取与后台执行。
+  const previous = store.schedule.snapshot({ resolveSources: false })
+  if (previous.config?.scope.mode === "rules" && previous.config.classification) return
   const active = store.automation.effective().config
   const hasAI =
     active?.rules.some(
@@ -126,8 +128,7 @@ export function activateRuleSchedule(store: Store) {
           rule.actions.some((action) => action.type === "group_entries")),
     ) ?? false
   // 旧计划只在用户首次保存统一规则时迁移；保留原来的时间、历史边界和暂停状态。
-  if (!previous.config && !hasAI) return previous
-  if (previous.config?.scope.mode === "rules" && previous.config.classification) return previous
+  if (!previous.config && !hasAI) return
   const now = new Date()
   now.setHours(0, 0, 0, 0)
   return store.schedule.save(
