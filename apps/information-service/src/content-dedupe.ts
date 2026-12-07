@@ -9,6 +9,7 @@ import { contentTagEligible, contentTagTerms, dedupeMetadataFields } from "./con
 import type { SourceEntry } from "./folo"
 import type { ProcessingDuplicateGroup } from "./processing-duplicates"
 import type { SemanticDuplicateEvaluation } from "./semantic-dedupe"
+import { sqliteWriteTransaction } from "./sqlite-write"
 
 const VERSION = 1
 const WINDOW = 48 * 60 * 60 * 1000
@@ -326,15 +327,15 @@ export class ContentDedupeStore {
         WHERE q.owner_id=? ORDER BY (t.read_state IS NOT 0),t.published_at,q.rowid LIMIT 24`,
       )
       .all(owner)
-    let planned = 0
+    if (!queue.length) return 0
     // 入库已做NFKC；索引键仅归一化分隔标点，仍按完整标题键精确查找。
     const titleRows = this.db.prepare(`SELECT * FROM content_tag_items
       WHERE owner_id=? AND length(json_extract(payload,'$.title'))>=8
         AND ${contentDedupeTitleKeySql()}=? AND read_state=?
         AND published_at>=? AND published_at<=? AND item_id<>?
       ORDER BY published_at DESC,source_key,item_id LIMIT 16`)
-    this.db.exec("SAVEPOINT content_dedupe_plan")
-    try {
+    return sqliteWriteTransaction(this.db, () => {
+      let planned = 0
       for (const queued of queue) {
         const tag = this.db
           .prepare(
@@ -452,12 +453,8 @@ export class ContentDedupeStore {
           )
           .run(owner, queued.source_key!, queued.item_id!, queued.generation!)
       }
-      this.db.exec("RELEASE content_dedupe_plan")
-    } catch (error) {
-      this.db.exec("ROLLBACK TO content_dedupe_plan; RELEASE content_dedupe_plan")
-      throw error
-    }
-    return planned
+      return planned
+    })
   }
 
   private current(item: ContentDedupeItem) {

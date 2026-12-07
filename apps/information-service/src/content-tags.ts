@@ -12,6 +12,7 @@ import type {
 import { ContentRoundupProfiles } from "./content-roundup-classification"
 import type { SourceEntry } from "./folo"
 import { sourceText } from "./service"
+import { sqliteWriteTransaction } from "./sqlite-write"
 
 export const CONTENT_TAG_VERSION = 1
 export const CONTENT_TAG_BATCH_SIZE = 8
@@ -51,7 +52,16 @@ export const contentTagEntrySchema = z
   })
   .strict()
 export type ContentTagEntry = z.infer<typeof contentTagEntrySchema>
-export const dedupeMetadataFields = ["author", "language", "collected", "feedId", "feedKind", "mediaLength", "attachmentsDuration", "updatedAt"] as const
+export const dedupeMetadataFields = [
+  "author",
+  "language",
+  "collected",
+  "feedId",
+  "feedKind",
+  "mediaLength",
+  "attachmentsDuration",
+  "updatedAt",
+] as const
 
 type IndexedTagEntry = ContentTagEntry &
   Pick<
@@ -293,9 +303,8 @@ export class ContentTagStore {
 
   prefetchUnread(entries: readonly SourceEntry[], now = Date.now(), maxItems = entries.length) {
     const owner = this.ownerId()
-    if (!owner) return { checked: 0, queued: 0 }
-    this.db.exec("SAVEPOINT content_tag_prefetch")
-    try {
+    if (!owner || !entries.length || maxItems <= 0) return { checked: 0, queued: 0 }
+    return sqliteWriteTransaction(this.db, () => {
       // 选取与写入使用同一数据库快照，前台并发入队也不能使后台再越过库存上限。
       const inputs: IndexedTagEntry[] = entries
         .slice(0, Math.min(maxItems, this.prefetchCapacity()))
@@ -320,12 +329,8 @@ export class ContentTagStore {
           updatedAt: entry.updatedAt,
         }))
       const queued = this.saveEntries(owner, inputs, now)
-      this.db.exec("RELEASE content_tag_prefetch")
       return { checked: inputs.length, queued }
-    } catch (error) {
-      this.db.exec("ROLLBACK TO content_tag_prefetch; RELEASE content_tag_prefetch")
-      throw error
-    }
+    })
   }
 
   enqueue(entries: readonly IndexedTagEntry[], now = Date.now()) {
@@ -336,9 +341,9 @@ export class ContentTagStore {
   }
 
   private saveEntries(owner: string, entries: readonly IndexedTagEntry[], now: number) {
-    this.db.exec("SAVEPOINT content_tag_enqueue")
-    let queued = 0
-    try {
+    if (!entries.length) return 0
+    return sqliteWriteTransaction(this.db, () => {
+      let queued = 0
       for (const incoming of entries) {
         const old = this.row(owner, incoming.sourceKey, incoming.id)
         const previous = old ? (JSON.parse(String(old.payload)) as IndexedTagEntry) : undefined
@@ -471,12 +476,8 @@ export class ContentTagStore {
           this.originalReads.requireCheck(owner, entry.sourceKey, entry.id)
         this.setMembers(owner, entry, JSON.parse(labels) as ContentTag[])
       }
-      this.db.exec("RELEASE content_tag_enqueue")
       return queued
-    } catch (error) {
-      this.db.exec("ROLLBACK TO content_tag_enqueue; RELEASE content_tag_enqueue")
-      throw error
-    }
+    })
   }
 
   candidates(jobs: readonly ContentTagJob[], now = Date.now()): ContentTagCandidate[] {
@@ -888,15 +889,11 @@ export class ContentTagStore {
       retryableBeforeStart?: boolean
     }[],
   ) {
-    this.db.exec("SAVEPOINT content_tag_wave")
-    try {
+    if (!results.length) return
+    sqliteWriteTransaction(this.db, () => {
       for (const { job, labels, roundup, retryableBeforeStart } of results)
         this.finish(job, labels, roundup, retryableBeforeStart)
-      this.db.exec("RELEASE content_tag_wave")
-    } catch (error) {
-      this.db.exec("ROLLBACK TO content_tag_wave; RELEASE content_tag_wave")
-      throw error
-    }
+    })
   }
 
   // 人工命名校正只修改指定正文版本的标签，不改共享旧标签的其他文章，也不重新调用模型。
