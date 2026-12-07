@@ -1,11 +1,18 @@
+import { xStatusId } from "@follow/information-core"
+
 import type { AIConfigStore } from "./ai-config"
 import type { runCodexJson } from "./codex"
 import type { ContentDedupeItem, ContentDedupePair } from "./content-dedupe"
 import {
-  contentDedupeEvidence as evidence,
+  comparableDedupePhotos,
+  contentDedupeEventEvidence as evidence,
   contentDedupeNeedsFullText,
+  contentDedupeReferencesComplete,
+  insufficientDedupeText,
 } from "./content-dedupe-evidence"
 import { ContentModelDeferred } from "./content-model-backoff"
+import { independentReadingFact } from "./content-reading-evidence"
+import { roundupSourceVersion } from "./content-roundup-evidence"
 import type { FoloReader, Source, SourceEntry } from "./folo"
 import { inspectMaterialContext, missingMaterialContext } from "./material-context"
 import type {
@@ -16,6 +23,7 @@ import type {
 import { evaluateSemanticDuplicateCandidates } from "./semantic-dedupe"
 import { sourceText } from "./service"
 import type { Store } from "./store"
+import { xDedupePhotoHash, xDedupePhotos } from "./x-dim-media"
 
 function candidate(pair: ContentDedupePair): SemanticDuplicateCandidate {
   const ordered = [...pair.items].sort(
@@ -33,33 +41,56 @@ function candidate(pair: ContentDedupePair): SemanticDuplicateCandidate {
   }
 }
 
-/** 已读只作参考：等价时保留已读；未读有新增信息时不能反向隐藏已读参考。 */
+// 另有新信息或模型选中的最佳原文是未读时，已读稿只作参考，不能反向隐藏最佳原文。
 export function contentDedupeReadingPolicy(
   pair: ContentDedupePair,
   result: SemanticDuplicateEvaluation,
 ): SemanticDuplicateEvaluation {
-  const read = pair.items.find((item) => item.entry.read === true)
-  const unread = pair.items.find((item) => item.entry.read === false)
-  if (!result.duplicate || !read || !unread) return result
-  if (result.verdict === "equivalent")
-    return evidence(unread).contentComplete
-      ? { ...result, keepEntryId: read.entry.id, hideEntryId: unread.entry.id }
-      : {
-          ...result,
-          duplicate: false,
-          keepEntryId: null,
-          hideEntryId: null,
-          reason: "未读文章的材料不完整，保留原文。",
-        }
-  if (result.hideEntryId === read.entry.id)
-    return {
-      ...result,
-      duplicate: false,
-      keepEntryId: null,
-      hideEntryId: null,
-      reason: "未读文章包含新增信息，保留原文；已读文章只作参考。",
-    }
-  return result
+  if (!result.duplicate) return result
+  const hide = pair.items.find((item) => item.entry.id === result.hideEntryId)
+  if (result.verdict === "equivalent" && hide?.entry.read === false) return result
+  return {
+    ...result,
+    duplicate: false,
+    keepEntryId: null,
+    hideEntryId: null,
+    reason: "存在新增信息或最佳原文仍未读，保留双方原文。",
+  }
+}
+
+function cachedOfficialMaterial(store: Store, item: ContentDedupeItem): SourceEntry | null {
+  const entry = item.entry
+  // 浏览器签名包含完整媒体数组，上游缓存没有相同签名；此时仍定点读取官方详情。
+  if (entry.materialVersion || (!entry.updatedAt && !entry.roundupMaterial?.version)) return null
+  const current = store.automation.current(entry.sourceKey, entry.id)
+  if (!current) return null
+  const body = current.body
+  const sameFullText =
+    !!entry.roundupMaterial?.version && roundupSourceVersion(body) === entry.roundupMaterial.version
+  if (entry.roundupMaterial && !sameFullText) return null
+  // 原文全文指纹一致可直接复用本地官方输入；媒体计数不明时仍要求独立的完整材料回执。
+  const verified = store.processingState.material(current) === "complete"
+  if (!verified && !(sameFullText && entry.mediaLength === 0 && body.mediaLength === 0)) return null
+  const normalize = (text: string | null | undefined) =>
+    (text ?? "").normalize("NFKC").replaceAll(/\s+/gu, " ").trim()
+  // 完整回执绑定当前 processing 正文指纹，还要核对标签侧的上游修订、身份与预览。
+  if (
+    (entry.updatedAt && body.updatedAt !== entry.updatedAt) ||
+    body.id !== entry.id ||
+    body.sourceKey !== entry.sourceKey ||
+    body.url !== entry.url ||
+    Date.parse(body.publishedAt) !== Date.parse(entry.publishedAt) ||
+    normalize(body.title).slice(0, 500) !== entry.title ||
+    normalize(body.description).slice(0, 1000) !== entry.description ||
+    (entry.mediaLength != null && entry.mediaLength !== body.mediaLength) ||
+    (entry.attachmentsDuration != null && entry.attachmentsDuration !== body.attachmentsDuration) ||
+    (entry.content &&
+      !normalize(sourceText(body.originalContent ?? body.content ?? "")).startsWith(entry.content))
+  )
+    return null
+  if (evidence({ ...item, material: body }).contentComplete) return body
+  // 已有当前版本的文字与引文可直接用于少量配图候选，无需再读同一份官方详情。
+  return sameFullText && xDedupePhotos(body) && contentDedupeReferencesComplete(body) ? body : null
 }
 
 export async function runContentDedupeWorker(options: {
@@ -77,6 +108,7 @@ export async function runContentDedupeWorker(options: {
   store.contentDedupe.plan()
   // 暂停模型期间仍更新本地候选索引，保留尚未提交的比较。
   if (options.canStart?.() === false) return null
+  // 事件种子由各原文独立产生，不同种子仍需按正常候选路径核对全文。
   const pairs = store.contentDedupe.claim()
   if (!pairs.length) return null
   const hydrated = new Map<number, ContentDedupeItem>()
@@ -98,6 +130,12 @@ export async function runContentDedupeWorker(options: {
             contentDedupeNeedsFullText(item.material))
         ) {
           try {
+            const official = cachedOfficialMaterial(store, item)
+            if (official) {
+              store.contentDedupe.saveMaterial(item, official)
+              hydrated.set(item.seq, item)
+              continue
+            }
             reader ??= await options.reader()
             const [kind, id] = item.entry.sourceKey.split("/")
             const source: Source = {
@@ -114,20 +152,31 @@ export async function runContentDedupeWorker(options: {
               { ...item.entry, content: null },
               { signal, includeLinkedMaterials: false },
             )
+            // 详情补齐引用核验标记后签名会变化；先保留未增补的官方版本以对应标签来源。
+            const expectedVersion = item.entry.roundupMaterial?.version
+            const originalVersion = expectedVersion && roundupSourceVersion(material)
             if (
               kind !== "inbox" &&
               (!sourceText(material.content ?? "") ||
                 contentDedupeNeedsFullText(material) ||
                 missingMaterialContext(material).includes("text"))
-            )
+            ) {
+              // 文本提取可能去掉引用、媒体和截断占位，核对 X 帖时保留原始 HTML 一并检查。
+              if (xStatusId(material.url)) material.originalContent ??= material.content
               material.content = await reader.readability(material.id)
+            }
             material = await reader.hydrateLinkedMaterials(material, signal)
             const inspection = inspectMaterialContext(material)
             if (Object.keys(inspection.verified).length)
               material.context = { ...material.context, ...inspection.verified }
             store.contentDedupe.saveMaterial(
               item,
-              contentDedupeNeedsFullText(material) ? null : material,
+              contentDedupeNeedsFullText(material) ||
+                (expectedVersion &&
+                  originalVersion !== expectedVersion &&
+                  roundupSourceVersion(material) !== expectedVersion)
+                ? null
+                : material,
             )
           } catch {
             store.contentDedupe.saveMaterial(item, null)
@@ -146,11 +195,74 @@ export async function runContentDedupeWorker(options: {
     const paidPairs: ContentDedupePair[] = []
     const sent = new Set<string>()
     let characters = 0
+    let remainingPhotos = 4
+    const failedPhotos = new Set<number>()
+    // 先严格匹配正文与作者，再动用每批四张、每张 1 MiB 的字节预算。已有摘要不占预算。
+    const verifyPhotos = async (pair: ContentDedupePair): Promise<boolean | "defer"> => {
+      const photos = comparableDedupePhotos(...pair.items)
+      if (!photos || pair.items.some(({ seq }) => failedPhotos.has(seq))) return false
+      const missing = pair.items.flatMap((item, index) =>
+        store.contentDedupe.photoHashes(item) ? [] : [{ item, urls: photos[index]! }],
+      )
+      const needed = missing.reduce((count, job) => count + job.urls.length, 0)
+      if (needed > remainingPhotos) return "defer"
+      for (const { item, urls } of missing) {
+        try {
+          const hashes: string[] = []
+          for (const url of urls) {
+            signal.throwIfAborted()
+            if (!store.contentDedupe.permitted(pair) || options.canStart?.() === false)
+              return "defer"
+            remainingPhotos--
+            hashes.push(await xDedupePhotoHash(url, signal))
+          }
+          store.contentDedupe.savePhotoHashes(item, hashes)
+        } catch {
+          signal.throwIfAborted()
+          failedPhotos.add(item.seq)
+          return false
+        }
+      }
+      return store.contentDedupe.sameVerifiedPhotos(...pair.items)
+    }
     for (const [index, comparison] of candidates.entries()) {
       const pair = permittedPairs[index]!
       const [left, right] = comparison.entries
+      const verifiedPhotos =
+        !left.contentComplete && !right.contentComplete && (await verifyPhotos(pair))
+      if (verifiedPhotos === "defer") {
+        store.contentDedupe.defer(pair)
+        continue
+      }
+      if (
+        !verifiedPhotos &&
+        [left, right].some(
+          (item) => item.contentComplete && insufficientDedupeText(item.content ?? ""),
+        )
+      ) {
+        store.contentDedupe.finish(pair, {
+          pairKey: pair.key,
+          duplicate: false,
+          confidence: 0,
+          status: "incomplete",
+          keepEntryId: null,
+          hideEntryId: null,
+          reason: "短文缺乏可核对的事件信息，保留双方原文。",
+        })
+        continue
+      }
       // 只有双方完整且正文逐字一致才走零模型调用路径；标题或URL相同不够。
-      if (left.contentComplete && right.contentComplete && left.content === right.content) {
+      if (
+        verifiedPhotos ||
+        (left.contentComplete &&
+          right.contentComplete &&
+          left.title.length >= 8 &&
+          left.title === right.title &&
+          sourceText(left.content ?? "").length >= 24 &&
+          left.content === right.content &&
+          left.publishedAt.slice(0, 10) === right.publishedAt.slice(0, 10) &&
+          !pair.items.some((item) => xStatusId(item.entry.url)))
+      ) {
         store.contentDedupe.finish(
           pair,
           contentDedupeReadingPolicy(pair, {
@@ -161,16 +273,14 @@ export async function runContentDedupeWorker(options: {
             verdict: "equivalent",
             keepEntryId: comparison.keepEntryId,
             hideEntryId: comparison.testEntryId,
-            reason: "候选文章的完整正文一致。",
+            reason: verifiedPhotos
+              ? "同一发布者的完整图文及引文一致，每张原图的完整文件摘要相同。"
+              : "候选文章的完整正文一致。",
           }),
         )
         continue
       }
-      if (
-        !(left.contentComplete || left.textContentComplete) ||
-        !(right.contentComplete || right.textContentComplete) ||
-        !(left.contentComplete || right.contentComplete)
-      ) {
+      if (!left.contentComplete || !right.contentComplete) {
         store.contentDedupe.finish(pair, {
           pairKey: pair.key,
           duplicate: false,
@@ -179,6 +289,28 @@ export async function runContentDedupeWorker(options: {
           keepEntryId: null,
           hideEntryId: null,
           reason: "完整材料不足，保留原文。",
+        })
+        continue
+      }
+      // 双方当前原文齐备，且已由同一事件的共享分析定位到不同数据，只能得出保留双方的结论。
+      const [one, two] = pair.items.map(
+        ({ material }) => material && store.contentTags.sharedReading(material),
+      )
+      if (
+        one &&
+        two &&
+        one.topic === two.topic &&
+        (independentReadingFact(one.reading, sourceText(right.content ?? "")) ||
+          independentReadingFact(two.reading, sourceText(left.content ?? "")))
+      ) {
+        store.contentDedupe.finish(pair, {
+          pairKey: pair.key,
+          duplicate: false,
+          confidence: 1,
+          status: "decided",
+          keepEntryId: null,
+          hideEntryId: null,
+          reason: "同一事件的已核实原文包含不同数据，保留两篇。",
         })
         continue
       }
@@ -209,6 +341,7 @@ export async function runContentDedupeWorker(options: {
       const evaluate = options.evaluate ?? evaluateSemanticDuplicateCandidates
       const evaluationOptions = {
         requireAllResults: true,
+        eventEquivalence: true,
         factIdentity: "entry-id" as const,
         concurrencyLimit: 5,
         aiConfig: config,

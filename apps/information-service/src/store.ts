@@ -1,4 +1,3 @@
-import { progressScope, progressTargets } from "./processing-progress"
 import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { chmodSync, mkdirSync } from "node:fs"
 import { DatabaseSync } from "node:sqlite"
@@ -25,6 +24,7 @@ import { normalizeEventMentions } from "./processing-event-mentions"
 import type { EventRecallMetadata } from "./processing-event-recall"
 import { ProcessingEventRegistry } from "./processing-event-registry"
 import { ProcessingFeedbackStore } from "./processing-feedback"
+import { progressScope, progressTargets } from "./processing-progress"
 import { ProcessingReadingStore } from "./processing-reading-store"
 import { resolveAIRuleSourceKeys } from "./processing-rule-scope"
 import { ProcessingScheduleStore } from "./processing-schedule"
@@ -174,7 +174,14 @@ export class Store {
         () => this.ownerId,
         () => this,
       )
-      this.contentTags = new ContentTagStore(this.db, () => this.ownerId, this.contentAutomation)
+      this.contentTags = new ContentTagStore(
+        this.db,
+        () => this.ownerId,
+        this.contentAutomation,
+        (key, id) => this.entry(key, id),
+        (owner, id, basis, entry, now) =>
+          this.contentRoundups.hasRecentConfirmedPeer(owner, id, basis, entry, now),
+      )
       // 去重拥有自己的关系与人工恢复记录，只定点查询来源名称。
       this.contentDedupe = new ContentDedupeStore(
         this.db,
@@ -204,6 +211,7 @@ export class Store {
         this.db,
         () => this.ownerId,
         this.contentAutomation,
+        this.contentDedupe,
       )
       // 同一账号的队列、原文版本与派生 Story 共用事务数据库。
       this.processingState = new ProcessingStateStore(this.db, this.automation)
@@ -463,6 +471,7 @@ export class Store {
         .prepare("INSERT OR REPLACE INTO entries VALUES (?, ?, ?)")
         .run(entry.sourceKey, entry.id, JSON.stringify(entry))
       this.automation.capture(entry)
+      this.contentTags.observeRoundupOriginal(entry)
       this.db.exec("RELEASE save_entry")
     } catch (error) {
       this.db.exec("ROLLBACK TO save_entry; RELEASE save_entry")

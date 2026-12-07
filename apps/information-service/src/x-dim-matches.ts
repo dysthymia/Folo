@@ -7,10 +7,12 @@ import {
 } from "@follow/information-core"
 
 import type { AIConfigStore } from "./ai-config"
+import type { ReadingEvidence } from "./content-reading-evidence"
 import type { SourceEntry } from "./folo"
 import { missingMaterialContext } from "./material-context"
 import type { ProcessingDecision } from "./processing-decision"
 import { protectWholeContentAssessments } from "./processing-semantic-prompt"
+import { sourceText } from "./service"
 import {
   canReviewXDimMedia,
   hasUnreviewedXDimMedia,
@@ -28,6 +30,22 @@ const mediaTags = [
 type MediaTag = (typeof mediaTags)[number]
 const maxShortOpinionLength = 160
 const shortOpinionConfidence = 0.95
+
+// 简短讣告、数据发布或版本公告本身也能传递事实；只有可逐字指出的限定信息才能保护原帖。
+function hasShortFactualUpdate(entry: SourceEntry) {
+  const text = sourceText(entry.originalContent ?? entry.content ?? "")
+    .normalize("NFKC")
+    .trim()
+  if (!text || text.length > 300) return false
+  return (
+    /\p{L}{2,}[^。!?！？\n]{0,45}(?:享年\s*\d{1,3}\s*[岁歲]|\b(?:died|passed away)\s+(?:at(?: the age of)?|aged)\s+\d{1,3}\b)/iu.test(
+      text,
+    ) ||
+    /\p{L}{2,}[^。!?！？\n]{0,30}(?:宣布|公布|发布|發佈|released|announced)[^。!?！？\n]{0,40}(?:\bv\d+\.\d+(?:\.\d+)?\b|(?:上调|下调|上調|下調|raised|cut)\s*\d+(?:\.\d+)?\s*(?:个基点|個基點|basis points|bps)(?![a-z]))/iu.test(
+      text,
+    )
+  )
+}
 
 export function isXDimRule(rule: AutomationRule) {
   return (
@@ -124,12 +142,22 @@ export async function attachXDimMatches(input: {
   purpose?: "entry" | "preview"
   review?: typeof reviewXDimMedia
   reviewOpinion?: typeof reviewXShortOpinion
+  sharedReading?: (entry: SourceEntry) => { reading: ReadingEvidence } | null
 }): Promise<ProcessingDecision> {
   const { entry, decision } = input
   // 旧缓存只能复用基础分析；展示结论总是按当前条目材料和授权版本重新生成。
   const base = decision.xDimMatches ? { ...decision, xDimMatches: undefined } : decision
   const rules = input.config.rules.filter(isXDimRule)
   if (!rules.length || !xStatusId(entry.url)) return base
+  const shared = input.sharedReading?.(entry)?.reading
+  // 可核对的新事实或分析无需再复核为“空洞观点”；独立广告分支仍按用户规则匹配。
+  const protectsFact =
+    hasShortFactualUpdate(entry) ||
+    Boolean(
+      shared?.quotes.length &&
+      (shared.kind === "analysis" || shared.kind === "development" || shared.kind === "correction"),
+    )
+  const usableTag = (tag: MediaTag) => !protectsFact || tag === "signal:pure_promotion"
   const matches: NonNullable<ProcessingDecision["xDimMatches"]> = []
   const needsMedia = hasUnreviewedXDimMedia(entry)
   // 历史图片已读标记没有可用于本规则的视觉结论，不能仅凭文本推断图中也只有噪声。
@@ -137,9 +165,21 @@ export async function attachXDimMatches(input: {
   const candidates = []
   const shortOpinions: AutomationRule[] = []
   for (const rule of rules) {
-    const context = ruleInputFor(rule.id, decision.context)
+    const rawContext = ruleInputFor(rule.id, decision.context)
+    const context = protectsFact
+      ? {
+          ...rawContext,
+          entry_tag: rawContext.entry_tag?.filter(
+            (tag) => !mediaTags.some((id) => id === tag.tagId && !usableTag(id)),
+          ),
+        }
+      : rawContext
     if (needsMedia) {
-      if (mediaTags.some((tag) => branchMatchesWithTag(rule, context, decision, tag, 1)))
+      if (
+        mediaTags.some(
+          (tag) => usableTag(tag) && branchMatchesWithTag(rule, context, decision, tag, 1),
+        )
+      )
         candidates.push({ rule, context })
       continue
     }
@@ -190,7 +230,7 @@ export async function attachXDimMatches(input: {
   if (candidates.length && canReviewXDimMedia(entry)) {
     const verdict = await (input.review ?? reviewXDimMedia)(input).catch(() => null)
     input.signal.throwIfAborted()
-    if (verdict) {
+    if (verdict && usableTag(verdict.tagId)) {
       for (const { rule, context } of candidates) {
         if (branchMatchesWithTag(rule, context, decision, verdict.tagId, verdict.confidence))
           matches.push({ ruleId: rule.id, ruleVersion: rule.version, reason: verdict.reason })

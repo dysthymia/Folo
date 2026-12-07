@@ -14,6 +14,8 @@ import type { ContentTagEntry } from "./content-tags"
 import { ContentTagStore } from "./content-tags"
 
 const now = Date.parse("2026-11-17T06:00:00Z")
+// 两个来源都包含可核对的同一事实，才能独立验证规则暂停和恢复时的授权。
+const equivalentArticle = "北望大学校务会以八票通过新校长任命，并公布九月一日履职。"
 const connections: DatabaseSync[] = []
 afterEach(() => {
   vi.useRealTimers()
@@ -119,8 +121,7 @@ describe("内容引擎规则门禁", () => {
     const pairs = dedupe.claim(now)
     expect(pairs).toHaveLength(1)
     const pair = pairs[0]!
-    for (const item of pair.items)
-      item.material = { ...item.entry, content: "完全相同的完整正文。" }
+    for (const item of pair.items) item.material = { ...item.entry, content: equivalentArticle }
     const finish = (hide: string) =>
       dedupe.finish(pair, {
         pairKey: pair.key,
@@ -146,8 +147,7 @@ describe("内容引擎规则门禁", () => {
     add("b")
     dedupe.plan(now)
     const pair = dedupe.claim(now)[0]!
-    for (const item of pair.items)
-      item.material = { ...item.entry, content: "完全相同的完整正文。" }
+    for (const item of pair.items) item.material = { ...item.entry, content: equivalentArticle }
     state.groups = [["a", "outside"]]
     dedupe.finish(pair, {
       pairKey: pair.key,
@@ -176,8 +176,7 @@ describe("内容引擎规则门禁", () => {
     add("b")
     dedupe.plan(now)
     const pair = dedupe.claim(now)[0]!
-    for (const item of pair.items)
-      item.material = { ...item.entry, content: "完全相同的完整正文。" }
+    for (const item of pair.items) item.material = { ...item.entry, content: equivalentArticle }
     dedupe.finish(pair, {
       pairKey: pair.key,
       status: "decided",

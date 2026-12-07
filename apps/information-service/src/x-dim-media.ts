@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process"
+import { createHash } from "node:crypto"
 import { access, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { promisify } from "node:util"
@@ -203,8 +204,13 @@ async function supportsLocalImageInput(model: string) {
   )
 }
 
-async function download(asset: Asset, inputPath: string, signal: AbortSignal) {
-  const maxBytes = asset.kind === "video" ? MAX_VIDEO_BYTES : MAX_PHOTO_BYTES
+// 原图字节与旧媒体复核共用同一受限下载，不接受重定向、凭据或未支持的 MIME。
+async function downloadBytes(
+  asset: Asset,
+  signal: AbortSignal,
+  maxBytes: number,
+  requireLength = false,
+) {
   const response = await fetch(asset.url, {
     redirect: "error",
     credentials: "omit",
@@ -215,6 +221,7 @@ async function download(asset: Asset, inputPath: string, signal: AbortSignal) {
   if (
     response.status !== 200 ||
     !response.body ||
+    (requireLength && !/^[1-9]\d*$/u.test(response.headers.get("content-length") ?? "")) ||
     !Number.isFinite(Number(response.headers.get("content-length"))) ||
     Number(response.headers.get("content-length")) > maxBytes ||
     (asset.kind === "video" ? mime !== "video/mp4" : !Object.hasOwn(PHOTO_FORMATS, mime))
@@ -236,9 +243,94 @@ async function download(asset: Asset, inputPath: string, signal: AbortSignal) {
   } finally {
     await reader.cancel()
   }
-  if (!bytes) throw new Error("empty_x_media")
-  await writeFile(inputPath, Buffer.concat(chunks, bytes), { mode: 0o600, signal })
-  return mime as keyof typeof PHOTO_FORMATS | "video/mp4"
+  if (!bytes || (requireLength && bytes !== Number(response.headers.get("content-length"))))
+    throw new Error("incomplete_x_media")
+  return {
+    data: Buffer.concat(chunks, bytes),
+    mime: mime as keyof typeof PHOTO_FORMATS | "video/mp4",
+  }
+}
+
+async function download(asset: Asset, inputPath: string, signal: AbortSignal) {
+  const result = await downloadBytes(
+    asset,
+    signal,
+    asset.kind === "video" ? MAX_VIDEO_BYTES : MAX_PHOTO_BYTES,
+  )
+  await writeFile(inputPath, result.data, { mode: 0o600, signal })
+  return result.mime
+}
+
+// 文本等价的少量候选才调用：保留图片位置、文字、引文和其余属性，仅移除已识别的 CDN 图址。
+export function xDedupePhotos(entry: SourceEntry) {
+  if (
+    (entry.originalContent && entry.originalContent !== entry.content) ||
+    entry.linkedMaterials?.length
+  )
+    return null
+  const media = discover(entry)
+  if (!media || media.assets.length > 2 || media.assets.some((asset) => asset.kind !== "image"))
+    return null
+  const images = [...media.document.querySelectorAll("img")]
+  // 忽略重复或多版本图片的结构会丢失顺序或配图语义，此类原文保留待判。
+  if (
+    images.length !== media.assets.length ||
+    images.some((img) => img.hasAttribute("srcset")) ||
+    /url\s*\(/iu.test(entry.content ?? "")
+  )
+    return null
+  for (const img of images) img.removeAttribute("src")
+  return { urls: media.assets.map(({ url }) => url), html: media.document.body.innerHTML }
+}
+
+export async function xDedupePhotoHash(url: string, signal: AbortSignal) {
+  if (photoUrl(url) !== url) throw new Error("invalid_x_photo")
+  const { data, mime } = await downloadBytes({ kind: "image", url }, signal, 1024 * 1024, true)
+  if (mime === "video/mp4") throw new Error("invalid_x_photo")
+  // 从内存读完整图片，限制解码器、像素、线程、协议和时间。无有效画帧的响应不产生证明。
+  const task = exec(
+    "ffmpeg",
+    [
+      "-v",
+      "error",
+      "-xerror",
+      "-err_detect",
+      "explode",
+      "-threads",
+      "1",
+      "-max_pixels",
+      "16777216",
+      "-protocol_whitelist",
+      "pipe",
+      "-f",
+      PHOTO_FORMATS[mime],
+      "-i",
+      "pipe:0",
+      "-map",
+      "0:v:0",
+      "-threads",
+      "1",
+      "-f",
+      "null",
+      "-",
+      "-progress",
+      "pipe:1",
+    ],
+    {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]),
+      killSignal: "SIGKILL",
+      maxBuffer: 64 * 1024,
+      env: { PATH: process.env.PATH, LANG: process.env.LANG, OMP_NUM_THREADS: "1" },
+    },
+  )
+  task.child.stdin?.on("error", () => {
+    /* 子进程失败由同一 promise 返回。 */
+  })
+  task.child.stdin?.end(data)
+  const { stdout } = await task
+  if (!/^frame=[1-9]\d*$/mu.test(stdout) || !/^progress=end$/mu.test(stdout))
+    throw new Error("invalid_x_photo")
+  return createHash("sha256").update(data).digest("hex")
 }
 
 async function localCommand(

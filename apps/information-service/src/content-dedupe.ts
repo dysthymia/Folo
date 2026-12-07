@@ -3,7 +3,13 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite"
 
 import { AutomationError } from "./automation-store"
 import type { ContentAutomationPolicy, ReadingGroupRules } from "./content-automation-policy"
-import { contentDedupeCoverage } from "./content-dedupe-evidence"
+import {
+  comparableDedupePhotos,
+  contentDedupeCoverage,
+  insufficientDedupeText,
+} from "./content-dedupe-evidence"
+import type { RoundupMaterial } from "./content-roundup-evidence"
+import { roundupSourceVersion } from "./content-roundup-evidence"
 import type { ContentTag, ContentTagEntry } from "./content-tags"
 import { contentTagEligible, contentTagTerms, dedupeMetadataFields } from "./content-tags"
 import type { SourceEntry } from "./folo"
@@ -11,6 +17,19 @@ import type { ProcessingDuplicateGroup } from "./processing-duplicates"
 import type { SemanticDuplicateEvaluation } from "./semantic-dedupe"
 
 const VERSION = 1
+export const CONTENT_DEDUPE_POLICY = "event-equivalent-v1"
+// 浏览器签名和官方列表修订均会使已有详细材料失效，读态不进入正文版本。
+const materialFields = [
+  "materialVersion",
+  "url",
+  "updatedAt",
+  "mediaLength",
+  "attachmentsDuration",
+] as const
+const sameMaterial = (left: string, right: string) =>
+  [...materialFields, "roundupMaterial.version"]
+    .map((field) => `json_extract(${left},'$.${field}') IS json_extract(${right},'$.${field}')`)
+    .join(" AND ")
 const WINDOW = 48 * 60 * 60 * 1000
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex")
 // 只忽略空白及新闻标题的分隔标点，保留小数点、百分号、负号、型号和金额。
@@ -25,7 +44,10 @@ export type ContentDedupeItem = {
   seq: number
   owner: string
   version: string
-  entry: ContentTagEntry
+  entry: ContentTagEntry &
+    Pick<SourceEntry, "updatedAt" | "mediaLength" | "attachmentsDuration"> & {
+      roundupMaterial?: RoundupMaterial
+    }
   material: SourceEntry | null
   materialStatus: string
 }
@@ -93,6 +115,23 @@ export class ContentDedupeStore {
       );
       CREATE TABLE IF NOT EXISTS content_dedupe_meta (key TEXT PRIMARY KEY);
     `)
+    // 旧结果没有可验证的等价证据，保留历史记录且不重新入队。
+    const columns = new Set(
+      db
+        .prepare("PRAGMA table_info(content_dedupe_pairs)")
+        .all()
+        .map((row) => row.name),
+    )
+    if (!columns.has("comparison_policy"))
+      db.exec("ALTER TABLE content_dedupe_pairs ADD COLUMN comparison_policy TEXT")
+    if (!columns.has("roundup_protected"))
+      db.exec(
+        "ALTER TABLE content_dedupe_pairs ADD COLUMN roundup_protected INTEGER NOT NULL DEFAULT 0",
+      )
+    // 仅缓存实际下载和解码成功的图片摘要，原图不落盘。同一序号材料换代后不复用旧证明。
+    db.exec(`CREATE TABLE IF NOT EXISTS content_dedupe_photo_hashes(
+      seq INTEGER PRIMARY KEY, owner_id TEXT NOT NULL, version TEXT NOT NULL, material_version TEXT NOT NULL, hashes TEXT NOT NULL
+    )`)
     this.installRoleRevision()
     // 只在首次安装接入已打好的标签；以后由变更事件推进，不在每轮扫描文章库。
     if (!db.prepare("SELECT 1 FROM content_dedupe_meta WHERE key='seed-v1'").get()) {
@@ -160,36 +199,46 @@ export class ContentDedupeStore {
 
   private installEligibilityQueue() {
     const changed = (old: string, next: string, fields: readonly string[]) =>
-      fields.map((field) => `json_extract(${old},'$.${field}') IS NOT json_extract(${next},'$.${field}')`).join(" OR ")
+      fields
+        .map(
+          (field) => `json_extract(${old},'$.${field}') IS NOT json_extract(${next},'$.${field}')`,
+        )
+        .join(" OR ")
     const upsert = `ON CONFLICT(owner_id,source_key,item_id) DO UPDATE SET generation=generation+1`
-    if (!this.db.prepare("SELECT 1 FROM content_dedupe_meta WHERE key='eligibility-tag-v1'").get()) {
+    if (
+      !this.db.prepare("SELECT 1 FROM content_dedupe_meta WHERE key='eligibility-tag-v2'").get()
+    ) {
       this.db.exec(`
         DROP TRIGGER IF EXISTS content_dedupe_tag_update;
         CREATE TRIGGER content_dedupe_tag_update AFTER UPDATE ON content_tag_items
         WHEN (NEW.status='ready' AND OLD.status<>NEW.status) OR OLD.fingerprint<>NEW.fingerprint
           OR OLD.labels<>NEW.labels OR OLD.read_state IS NOT NEW.read_state OR OLD.published_at<>NEW.published_at
-          OR ${changed("OLD.payload","NEW.payload",["materialVersion","content",...dedupeMetadataFields])}
+          OR ${changed("OLD.payload", "NEW.payload", ["materialVersion", "roundupMaterial.version", "url", "content", ...dedupeMetadataFields])}
         BEGIN INSERT INTO content_dedupe_queue VALUES(NEW.owner_id,NEW.source_key,NEW.item_id,1)
           ${upsert}; END;
-        INSERT INTO content_dedupe_meta VALUES('eligibility-tag-v1');
+        INSERT INTO content_dedupe_meta VALUES('eligibility-tag-v2');
       `)
     }
-    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='entries'").get()) return
-    if (this.db.prepare("SELECT 1 FROM content_dedupe_meta WHERE key='eligibility-entries-v1'").get()) return
-    const fields = [...dedupeMetadataFields,"content","originalContent"]
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='entries'").get())
+      return
+    if (
+      this.db.prepare("SELECT 1 FROM content_dedupe_meta WHERE key='eligibility-entries-v1'").get()
+    )
+      return
+    const fields = [...dedupeMetadataFields, "content", "originalContent"]
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS content_dedupe_tag_entry_key ON content_tag_items(source_key,item_id);
       CREATE TRIGGER content_dedupe_entry_insert BEFORE INSERT ON entries
       WHEN EXISTS (SELECT 1 FROM content_tag_items t WHERE t.source_key=NEW.source_key AND t.item_id=NEW.id)
         AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.source_key=NEW.source_key AND e.id=NEW.id
-        AND NOT (${changed("e.body","NEW.body",fields)}))
+        AND NOT (${changed("e.body", "NEW.body", fields)}))
       BEGIN INSERT INTO content_dedupe_queue
         SELECT owner_id,source_key,item_id,1 FROM content_tag_items
         WHERE source_key=NEW.source_key AND item_id=NEW.id
         ${upsert}; END;
       CREATE TRIGGER content_dedupe_entry_update AFTER UPDATE ON entries
       WHEN EXISTS (SELECT 1 FROM content_tag_items t WHERE t.source_key=NEW.source_key AND t.item_id=NEW.id)
-        AND (${changed("OLD.body","NEW.body",fields)})
+        AND (${changed("OLD.body", "NEW.body", fields)})
       BEGIN INSERT INTO content_dedupe_queue
         SELECT owner_id,source_key,item_id,1 FROM content_tag_items
         WHERE source_key=NEW.source_key AND item_id=NEW.id
@@ -270,22 +319,29 @@ export class ContentDedupeStore {
   }
 
   private sync(row: Row) {
-    const materialVersion =
-      (JSON.parse(String(row.payload)) as ContentTagEntry).materialVersion ?? null
     const previous = this.db
       .prepare(
-        `SELECT version,tag_fingerprint,
-      json_extract(payload,'$.materialVersion') AS material_version FROM content_dedupe_items
-      WHERE owner_id=? AND source_key=? AND item_id=?`,
+        `SELECT version,tag_fingerprint,payload FROM content_dedupe_items
+        WHERE owner_id=? AND source_key=? AND item_id=?`,
       )
       .get(row.owner_id!, row.source_key!, row.item_id!)
-    // 标签补全或同义标签调整不改变正文证据，沿用旧版本以免再次抓取、再次付费。
+    const entry = JSON.parse(String(row.payload)) as ContentDedupeItem["entry"]
+    const prior = previous && (JSON.parse(String(previous.payload)) as ContentDedupeItem["entry"])
+    // 只有与正文相关的修订失效；读态/补标签的变动继续复用已付费结果。
     const version =
       previous &&
       previous.tag_fingerprint === row.fingerprint &&
-      previous.material_version === materialVersion
+      prior &&
+      entry.roundupMaterial?.version === prior.roundupMaterial?.version &&
+      materialFields.every((field) => (entry[field] ?? null) === (prior[field] ?? null))
         ? String(previous.version)
-        : digest([VERSION, row.fingerprint, row.labels, materialVersion])
+        : digest([
+            VERSION,
+            row.fingerprint,
+            row.labels,
+            ...materialFields.map((field) => entry[field] ?? null),
+            entry.roundupMaterial?.version ?? null,
+          ])
     this.db
       .prepare(
         `INSERT INTO content_dedupe_items
@@ -326,6 +382,7 @@ export class ContentDedupeStore {
         WHERE q.owner_id=? ORDER BY (t.read_state IS NOT 0),t.published_at,q.rowid LIMIT 24`,
       )
       .all(owner)
+    if (!queue.length) return 0
     let planned = 0
     // 入库已做NFKC；索引键仅归一化分隔标点，仍按完整标题键精确查找。
     const titleRows = this.db.prepare(`SELECT * FROM content_tag_items
@@ -333,6 +390,15 @@ export class ContentDedupeStore {
         AND ${contentDedupeTitleKeySql()}=? AND read_state=?
         AND published_at>=? AND published_at<=? AND item_id<>?
       ORDER BY published_at DESC,source_key,item_id LIMIT 16`)
+    // 只复用当前指纹已核实的同一事件；宽泛主题、旧档案和待判档案不会提供这条候选。
+    const eventRows = this.db.prepare(`SELECT i.* FROM content_tag_roundup_profiles origin
+      CROSS JOIN content_tag_roundup_profiles p INDEXED BY content_tag_roundup_topic ON p.owner_id=origin.owner_id AND p.topic_id=origin.topic_id
+      CROSS JOIN content_tag_items i INDEXED BY content_tag_exact ON i.owner_id=p.owner_id AND i.identity_key=p.identity_key AND i.fingerprint=p.fingerprint
+      WHERE origin.owner_id=? AND origin.identity_key=? AND origin.fingerprint=? AND origin.event_state='event'
+        AND origin.event_material_version=? AND p.event_material_version=json_extract(i.payload,'$.roundupMaterial.version')
+        AND p.event_state='event' AND i.status='ready' AND i.item_id<>? AND i.read_state=?
+        AND i.published_at>=? AND i.published_at<=?
+      ORDER BY i.published_at DESC,i.source_key,i.item_id LIMIT 16`)
     this.db.exec("SAVEPOINT content_dedupe_plan")
     try {
       for (const queued of queue) {
@@ -341,13 +407,36 @@ export class ContentDedupeStore {
             "SELECT * FROM content_tag_items WHERE owner_id=? AND source_key=? AND item_id=?",
           )
           .get(owner, queued.source_key!, queued.item_id!)
-        const entry = tag ? (JSON.parse(String(tag.payload)) as ContentTagEntry) : null
+        const entry = tag ? (JSON.parse(String(tag.payload)) as ContentDedupeItem["entry"]) : null
         if (tag && entry && contentTagEligible(entry, now)) {
           // 已有综述依赖ready材料库存；未完成标签且没有候选时不额外创建材料行。
           let target = tag.status === "ready" ? this.sync(tag) : null
           const labels =
             tag.status === "ready" ? (JSON.parse(String(tag.labels)) as ContentTag[]) : []
-          const found = new Map<string, { row: Row; shared: number; exactTitle: boolean }>()
+          type Hit = { row: Row; shared: number; exactTitle: boolean; sameEvent?: boolean }
+          const found = new Map<string, Hit>()
+          const eventVersion = entry.roundupMaterial?.version
+          if (tag.status === "ready" && eventVersion) {
+            for (const readState of [0, ...(entry.read === false ? [1] : [])]) {
+              for (const row of eventRows.all(
+                owner,
+                tag.identity_key!,
+                tag.fingerprint!,
+                eventVersion,
+                entry.id,
+                readState,
+                readState === 0 ? "0000-01-01T00:00:00.000Z" : new Date(now - WINDOW).toISOString(),
+                new Date(now).toISOString(),
+              )) {
+                found.set(JSON.stringify([row.source_key, row.item_id]), {
+                  row,
+                  shared: 0,
+                  exactTitle: false,
+                  sameEvent: true,
+                })
+              }
+            }
+          }
           if (entry.title.length >= 8) {
             for (const readState of [0, ...(entry.read === false ? [1] : [])]) {
               for (const row of titleRows.all(
@@ -358,7 +447,9 @@ export class ContentDedupeStore {
                 new Date(now).toISOString(),
                 entry.id,
               )) {
-                found.set(JSON.stringify([row.source_key, row.item_id]), {
+                const key = JSON.stringify([row.source_key, row.item_id])
+                found.set(key, {
+                  ...found.get(key),
                   row,
                   shared: 0,
                   exactTitle: true,
@@ -393,6 +484,7 @@ export class ContentDedupeStore {
             for (const row of rows) {
               const key = JSON.stringify([row.source_key, row.item_id])
               found.set(key, {
+                ...found.get(key),
                 row,
                 shared: (found.get(key)?.shared ?? 0) + 1,
                 exactTitle: found.get(key)?.exactTitle ?? false,
@@ -400,8 +492,9 @@ export class ContentDedupeStore {
             }
           }
           const terms = new Set(contentTagTerms(entry.title))
-          const score = (value: { row: Row; shared: number; exactTitle: boolean }) =>
+          const score = (value: Hit) =>
             Number(value.exactTitle) * 1_000_000 +
+            Number(!!value.sameEvent) * 100_000 +
             value.shared * 1000 +
             contentTagTerms(
               (JSON.parse(String(value.row.payload)) as ContentTagEntry).title,
@@ -468,7 +561,7 @@ export class ContentDedupeStore {
       ON t.owner_id=i.owner_id AND t.source_key=i.source_key AND t.item_id=i.item_id
       WHERE i.owner_id=? AND i.seq=? AND i.version=? 
         AND t.fingerprint=i.tag_fingerprint
-        AND json_extract(t.payload,'$.materialVersion') IS json_extract(i.payload,'$.materialVersion')`,
+        AND ${sameMaterial("t.payload", "i.payload")}`,
       )
       .get(item.owner, item.seq, item.version)
     if (!row) return null
@@ -551,6 +644,51 @@ export class ContentDedupeStore {
     return pairs
   }
 
+  photoHashes(item: ContentDedupeItem): string[] | null {
+    if (!item.material || this.ownerId() !== item.owner) return null
+    const row = this.db
+      .prepare(
+        "SELECT hashes FROM content_dedupe_photo_hashes WHERE seq=? AND owner_id=? AND version=? AND material_version=?",
+      )
+      .get(item.seq, item.owner, item.version, roundupSourceVersion(item.material))
+    return row ? (JSON.parse(String(row.hashes)) as string[]) : null
+  }
+
+  savePhotoHashes(item: ContentDedupeItem, hashes: string[]) {
+    const current = this.current(item)
+    if (
+      !item.material ||
+      !current?.material ||
+      this.ownerId() !== item.owner ||
+      roundupSourceVersion(current.material) !== roundupSourceVersion(item.material)
+    )
+      return
+    this.db
+      .prepare("INSERT OR REPLACE INTO content_dedupe_photo_hashes VALUES(?,?,?,?,?)")
+      .run(
+        item.seq,
+        item.owner,
+        item.version,
+        roundupSourceVersion(item.material),
+        JSON.stringify(hashes),
+      )
+  }
+
+  // 只有逐图数量、顺序、整图摘要和当前材料均一致时，才能补足这一对的覆盖证据。
+  sameVerifiedPhotos(left: ContentDedupeItem, right: ContentDedupeItem) {
+    const photos = comparableDedupePhotos(left, right)
+    if (!photos) return false
+    const a = this.photoHashes(left),
+      b = this.photoHashes(right)
+    return (
+      !!a &&
+      !!b &&
+      a.length === photos[0].length &&
+      b.length === a.length &&
+      a.every((hash, index) => /^[a-f0-9]{64}$/u.test(hash) && hash === b[index])
+    )
+  }
+
   saveMaterial(item: ContentDedupeItem, material: SourceEntry | null) {
     if (this.ownerId() !== item.owner || !this.current(item)) return
     this.db
@@ -581,25 +719,35 @@ export class ContentDedupeStore {
     if (this.ownerId() !== pair.items[0].owner) return
     const [left, right] = pair.items
     // 暂停或缩小规则只撤销当前应用权限，已付费的同版本正文判定仍应缓存供恢复后复用。
-    const valid = Boolean(this.current(left) && this.current(right))
+    const currentLeft = this.current(left),
+      currentRight = this.current(right)
+    const valid = Boolean(currentLeft && currentRight)
     const positive =
       valid &&
       evaluation?.status === "decided" &&
+      evaluation.verdict === "equivalent" &&
       evaluation.duplicate &&
       evaluation.confidence >= 0.85
     const keep = pair.items.find((item) => item.entry.id === evaluation?.keepEntryId)
     const hide = pair.items.find((item) => item.entry.id === evaluation?.hideEntryId)
+    const currentHide = [currentLeft, currentRight].find((item) => item && item.seq === hide?.seq)
+    const currentKeep = [currentLeft, currentRight].find((item) => item && item.seq === keep?.seq)
+    // 领取后的官方读态可能变化：只接受原方向，未知读态及已读的拟隐藏方都保留。
     // 写入边界再次核对完整材料，模型方向或读态修正也不能绕过覆盖保护。
     const duplicate = Boolean(
       positive &&
       keep &&
       hide &&
+      currentHide?.entry.read === false &&
+      currentKeep?.entry.read != null &&
       keep.seq !== hide.seq &&
-      contentDedupeCoverage(pair.items, keep.entry.id, hide.entry.id),
+      ((contentDedupeCoverage(pair.items, keep.entry.id, hide.entry.id) &&
+        !pair.items.some((item) => insufficientDedupeText(item.material?.content ?? ""))) ||
+        (currentLeft && currentRight && this.sameVerifiedPhotos(currentLeft, currentRight))),
     )
     this.db
       .prepare(
-        `UPDATE content_dedupe_pairs SET status=?,duplicate=?,keep_seq=?,hide_seq=?,confidence=?,reason=?,attempt=NULL
+        `UPDATE content_dedupe_pairs SET status=?,duplicate=?,keep_seq=?,hide_seq=?,confidence=?,reason=?,comparison_policy=?,roundup_protected=?,attempt=NULL
       WHERE pair_key=? AND status='running' AND attempt=?`,
       )
       .run(
@@ -609,6 +757,15 @@ export class ContentDedupeStore {
         duplicate ? hide!.seq : null,
         evaluation?.confidence ?? 0,
         evaluation?.reason ?? null,
+        CONTENT_DEDUPE_POLICY,
+        Number(
+          Boolean(
+            duplicate &&
+            currentLeft &&
+            currentRight &&
+            this.policy?.allowsPair("roundups", currentLeft.entry, currentRight.entry),
+          ),
+        ),
         pair.key,
         pair.attempt,
       )
@@ -680,13 +837,13 @@ export class ContentDedupeStore {
           FROM content_dedupe_items i JOIN content_tag_items t
       ON t.owner_id=i.owner_id AND t.source_key=i.source_key AND t.item_id=i.item_id
       WHERE i.owner_id=? AND t.fingerprint=i.tag_fingerprint
-        AND json_extract(t.payload,'$.materialVersion') IS json_extract(i.payload,'$.materialVersion')
+        AND ${sameMaterial("t.payload", "i.payload")}
         AND i.seq IN (
-          SELECT left_seq FROM content_dedupe_pairs WHERE owner_id=? AND duplicate=1
-          UNION SELECT right_seq FROM content_dedupe_pairs WHERE owner_id=? AND duplicate=1
+          SELECT left_seq FROM content_dedupe_pairs WHERE owner_id=? AND duplicate=1 AND comparison_policy=?
+          UNION SELECT right_seq FROM content_dedupe_pairs WHERE owner_id=? AND duplicate=1 AND comparison_policy=?
           UNION SELECT seq FROM content_dedupe_items WHERE owner_id=? AND restored=1)`,
       )
-      .all(owner, owner, owner, owner)
+      .all(owner, owner, CONTENT_DEDUPE_POLICY, owner, CONTENT_DEDUPE_POLICY, owner)
     for (const row of rows) {
       items.set(Number(row.seq), this.item(row))
       if (row.restored === 1) restored.add(Number(row.seq))
@@ -694,9 +851,9 @@ export class ContentDedupeStore {
     const edges = new Map<number, { keep: number; reason: string | null }>()
     const pairs = this.db
       .prepare(
-        "SELECT * FROM content_dedupe_pairs WHERE owner_id=? AND duplicate=1 ORDER BY confidence DESC,updated_at,pair_key",
+        "SELECT * FROM content_dedupe_pairs WHERE owner_id=? AND duplicate=1 AND comparison_policy=? AND status='decided' ORDER BY confidence DESC,updated_at,pair_key",
       )
-      .all(owner)
+      .all(owner, CONTENT_DEDUPE_POLICY)
     for (const pair of pairs) {
       const left = items.get(Number(pair.left_seq)),
         right = items.get(Number(pair.right_seq))

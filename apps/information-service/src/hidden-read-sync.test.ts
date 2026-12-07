@@ -21,7 +21,7 @@ function fixture(path = ":memory:") {
   db.exec(`
     CREATE TABLE sources (key TEXT PRIMARY KEY,active INTEGER);
     CREATE TABLE entries (source_key TEXT,id TEXT,body TEXT);
-    CREATE TABLE content_dedupe_pairs (owner_id TEXT,pair_key TEXT,hide_seq INTEGER,duplicate INTEGER);
+    CREATE TABLE content_dedupe_pairs (owner_id TEXT,pair_key TEXT,hide_seq INTEGER,duplicate INTEGER,roundup_protected INTEGER DEFAULT 0);
     CREATE TABLE content_dedupe_items (seq INTEGER,owner_id TEXT,source_key TEXT,item_id TEXT);
     CREATE TABLE content_tag_items (owner_id TEXT,source_key TEXT,item_id TEXT,read_state INTEGER);
     CREATE TABLE content_story_revisions (owner_id TEXT,story_id TEXT,revision INTEGER,body TEXT);
@@ -31,7 +31,7 @@ function fixture(path = ":memory:") {
       (3,'owner','feed/a','103'),(4,'owner','inbox/b','104'),(5,'owner','x_search/c','105');
     INSERT INTO content_tag_items VALUES('owner','feed/a','101',0),('owner','feed/a','102',0),
       ('owner','feed/a','103',0),('owner','inbox/b','104',0),('owner','x_search/c','105',0);
-    INSERT INTO content_dedupe_pairs VALUES('owner','historical',1,1),('owner','fresh',2,0),
+    INSERT INTO content_dedupe_pairs(owner_id,pair_key,hide_seq,duplicate) VALUES('owner','historical',1,1),('owner','fresh',2,0),
       ('owner','unapplied',3,0),('owner','inbox',4,0),('owner','virtual',5,0);
     INSERT INTO content_story_revisions VALUES('owner','cts_b',1,'{"sources":[{"sourceKey":"feed/a","id":"101"}]}');
   `)
@@ -55,12 +55,62 @@ function fixture(path = ":memory:") {
 }
 
 describe("新隐藏结果的已读同步", () => {
+  it("恢复待发的汇总回执，仅首次入组的未读成员入队，重叠规则按原文同步一次", async () => {
+    const { db, outbox, run, decide, markEntriesRead, signal } = fixture()
+    outbox.activate("owner", () => new Set())
+    // 重启后保留已经成功的回执；旧待发仍须属于当前汇总才能发送。
+    db.exec(`INSERT INTO hidden_read_outbox(owner_id,source_key,item_id,reason,done) VALUES
+      ('owner','feed/a','101','roundup',1),('owner','feed/a','102','roundup',0),('owner','feed/a','103','roundup',0);`)
+    new HiddenReadOutbox(db)
+    db.exec(`INSERT INTO content_roundup_confirmed VALUES
+      ('owner','feed/a','101',0),('owner','inbox/b','104',0),('owner','x_search/c','105',1)`)
+    decide("fresh")
+    expect(outbox.pending("owner", 0).map(({ id, reason }) => [id, reason])).toEqual([
+      ["102", "roundup"],
+      ["103", "roundup"],
+      ["104", "roundup"],
+      ["102", "dedupe"],
+    ])
+    // 103 已退出汇总，102 同时命中两条规则，104 是本次新增的成员。
+    expect(await run(["102", "104"])).toEqual({ synced: 2 })
+    expect(markEntriesRead.mock.calls).toEqual([
+      [["102"], false, signal],
+      [["104"], true, signal],
+    ])
+    expect(await run(["102", "104"])).toBeNull()
+    expect(
+      db
+        .prepare(
+          "SELECT item_id,done FROM hidden_read_outbox WHERE reason='roundup' ORDER BY item_id",
+        )
+        .all(),
+    ).toEqual([
+      { item_id: "101", done: 1 },
+      { item_id: "102", done: 1 },
+      { item_id: "104", done: 1 },
+    ])
+  })
+
+  it("新加入汇总的原文即使曾被其他规则隐藏也会标读，历史成员不补标", async () => {
+    const { db, outbox, run, markEntriesRead, signal } = fixture()
+    db.exec("INSERT INTO content_roundup_confirmed VALUES('owner','feed/a','101',0)")
+    outbox.activate("owner", () => new Set(["101", "103"]))
+    new HiddenReadOutbox(db)
+    expect(outbox.pending("owner", 0)).toEqual([])
+    // 101 是启动前的成员，103 这次才加入真实的汇总。
+    db.exec("INSERT INTO content_roundup_confirmed VALUES('owner','feed/a','103',0)")
+    expect(await run(["101", "103"])).toEqual({ synced: 1 })
+    expect(markEntriesRead.mock.calls).toEqual([[["103"], false, signal]])
+  })
+
   it("安装不补标历史；只批量更新本轮真正隐藏的官方未读，区分 RSS 与邮箱", async () => {
     const { db, decide, outbox, run, session, signal, markEntriesRead } = fixture()
     expect(await run(["101"])).toBeNull()
     expect(session).not.toHaveBeenCalled()
     // 模拟旧后台收尾时已经生效的关系，此刻依然没有跨端发送。
-    db.exec("INSERT INTO content_dedupe_pairs VALUES('owner','handoff',3,0)")
+    db.exec(
+      "INSERT INTO content_dedupe_pairs(owner_id,pair_key,hide_seq,duplicate) VALUES('owner','handoff',3,0)",
+    )
     decide("handoff")
     expect(await run(["103"])).toBeNull()
     expect(
@@ -80,7 +130,7 @@ describe("新隐藏结果的已读同步", () => {
     db.exec(`INSERT INTO content_story_revisions VALUES('owner','cts_b',2,
       '{"sources":[{"sourceKey":"feed/a","id":"101"},{"sourceKey":"feed/a","id":"102"},{"sourceKey":"feed/a","id":"103"}]}');`)
     // 同一旧原文换重复代表、加入新综述，仍属于上线前已隐藏的范围。
-    db.exec(`INSERT INTO content_dedupe_pairs VALUES('owner','new-representative',1,0);
+    db.exec(`INSERT INTO content_dedupe_pairs(owner_id,pair_key,hide_seq,duplicate) VALUES('owner','new-representative',1,0);
       INSERT INTO content_story_revisions VALUES('owner','cts_new',1,
       '{"sources":[{"sourceKey":"feed/a","id":"101"},{"sourceKey":"feed/a","id":"103"}]}');`)
     decide("new-representative")
@@ -125,7 +175,9 @@ describe("新隐藏结果的已读同步", () => {
       historicalExcluded: 2,
     })
     expect(outbox.isActive("owner")).toBe(true)
-    web.exec("INSERT INTO content_dedupe_pairs VALUES('owner','new-representative',2,0)")
+    web.exec(
+      "INSERT INTO content_dedupe_pairs(owner_id,pair_key,hide_seq,duplicate) VALUES('owner','new-representative',2,0)",
+    )
     decide("new-representative")
     expect(outbox.pending("owner", 0)).toEqual([])
   })

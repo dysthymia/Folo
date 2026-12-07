@@ -160,7 +160,7 @@ export function inspectMaterialContext(entry: SourceEntry) {
   const ownText = (outsideQuotes.textContent ?? "").trim()
   // 关键图表/截图指向且只有简短说明时保守待补；自足正文和装饰图不因图片存在被整体阻断。
   const imageDependent =
-    /见图|看图|图中|如图|图表|截图|图片里|see (?:the )?(?:image|chart|screenshot)|in (?:the )?(?:image|chart)|chart below/iu.test(
+    /见图|看图|图中|如图|图表|截图|图片里|[这那][张幅](?:神图|梗图|配图|图|照片)|(?:this|that) (?:image|picture|chart|screenshot)|see (?:the )?(?:image|chart|screenshot)|in (?:the )?(?:image|chart)|chart below/iu.test(
       ownText,
     )
   const sparseCaption =

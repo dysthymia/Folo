@@ -88,9 +88,9 @@ export function appendTimelineFrame(
 // 发布接口已按阅读范围收窄覆盖。List/Feed 镜像的官方条目 ID 相同，其他来源仍要求精确匹配。
 function coverageEntryKey(
   coverage: PublicationCoverage,
-  originals: ReadonlyMap<string, OriginalItem> | undefined,
+  originals: ReadonlyMap<string, OriginalItem>,
 ): string {
-  const original = originals?.get(coverage.itemId)
+  const original = originals.get(coverage.itemId)
   if (original && isContentRoundup(coverage.storyId)) {
     const projectedSource = original.sourceKey
     const publicationSource = coverage.sourceKey
@@ -103,20 +103,12 @@ function coverageEntryKey(
   return `entry:${coverage.sourceKey}:${coverage.itemId}`
 }
 
-// 汇总按当前可达的修订折叠；未读视图已读卡片的覆盖也算作可达。
+// 输入已按当前范围和汇总修订过滤，统一匹配原文的来源与官方条目身份。
 export function coveredTimelineEntryKeys(
   coverage: ReadonlyArray<PublicationCoverage>,
-  coveringStories: ReadonlyArray<StoryItem> = [],
-  originals?: ReadonlyMap<string, OriginalItem>,
+  originals: ReadonlyMap<string, OriginalItem>,
 ): Set<string> {
-  const revisions = new Map(coveringStories.map((item) => [item.storyId, item.revision]))
-  return new Set(
-    coverage
-      .filter(
-        (item) => !isContentRoundup(item.storyId) || revisions.get(item.storyId) === item.revision,
-      )
-      .map((item) => coverageEntryKey(item, originals)),
-  )
+  return new Set(coverage.map((item) => coverageEntryKey(item, originals)))
 }
 
 // 只提示尚未接纳的新原文；覆盖、去重和已发布的修订可直接应用。
@@ -124,12 +116,10 @@ export function timelineHasUpdates(
   frame: TimelineFrame,
   originals: TimelineFrame["inventory"],
   coverage: ReadonlyArray<PublicationCoverage>,
-  readRoundupsInRange: ReadonlyArray<StoryItem>,
 ): boolean {
   const known = new Set(frame.inventory.map((item) => item.id))
   const covered = coveredTimelineEntryKeys(
     coverage,
-    [...readRoundupsInRange, ...frame.items.filter((item) => item.kind === "story")],
     new Map(originals.map((item) => [item.id, item])),
   )
   return originals.some((item) => !known.has(item.id) && !covered.has(generatedItemKey(item)))
@@ -141,7 +131,6 @@ export function applyTimelineProcessing(
   {
     stories,
     coverage,
-    readRoundupsInRange,
     authoritative,
     isEntryHidden,
     sortOrder,
@@ -149,7 +138,6 @@ export function applyTimelineProcessing(
   }: {
     stories: StoryItem[]
     coverage: ReadonlyArray<PublicationCoverage>
-    readRoundupsInRange: ReadonlyArray<StoryItem>
     authoritative: boolean
     isEntryHidden: (id: string) => boolean
     sortOrder: TimelineSortOrder
@@ -194,11 +182,7 @@ export function applyTimelineProcessing(
       isCoveredByPages(item),
   )
   const visibleStories = [...retained, ...added]
-  const covered = coveredTimelineEntryKeys(
-    coverage,
-    [...readRoundupsInRange, ...visibleStories],
-    originalsById,
-  )
+  const covered = coveredTimelineEntryKeys(coverage, originalsById)
   // 恢复原文时仍受共同页尾限制，库存中的缓冲行等另一流推进后再展示。
   const originals = frame.inventory
     .filter(

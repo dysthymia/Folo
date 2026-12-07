@@ -67,6 +67,8 @@ export function hiddenReadEligibility(store: Store, items: readonly PendingHidde
   const roundups = publicationMembers(
     reasons.has("roundup") ? store.contentRoundups.coverage() : [],
   )
+  // 独立去重候选等候登录期间也可能加入了汇总。发送前复核，其他理由仍各自判断。
+  const roundupMembers = reasons.has("dedupe") ? store.contentRoundups.coveredItemIds() : undefined
   const sources = new Map(
     reasons.has("subscription") || reasons.has("block")
       ? store.sources().map((source) => [source.key, source])
@@ -74,7 +76,7 @@ export function hiddenReadEligibility(store: Store, items: readonly PendingHidde
   )
   const blockRules = reasons.has("block") ? publishedBlockRules(store) : []
   return (item: PendingHiddenRead) => {
-    if (item.reason === "dedupe") return merged.has(item.id)
+    if (item.reason === "dedupe") return merged.has(item.id) && !roundupMembers?.has(item.id)
     if (item.reason === "story" || item.reason === "roundup") {
       const members = item.reason === "roundup" ? roundups : stories
       return members.has(JSON.stringify([item.sourceKey, item.id]))

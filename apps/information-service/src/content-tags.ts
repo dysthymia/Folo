@@ -5,11 +5,22 @@ import { z } from "zod"
 
 import type { ContentAutomationPolicy } from "./content-automation-policy"
 import { ContentOriginalReads } from "./content-original-reads"
+import type { ReadingEvidence } from "./content-reading-evidence"
+import { readingEvidence } from "./content-reading-evidence"
 import type {
+  BoundEvent,
+  ConfirmedRoundupBasis,
   ContentRoundupClassification,
   ContentRoundupEntity,
 } from "./content-roundup-classification"
 import { ContentRoundupProfiles } from "./content-roundup-classification"
+import type { RoundupMaterial } from "./content-roundup-evidence"
+import {
+  groundedRoundupEvent,
+  roundupEventSeed,
+  roundupMaterial,
+  roundupSourceVersion,
+} from "./content-roundup-evidence"
 import type { SourceEntry } from "./folo"
 import { sourceText } from "./service"
 
@@ -51,7 +62,16 @@ export const contentTagEntrySchema = z
   })
   .strict()
 export type ContentTagEntry = z.infer<typeof contentTagEntrySchema>
-export const dedupeMetadataFields = ["author", "language", "collected", "feedId", "feedKind", "mediaLength", "attachmentsDuration", "updatedAt"] as const
+export const dedupeMetadataFields = [
+  "author",
+  "language",
+  "collected",
+  "feedId",
+  "feedKind",
+  "mediaLength",
+  "attachmentsDuration",
+  "updatedAt",
+] as const
 
 type IndexedTagEntry = ContentTagEntry &
   Pick<
@@ -65,7 +85,8 @@ type IndexedTagEntry = ContentTagEntry &
     | "mediaLength"
     | "attachmentsDuration"
     | "updatedAt"
-  > & { previewBased?: boolean }
+  > & { previewBased?: boolean; roundupMaterial?: RoundupMaterial }
+type IncomingTagEntry = IndexedTagEntry & { roundupSource?: SourceEntry }
 // 有些订阅在正文同步时只返回原来的简介；它没有增加标签证据。
 function tagEvidenceContent(entry: IndexedTagEntry): string {
   if (entry.previewBased || !entry.content) return ""
@@ -125,13 +146,21 @@ export type ContentTagCandidate = ContentTag & {
   examples: { title: string; publishedAt: string; description: string }[]
 }
 type Status = "pending" | "running" | "ready" | "failed" | "missing" | "excluded"
-export type ContentTagView = { id: string; sourceKey: string; status: Status; labels: ContentTag[] }
+type EventState = "event" | "pending" | "none"
+export type ContentTagView = {
+  id: string
+  sourceKey: string
+  status: Status
+  labels: ContentTag[]
+  roundupState?: EventState
+}
 export type ContentTagJob = {
   owner: string
   attempt: string
   fingerprint: string
   identity: string
   entry: ContentTagEntry
+  roundupMaterial?: RoundupMaterial
   queuedAt?: number
   claimedAt?: number
   retryAt?: number
@@ -181,6 +210,8 @@ export class ContentTagStore {
     private readonly db: DatabaseSync,
     private readonly ownerId: () => string | null,
     private readonly policy?: ContentAutomationPolicy,
+    private readonly cachedOriginal?: (sourceKey: string, id: string) => SourceEntry | null,
+    confirmedBasis?: ConfirmedRoundupBasis,
   ) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS content_tag_completed_labels (
@@ -230,7 +261,7 @@ export class ContentTagStore {
         status TEXT NOT NULL, item_count INTEGER NOT NULL, model TEXT, duration_ms INTEGER, usage TEXT
       );
     `)
-    this.roundupProfiles = new ContentRoundupProfiles(db, contentTagTerms)
+    this.roundupProfiles = new ContentRoundupProfiles(db, contentTagTerms, confirmedBasis)
     this.originalReads = new ContentOriginalReads(
       db,
       (entry, now) =>
@@ -249,7 +280,9 @@ export class ContentTagStore {
   query(refs: readonly Pick<ContentTagEntry, "id" | "sourceKey">[]): ContentTagView[] {
     const owner = this.ownerId()
     // 原文接口按当前指纹附上实体；标签成员表仍仅包含去重和综述所需的一至两个窄标签。
-    const lookup = this.db.prepare(`SELECT i.status,i.labels,i.payload,p.entity_labels
+    const lookup = this.db.prepare(`SELECT i.status,i.labels,i.payload,p.entity_labels,
+      CASE WHEN p.event_state IN ('event','none') AND p.event_material_version IS NOT json_extract(i.payload,'$.roundupMaterial.version')
+        THEN 'pending' ELSE p.event_state END AS event_state
       FROM content_tag_items i LEFT JOIN content_tag_roundup_profiles p
       USING(owner_id,identity_key,fingerprint) WHERE i.owner_id=? AND i.source_key=? AND i.item_id=?`)
     return refs.map(({ id, sourceKey }) => {
@@ -273,8 +306,39 @@ export class ContentTagStore {
         sourceKey,
         status: excluded ? "excluded" : row ? (String(row.status) as Status) : "missing",
         labels: contentTagDisplayLabels(labels, entities),
+        ...(!excluded &&
+          row?.status === "ready" &&
+          row.event_state && { roundupState: row.event_state as EventState }),
       }
     })
+  }
+
+  // 官方详情在打标之后才到达也须即时校验。只定点刷新已有材料，无历史扫描或模型重排。
+  observeRoundupOriginal(source: SourceEntry) {
+    const owner = this.ownerId()
+    if (!owner || !source.content) return
+    const row = this.row(owner, source.sourceKey, source.id)
+    if (!row || !["ready", "running", "pending"].includes(String(row.status))) return
+    const entry = JSON.parse(String(row.payload)) as IndexedTagEntry
+    const version = roundupSourceVersion(source)
+    const aligned =
+      source.url === entry.url &&
+      Date.parse(source.publishedAt) === Date.parse(entry.publishedAt) &&
+      text(source.title).slice(0, 500) === entry.title &&
+      (!entry.updatedAt || entry.updatedAt === source.updatedAt)
+    if (aligned && entry.roundupMaterial?.version === version && entry.roundupMaterial.spans) return
+    const material = aligned ? roundupMaterial(source, version) : undefined
+    if (
+      entry.roundupMaterial?.version === material?.version &&
+      Boolean(entry.roundupMaterial?.spans) === Boolean(material?.spans)
+    )
+      return
+    entry.roundupMaterial = material
+    this.db
+      .prepare(
+        "UPDATE content_tag_items SET payload=? WHERE owner_id=? AND source_key=? AND item_id=?",
+      )
+      .run(JSON.stringify(entry), owner, entry.sourceKey, entry.id)
   }
 
   prefetchCapacity() {
@@ -297,7 +361,7 @@ export class ContentTagStore {
     this.db.exec("SAVEPOINT content_tag_prefetch")
     try {
       // 选取与写入使用同一数据库快照，前台并发入队也不能使后台再越过库存上限。
-      const inputs: IndexedTagEntry[] = entries
+      const inputs: IncomingTagEntry[] = entries
         .slice(0, Math.min(maxItems, this.prefetchCapacity()))
         .map((entry) => ({
           id: entry.id,
@@ -310,6 +374,8 @@ export class ContentTagStore {
           description: entry.description,
           content: null,
           previewBased: true,
+          // 直接利用未读页随附的官方原文，标签缓存仍按原有简介指纹复用。
+          roundupSource: entry.content ? entry : undefined,
           author: entry.author,
           language: entry.language,
           collected: entry.collected,
@@ -335,11 +401,11 @@ export class ContentTagStore {
     return this.query(entries)
   }
 
-  private saveEntries(owner: string, entries: readonly IndexedTagEntry[], now: number) {
+  private saveEntries(owner: string, entries: readonly IncomingTagEntry[], now: number) {
     this.db.exec("SAVEPOINT content_tag_enqueue")
     let queued = 0
     try {
-      for (const incoming of entries) {
+      for (const { roundupSource, ...incoming } of entries) {
         const old = this.row(owner, incoming.sourceKey, incoming.id)
         const previous = old ? (JSON.parse(String(old.payload)) as IndexedTagEntry) : undefined
         const officialRead = this.originalReads.known(owner, incoming.sourceKey, incoming.id)
@@ -389,6 +455,40 @@ export class ContentTagStore {
           contentTagEligible(entry, now) &&
           Boolean(entry.title || entry.description || entry.content) &&
           this.canPrepare(entry)
+        // 只有官方完整材料能作事件归属凭据。客户端 5000 字截取或列表简介只供既有标签使用。
+        const sameSource =
+          previous &&
+          old?.identity_key === identity &&
+          previous.title === entry.title &&
+          previous.description === entry.description &&
+          previous.publishedAt === entry.publishedAt &&
+          previous.updatedAt === entry.updatedAt &&
+          previous.materialVersion === entry.materialVersion
+        const retained = sameSource ? previous.roundupMaterial : undefined
+        let material = retained
+        if (
+          eligible &&
+          (roundupSource || !sameSource || (!retained?.spans && old?.status === "pending"))
+        ) {
+          const cached = roundupSource ?? this.cachedOriginal?.(entry.sourceKey, entry.id)
+          if (
+            cached &&
+            cached.id === entry.id &&
+            cached.sourceKey === entry.sourceKey &&
+            cached.url === entry.url &&
+            Date.parse(cached.publishedAt) === Date.parse(entry.publishedAt) &&
+            text(cached.title).slice(0, 500) === entry.title &&
+            (!entry.updatedAt || cached.updatedAt === entry.updatedAt) &&
+            (!incoming.content || cached.content?.startsWith(incoming.content))
+          ) {
+            const version = roundupSourceVersion(cached)
+            material =
+              retained?.version === version && retained.spans
+                ? retained
+                : roundupMaterial(cached, version)
+          } else if (roundupSource || !sameSource) material = undefined
+        }
+        entry.roundupMaterial = material
         if (old?.fingerprint === fingerprint && old.identity_key === identity) {
           // 读态只更新资格和关联索引，不进入模型缓存指纹，也不重置失败尝试。
           if (
@@ -396,6 +496,8 @@ export class ContentTagStore {
             old.published_at !== entry.publishedAt ||
             previous?.materialVersion !== entry.materialVersion ||
             previous?.content !== entry.content ||
+            previous?.roundupMaterial?.version !== material?.version ||
+            Boolean(previous?.roundupMaterial?.spans) !== Boolean(material?.spans) ||
             dedupeMetadataFields.some((field) => previous?.[field] !== entry[field]) ||
             (incoming.previewBased === true && String(old.payload) !== JSON.stringify(entry)) ||
             (eligible && old.status === "missing")
@@ -544,11 +646,36 @@ export class ContentTagStore {
     })
   }
 
+  // 去重只复用相同账号、当前标签指纹与当前完整正文已对齐的回执。
+  sharedReading(entry: SourceEntry) {
+    const owner = this.ownerId()
+    if (!owner || !this.canPrepare(entry)) return null
+    const row = this.db
+      .prepare(
+        `SELECT p.topic_id,p.reading_evidence FROM content_tag_items i
+      JOIN content_tag_roundup_profiles p USING(owner_id,identity_key,fingerprint)
+      WHERE i.owner_id=? AND i.source_key=? AND i.item_id=? AND i.status='ready' AND p.event_state='event'
+      AND p.event_material_version=json_extract(i.payload,'$.roundupMaterial.version')
+      AND p.event_material_version=?`,
+      )
+      .get(owner, entry.sourceKey, entry.id, roundupSourceVersion(entry))
+    return row?.reading_evidence
+      ? {
+          topic: String(row.topic_id),
+          reading: JSON.parse(String(row.reading_evidence)) as ReadingEvidence,
+        }
+      : null
+  }
+
   roundupCandidates(jobs: readonly ContentTagJob[], now = Date.now()) {
     const owner = this.ownerId()
     return owner
-      ? this.roundupProfiles.candidates(owner, jobs, now, CONTENT_TAG_READ_WINDOW_MS, (entry) =>
-          this.canPrepare(entry),
+      ? this.roundupProfiles.candidates(
+          owner,
+          jobs,
+          now,
+          CONTENT_TAG_READ_WINDOW_MS,
+          (entry) => this.canPrepare(entry) && contentTagEligible(entry, now),
         )
       : []
   }
@@ -708,6 +835,7 @@ export class ContentTagStore {
         fingerprint: String(row.fingerprint),
         identity: String(row.identity_key),
         entry,
+        roundupMaterial: (entry as IndexedTagEntry).roundupMaterial,
         queuedAt: Number(row.updated_at),
         claimedAt: now,
         ...(retryAt !== undefined && { retryAt }),
@@ -785,8 +913,12 @@ export class ContentTagStore {
     job: ContentTagJob,
     values: readonly { id: string | null; name: string }[] | null,
     roundup?: ContentRoundupClassification,
-    retryableBeforeStart = false,
+    // 兼容现行恢复任务的布尔参数和旧候选直接提供的事件分组凭据。
+    groupOrRetry?: BoundEvent | boolean,
+    retryBeforeStart = false,
   ) {
+    const eventGroup = typeof groupOrRetry === "object" ? groupOrRetry : undefined
+    const retryableBeforeStart = typeof groupOrRetry === "boolean" ? groupOrRetry : retryBeforeStart
     if (job.owner !== this.ownerId()) return
     const current = this.row(job.owner, job.entry.sourceKey, job.entry.id)
     if (
@@ -804,9 +936,59 @@ export class ContentTagStore {
       const labels = this.resolveLabels(job.owner, values ?? [])
       if (roundup && labels.length) {
         // 主题复用已有名称及人工别名；实体显式分型，稳定 ID 只用于原文展示。
-        const topic = roundup.topic
-          ? this.resolveLabels(job.owner, [{ id: null, name: roundup.topic }])[0]
-          : undefined
+        const currentMaterial = (JSON.parse(String(current.payload)) as IndexedTagEntry)
+          .roundupMaterial
+        const material =
+          currentMaterial?.version === job.roundupMaterial?.version
+            ? job.roundupMaterial
+            : undefined
+        const proof =
+          !roundup.needsEvidence &&
+          groundedRoundupEvent(material, roundup.topic, roundup.event, [
+            ...roundup.people,
+            ...roundup.organizations,
+          ])
+        const reading =
+          proof && material
+            ? readingEvidence(material, proof, roundup.section, roundup.reading)
+            : undefined
+        // 新回执的贡献无法定位时保持原文独立可见，不能把待核对的材料静默收入旧卡。
+        // 仅复用模型在本批依据和历史候选中明确指回的事件。显示标题可同名，不共用身份。
+        let topic: ContentTag | undefined
+        const linked = Boolean(roundup.event?.sameEvent)
+        if (
+          proof &&
+          reading?.kind !== "unassessed" &&
+          material &&
+          (!linked ||
+            (eventGroup &&
+              this.roundupProfiles.accepts(
+                job.owner,
+                eventGroup,
+                roundup.topic!,
+                proof,
+                (entry) => this.canPrepare(entry) && contentTagEligible(entry, Date.now()),
+              )))
+        ) {
+          const group =
+            eventGroup && (linked || eventGroup.name === proof.name)
+              ? eventGroup
+              : roundupEventSeed(job.owner, job.identity, material.version, proof.name)
+          this.db
+            .prepare(
+              "INSERT INTO content_tag_labels(owner_id,id,name,name_key) VALUES(?,?,?,?) ON CONFLICT(owner_id,id) DO NOTHING",
+            )
+            .run(job.owner, group.id, group.name, `roundup-event:${group.id}`)
+          const canonical = this.db
+            .prepare(`${resolvedLabelSql} WHERE l.owner_id=? AND l.id=?`)
+            .get(job.owner, group.id)
+          if (canonical) topic = { id: String(canonical.id), name: String(canonical.name) }
+        }
+        const state = topic
+          ? "event"
+          : material && !roundup.topic && roundup.event === null && roundup.needsEvidence === false
+            ? "none"
+            : "pending"
         const entities = new Map<string, ContentRoundupEntity>()
         for (const [kind, names] of [
           ["person", roundup.people],
@@ -819,9 +1001,16 @@ export class ContentTagStore {
               entities.set(key, { id: `cte_${hash([job.owner, key]).slice(0, 24)}`, name, kind })
           }
         }
-        this.roundupProfiles.save(job, topic, text(roundup.section ?? "").slice(0, 60) || null, [
-          ...entities.values(),
-        ])
+        this.roundupProfiles.save(
+          job,
+          topic,
+          text(roundup.section ?? "").slice(0, 60) || null,
+          [...entities.values()],
+          state,
+          topic && proof ? proof : null,
+          topic && linked ? eventGroup?.basis : undefined,
+          topic ? reading : undefined,
+        )
       }
       if (eligible) {
         this.writeRelatedLabels(job.owner, job.identity, job.fingerprint, labels)
@@ -886,12 +1075,13 @@ export class ContentTagStore {
       labels: readonly { id: string | null; name: string }[] | null
       roundup?: ContentRoundupClassification
       retryableBeforeStart?: boolean
+      eventGroup?: BoundEvent
     }[],
   ) {
     this.db.exec("SAVEPOINT content_tag_wave")
     try {
-      for (const { job, labels, roundup, retryableBeforeStart } of results)
-        this.finish(job, labels, roundup, retryableBeforeStart)
+      for (const { job, labels, roundup, eventGroup, retryableBeforeStart } of results)
+        this.finish(job, labels, roundup, eventGroup, retryableBeforeStart)
       this.db.exec("RELEASE content_tag_wave")
     } catch (error) {
       this.db.exec("ROLLBACK TO content_tag_wave; RELEASE content_tag_wave")

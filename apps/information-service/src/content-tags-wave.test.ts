@@ -91,6 +91,31 @@ afterEach(() => {
 })
 
 describe("五批标签波次", () => {
+  it("已经判明无具体事件的两批原文只用首次分析，范围内的不同细标签不触发全文校准", async () => {
+    const { tags, aiConfig } = setup(12)
+    let calls = 0
+    const execute = async <T>(opts: CodexJsonOptions<T>) => {
+      calls++
+      const rows = inputRows(opts.prompt)
+      return response<T>({
+        items: rows.map((row, index) => ({
+          key: row.key,
+          labels: [{ id: null, name: index % 2 ? "吉他换弦" : "盆栽护理" }],
+          roundup: { ...noRoundup, needsEvidence: false, event: null, reading: null },
+        })),
+      })
+    }
+    const report = await runContentTagWorker({
+      tags,
+      aiConfig,
+      execute,
+      runtimeDir: "/unused",
+      signal: new AbortController().signal,
+    })
+    expect(report).toMatchObject({ processed: 12, failed: 0 })
+    expect(calls).toBe(2)
+  })
+
   it("退避拒绝的未发送任务保留原入队时间和待处理状态", async () => {
     const { tags, entries, db, aiConfig } = setup(9)
     const before = db
@@ -1029,7 +1054,7 @@ describe("五批标签波次", () => {
     expect(calls).toBe(3)
   })
 
-  it("后续波次可从跨订阅历史复用长期问题，综合简报保留实体且不加入主题", async () => {
+  it("后续波次可从跨订阅历史显式复用同一次公开听证，综合简报保留实体且不加入主题", async () => {
     const { tags, aiConfig } = setup(0)
     const seed = {
       ...entry("hearing"),
@@ -1037,14 +1062,22 @@ describe("五批标签波次", () => {
       description: "海港供水提出阶梯水价",
       sourceKey: "feed/city",
     }
-    tags.enqueue([seed])
+    const hearingProof = {
+      subject: "海港供水",
+      action: "举行听证会",
+      anchor: "海港供水举行听证会讨论阶梯水价。",
+      recurring: false,
+      occurrence: null,
+    }
+    tags.prefetchUnread([{ ...seed, content: hearingProof.anchor }])
     tags.finishWave([
       {
         job: tags.claim()[0]!,
         labels: [{ id: null, name: "海港水价听证" }],
         roundup: {
-          topic: "海港阶梯水价改革",
+          topic: "海港阶梯水价听证会",
           section: "定价机制",
+          event: hearingProof,
           people: [],
           organizations: ["海港供水"],
         },
@@ -1067,7 +1100,13 @@ describe("五批标签波次", () => {
         description: "该企业策划馆藏摄影作品展",
       },
     ]
-    tags.enqueue(entries)
+    tags.prefetchUnread(
+      entries.map((item) => ({
+        ...item,
+        content:
+          item.id === "report" ? `${hearingProof.anchor}报道随后列出各档费率。` : item.description,
+      })),
+    )
     const publish = vi.spyOn(tags, "finishWave")
     let calls = 0
     await runContentTagWorker({
@@ -1080,7 +1119,9 @@ describe("五批标签波次", () => {
         const known = promptRows<ContentRoundupCandidate>(options.prompt, "历史汇总候选")
         expect(known).toEqual([
           {
-            topic: "海港阶梯水价改革",
+            id: expect.any(String),
+            occurrence: null,
+            topic: "海港阶梯水价听证会",
             sections: ["定价机制"],
             examples: [expect.objectContaining({ title: seed.title })],
           },
@@ -1093,7 +1134,12 @@ describe("五批标签波次", () => {
               .filter(({ source }) => source === "generated")
               .map(({ key, id, name }) => ({ key, id, name })),
             roundupChanges: [
-              { key: report.key, topic: known[0]!.topic, section: known[0]!.sections[0] },
+              {
+                key: report.key,
+                topic: known[0]!.topic,
+                section: known[0]!.sections[0],
+                event: { ...hearingProof, sameEvent: known[0]!.id },
+              },
             ],
           })
         }
@@ -1119,8 +1165,9 @@ describe("五批标签波次", () => {
     const result = new Map(
       publish.mock.calls[0]![0].map(({ job, roundup }) => [job.entry.id, roundup]),
     )
-    expect(result.get("report")).toEqual({
-      topic: "海港阶梯水价改革",
+    expect(result.get("report")).toMatchObject({
+      event: { sameEvent: expect.any(String) },
+      topic: "海港阶梯水价听证会",
       section: "定价机制",
       people: [],
       organizations: ["海港供水"],
@@ -1133,6 +1180,148 @@ describe("五批标签波次", () => {
     })
     expect(result.get("exhibit")?.topic).toBe("海港城市摄影展")
     expect(tags.query(entries).every(({ status }) => status === "ready")).toBe(true)
+  })
+
+  it("同名不粘组，只有指向本批已核实原文的回应入同一事件，预览、跨期和失效引用待判", async () => {
+    const { tags, aiConfig, db } = setup(0)
+    const title = "金融机构消息"
+    const facts = [
+      ["甲银行发布新公告，12月3日开放申购。", "甲银行", "开放申购", null],
+      ["乙银行发布新公告，12月3日暂停赎回。", "乙银行", "暂停赎回", null],
+      ["甲银行回应开放申购的具体时间是10点。", "甲银行", "开放申购", "article:0"],
+      ["丙银行回应开放申购的安排尚待核实。", "丙银行", "开放申购", "article:99"],
+      ["甲银行公布2026年12月3日的净流入。", "甲银行", "净流入", null],
+      ["甲银行公布2026年12月4日的净流入。", "甲银行", "净流入", "article:4"],
+      ["甲银行回应开放申购的预览片段。", "甲银行", "开放申购", "article:0"],
+    ] as const
+    const items = facts.map(([body], index) => ({
+      ...entry(String(index)),
+      title,
+      description: body,
+      content: index === 6 ? null : body,
+    }))
+    tags.prefetchUnread(items)
+    let calls = 0
+    await runContentTagWorker({
+      tags,
+      aiConfig,
+      signal: new AbortController().signal,
+      runtimeDir: "/tmp/unused-event-proof",
+      execute: async <T>(opts: CodexJsonOptions<T>) => {
+        calls++
+        const original = promptRows<{ key: string; eventKey: string; material: string }>(
+          opts.prompt,
+          "文章",
+        )
+        expect(original[6]?.material).toBe("preview")
+        return response<T>({
+          items: original.map(({ key }, i) => {
+            const [anchor, subject, action, sameEvent] = facts[i]!
+            const recurring = i === 4 || i === 5
+            return {
+              key,
+              labels: [{ id: null, name: "银行公告" }],
+              roundup: {
+                topic: recurring ? "甲银行净流入" : title,
+                section: null,
+                people: [],
+                organizations: [],
+                event: {
+                  anchor,
+                  subject,
+                  action,
+                  sameEvent,
+                  recurring,
+                  occurrence: recurring ? anchor.match(/2026年12月[34]日/u)![0] : null,
+                },
+              },
+            }
+          }),
+        })
+      },
+    })
+    expect(calls).toBe(1)
+    const profiles = db
+      .prepare(
+        `SELECT t.item_id,p.topic_id,p.event_state FROM content_tag_items t
+      JOIN content_tag_roundup_profiles p USING(owner_id,identity_key,fingerprint) ORDER BY item_id`,
+      )
+      .all()
+    expect(profiles.map((r) => r.event_state)).toEqual([
+      "event",
+      "event",
+      "event",
+      "pending",
+      "event",
+      "pending",
+      "pending",
+    ])
+    expect(profiles[0]!.topic_id).toBe(profiles[2]!.topic_id)
+    expect(profiles[0]!.topic_id).not.toBe(profiles[1]!.topic_id)
+    expect(tags.query(items).map((row) => row.roundupState)).toEqual(
+      profiles.map((r) => r.event_state),
+    )
+    expect(tags.claim()).toEqual([])
+  })
+
+  it("双向引用只有在双方独立证明同一动作和细节时才能恢复整个组", async () => {
+    const { tags, aiConfig, db } = setup(0)
+    const cases = [
+      ["甲公司召回产品，涉及版本v2.1。", "召回产品", 1],
+      ["在版本v2.1中，甲公司召回产品。", "召回产品", 0],
+      ["甲公司说明召回产品的退费办法。", "召回产品", 0],
+      ["甲公司暂停交易，涉及100万元。", "暂停交易", 4],
+      ["甲公司恢复交易，涉及100万元。", "恢复交易", 3],
+      ["甲公司召回旧款，更换费50万元。", "召回旧款", 5],
+      ["甲公司召回新款，更换费50万元。", "召回新款", 99],
+    ] as const
+    tags.prefetchUnread(cases.map(([content], i) => ({ ...entry(String(i)), content })))
+    await runContentTagWorker({
+      tags,
+      aiConfig,
+      runtimeDir: "/tmp/unused-reciprocal",
+      signal: new AbortController().signal,
+      execute: async <T>(options: CodexJsonOptions<T>) =>
+        response<T>({
+          items: inputRows(options.prompt).map(({ key }, i) => {
+            const [anchor, action, to] = cases[i]!
+            return {
+              key,
+              labels: [{ id: null, name: "甲公司公告" }],
+              roundup: {
+                topic: "甲公司业务公告",
+                section: null,
+                people: [],
+                organizations: ["甲公司"],
+                event: {
+                  anchor,
+                  subject: "甲公司",
+                  action,
+                  sameEvent: `article:${to}`,
+                  recurring: false,
+                  occurrence: null,
+                },
+              },
+            }
+          }),
+        }),
+    })
+    const rows = db
+      .prepare(
+        `SELECT p.topic_id,p.event_state FROM content_tag_items i
+      JOIN content_tag_roundup_profiles p USING(owner_id,identity_key,fingerprint) ORDER BY i.item_id`,
+      )
+      .all()
+    expect(rows.map((r) => r.event_state)).toEqual([
+      "event",
+      "event",
+      "event",
+      "pending",
+      "pending",
+      "pending",
+      "pending",
+    ])
+    expect(new Set(rows.slice(0, 3).map((r) => r.topic_id)).size).toBe(1)
   })
 
   it("领取相同原文的其他来源不会跨批重复计费", () => {

@@ -137,8 +137,8 @@ export class ProcessingTrial {
             .join("\n\n"),
           status: cards.length ? ("hide" as const) : ("keep" as const),
           reason: cards.length
-            ? "原文将合并到汇总并标为已读"
-            : "当前标签和规则范围内尚无可汇总的条目",
+            ? "原文确认加入事件汇总后，将在主时间线隐藏并标为已读"
+            : "当前规则范围内尚无已确认的同事件资料",
           facts: [],
           policy: {},
         })
@@ -415,6 +415,7 @@ export class ProcessingTrial {
         decision,
         entry: input.body,
         purpose: "preview",
+        sharedReading: (entry) => store.contentTags.sharedReading(entry),
         text,
         aiConfig: this.options.aiConfig,
         runtimeDir: this.options.runtimeDir,

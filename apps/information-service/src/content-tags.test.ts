@@ -301,8 +301,11 @@ describe("独立内容标签缓存和候选范围", () => {
                 key: "0",
                 labels: [{ id: null, name: "Google 发布 Gemini Decision 1" }],
                 roundup: {
-                  topic: "Gemini Decision 1发布",
-                  section: "产品公告",
+                  // 缓存测试只提供列表材料，模型同时返回事件待判。
+                  topic: null,
+                  event: null,
+                  needsEvidence: true,
+                  section: null,
                   people: [],
                   organizations: ["Google"],
                 },

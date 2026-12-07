@@ -42,6 +42,16 @@ describe("X 材料完整性保护", () => {
       }),
     ).toEqual(["links"])
   })
+  // 文字用指示词依赖配图时，等图像材料准备好再决定是否入组。
+  it("指向配图的简短原帖保留待判，沿用已有的图片核验", () => {
+    const post = { ...entry, content: "这个时候该拿出这张神图了。", imageCount: 1 }
+    expect(missingMaterialContext(post)).toEqual(["images"])
+    expect(missingMaterialContext({ ...post, context: { images: "complete" } })).toEqual([])
+    expect(
+      missingMaterialContext({ ...post, content: "公司公告已公开招标。", imageCount: 1 }),
+    ).toEqual([])
+  })
+
   it("普通status链接与推荐串文不代表引用或线程缺失", () => {
     expect(
       missingMaterialContext({

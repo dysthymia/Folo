@@ -66,7 +66,12 @@ function sourceStreams(sources: Source[]): Stream[] {
   return groups.map((group) => ({ sources: group, exhausted: false, entries: [] }))
 }
 
-async function nextPage(stream: Stream, reader: UnreadReader, signal: AbortSignal) {
+async function nextPage(
+  stream: Stream,
+  reader: UnreadReader,
+  signal: AbortSignal,
+  withContent: boolean,
+) {
   if (stream.sources[0]?.kind === "inbox") {
     // 邮箱接口没有正序。只有完整读取有界未读目录后才能参与全局时间排序。
     let cursor: string | undefined
@@ -84,7 +89,12 @@ async function nextPage(stream: Stream, reader: UnreadReader, signal: AbortSigna
     throw new Error("unread_inbox_limit")
   }
   for (const limit of [PAGE_SIZE, 100]) {
-    const page = await reader.unreadPage(stream.sources, { cursor: stream.cursor, limit, signal })
+    const page = await reader.unreadPage(stream.sources, {
+      cursor: stream.cursor,
+      limit,
+      signal,
+      ...(withContent && { withContent }),
+    })
     if (page.some((row, index) => index > 0 && time(page[index - 1]!) > time(row))) {
       throw new Error("unread_page_order")
     }
@@ -102,6 +112,7 @@ async function nextPage(stream: Stream, reader: UnreadReader, signal: AbortSigna
 /** 逐页合并不同来源的最早未读，只有覆盖到的部分交给规则队列。 */
 export class ContentUnreadPrefetch {
   private version = ""
+  private roundupSources = new Set<string>()
   private views: ViewScan[] = []
   private streams: Stream[] = []
   private viewOffset = 0
@@ -190,7 +201,14 @@ export class ContentUnreadPrefetch {
           const slice = missing.slice(i, i + Math.min(readsLeft, 4))
           readsLeft -= slice.length
           const pages = await Promise.allSettled(
-            slice.map((stream) => nextPage(stream, reader, signal)),
+            slice.map((stream) =>
+              nextPage(
+                stream,
+                reader,
+                signal,
+                stream.sources.some((source) => this.roundupSources.has(source.key)),
+              ),
+            ),
           )
           pages.forEach((page, index) => {
             if (page.status === "fulfilled") Object.assign(slice[index]!, page.value)
@@ -300,7 +318,14 @@ export class ContentUnreadPrefetch {
     })
     const pages = await Promise.allSettled(
       groups.map((sources) =>
-        reader.unreadPage(sources, { limit: PAGE_SIZE, signal, sortOrder: "desc" }),
+        reader.unreadPage(sources, {
+          limit: PAGE_SIZE,
+          signal,
+          sortOrder: "desc",
+          ...(sources.some((source) => this.roundupSources.has(source.key)) && {
+            withContent: true,
+          }),
+        }),
       ),
     )
     const replaced = new Set(groups.flatMap((group) => group.map(({ key }) => key)))
@@ -354,6 +379,7 @@ export class ContentUnreadPrefetch {
     this.viewOffset = 0
     this.recentStreams = []
     this.sourceViews.clear()
+    this.roundupSources.clear()
     this.recentOffset = 0
     this.recentAt = now + INTERVAL
     this.recentRequestsLeft = 0
@@ -372,10 +398,17 @@ export class ContentUnreadPrefetch {
       return [
         { ...rule, actions },
         ...actions.flatMap((action) =>
-          "scope" in action ? [{ ...rule, when: action.scope, actions }] : [],
+          "scope" in action ? [{ ...rule, when: action.scope, actions: [action] }] : [],
         ),
       ]
     })
+    // 只在汇总涉及的来源页请求随页正文，沿用现有页数和容量，不逐帖补抓。
+    this.roundupSources = new Set(
+      resolveRuleSourceKeys(
+        this.store,
+        rules.filter((rule) => rule.actions.some((action) => action.type === "group_entries")),
+      ),
+    )
     const allowed = new Set(resolveRuleSourceKeys(this.store, rules))
     this.streams = sourceStreams(this.store.sources().filter((source) => allowed.has(source.key)))
     const byView = new Map<number, Stream[]>()

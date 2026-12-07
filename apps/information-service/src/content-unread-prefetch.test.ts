@@ -73,6 +73,50 @@ const entry = (source: Source, id: string, offset: number): SourceEntry => ({
 })
 
 describe("最早未读后台预取", () => {
+  it("在汇总来源的既有分页内索取正文，其他来源仍走原分页，两者都只请求一次", async () => {
+    const store = fixture()
+    const draft = store.automation.draft()
+    const social = { ...sources[1]!, category: "汇总来源" }
+    store.replaceSources([sources[0]!, social, sources[2]!])
+    const when = {
+      anyOf: [
+        { allOf: [{ field: "category" as const, operator: "eq" as const, value: "汇总来源" }] },
+      ],
+    }
+    const saved = store.automation.saveDraft(
+      {
+        ...draft.config,
+        rules: [
+          ...draft.config.rules,
+          {
+            ...draft.config.rules[0]!,
+            id: "roundup",
+            order: 1,
+            name: "事件汇总",
+            when,
+            actions: [{ type: "group_entries", engine: "content", scope: when }],
+          },
+        ],
+      },
+      draft.revision,
+    )
+    store.automation.publish(saved.revision, { mode: "future" }, randomUUID())
+    const unreadPage = vi.fn(async (group: readonly Source[], _page: PageOptions) => [
+      entry(group[0]!, group[0]!.id, 10),
+    ])
+    const prefetch = new ContentUnreadPrefetch(store, async () => ({
+      session: async () => ({ ownerId: "owner", expiresAt: null }),
+      unreadPage,
+    }))
+    await prefetch.run(signal, now)
+    expect(
+      unreadPage.mock.calls.map(([group, page]) => [group[0]!.id, page.withContent]).sort(),
+    ).toEqual([
+      ["1", undefined],
+      ["2", true],
+    ])
+  })
+
   it("隐藏的旧未读订阅不进入抓取范围，仍预取可见订阅", async () => {
     const store = fixture()
     const hidden = { ...sources[0]!, hideFromTimeline: true }

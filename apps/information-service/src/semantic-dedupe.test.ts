@@ -1118,3 +1118,74 @@ it.each(["equivalent", "first_contains_second", "second_contains_first"] as cons
     ).toBe("incomplete")
   },
 )
+
+it("事件通道只折叠双向等价，允许模型在等价稿中保留更清晰的后发原文", () => {
+  const short = {
+    ...entry("short", "星河项目开放申请", at(0)),
+    content: "星河计划开放报名，限十家。",
+  }
+  const original = {
+    ...entry("original", "星河项目开放申请", at(1)),
+    content: "星河计划现在开放申请，本次名额为十家。",
+  }
+  const [pair] = getSemanticDuplicateCandidates([short, original])
+  const equivalent = {
+    pairKey: pair!.pairKey,
+    relation: "equivalent" as const,
+    coveringEntryId: "original",
+    uniqueFacts: [],
+    reason: "同一公告，报名条件和名额相同。",
+    confidence: 0.99,
+  }
+  expect(
+    normalizeSemanticDuplicateOutput([pair!], { results: [equivalent] }, true)[0],
+  ).toMatchObject({
+    duplicate: true,
+    keepEntryId: "original",
+    hideEntryId: "short",
+  })
+  const extra = "主办方随后称改为十二家。"
+  original.content += extra
+  const contains = {
+    ...equivalent,
+    relation: "contains" as const,
+    uniqueFacts: [{ entryId: "original", quote: extra }],
+  }
+  expect(normalizeSemanticDuplicateOutput([pair!], { results: [contains] }, true)[0]).toMatchObject(
+    {
+      duplicate: false,
+      keepEntryId: null,
+      hideEntryId: null,
+      status: "decided",
+    },
+  )
+})
+
+it("即使模型误判等价，也保留百分比或金额冲突；等值换算可以折叠", () => {
+  const first = { ...entry("a", "星河新公告", at(0)), content: "星河新增 1.5 亿美元，涨幅为 8%。" }
+  const second = {
+    ...entry("b", "星河新公告", at(1)),
+    content: "星河新增 150 million USD，涨幅为 9%。",
+  }
+  const [pair] = getSemanticDuplicateCandidates([first, second])
+  const normalize = () =>
+    normalizeSemanticDuplicateOutput(
+      [pair!],
+      {
+        results: [
+          {
+            pairKey: pair!.pairKey,
+            relation: "equivalent",
+            coveringEntryId: null,
+            uniqueFacts: [],
+            reason: null,
+            confidence: 0.99,
+          },
+        ],
+      },
+      true,
+    )[0]
+  expect(normalize()).toMatchObject({ status: "uncertain", duplicate: false })
+  second.content = "星河新增 150 million USD，涨幅为 8.0%。"
+  expect(normalize()).toMatchObject({ status: "decided", duplicate: true })
+})

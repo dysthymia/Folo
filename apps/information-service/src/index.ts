@@ -456,7 +456,7 @@ async function main() {
               nextHiddenReadCheck = now + 5_000
               // 另一进程在初始化期间改库时会推迟激活，等下轮再确认，避免在队列就绪前吞掉回执。
               if (!activateHiddenReads()) return
-              // 先固定形成汇总时的成员，再同步官方读态，避免回写后旧未读原文从组里掉出。
+              // 确认事件卡成员并同步新入组原文的已读状态，卡片由阅读操作单独标读。
               store.contentRoundups.confirmMembers()
               const result = await syncNewHiddenReads({
                 ownerId: () => store.ownerId,

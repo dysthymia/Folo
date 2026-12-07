@@ -72,6 +72,19 @@ vi.mock("./ContentStoryArticle", () => ({
     return <div data-content-story={storyId} />
   },
 }))
+// 用真实回调时机模拟汇总正文就绪，隔离详情组件的网络依赖。
+vi.mock("./ContentRoundupArticle", () => ({
+  ContentRoundupArticle: ({
+    storyId,
+    onReady,
+  }: {
+    storyId: string
+    onReady: (revision: number) => void
+  }) => {
+    mocks.digestReady = onReady
+    return <div data-content-roundup={storyId} />
+  },
+}))
 vi.mock("./StoryDigestPanel", () => ({
   StoryDigestPanel: ({
     storyId,
@@ -187,6 +200,26 @@ describe("统一原生正文", () => {
       { read: true },
     )
   })
+  it("独立综述正文先完成、读态后返回时仍确认实际展示版本一次", async () => {
+    mocks.reader.target = { kind: "story", storyId: "cts_direct" }
+    mocks.reader.storyId = "cts_direct"
+    const render = () => (
+      <MemoryRouter initialEntries={["/story/cts_direct"]}>
+        <NativeReaderContent entryId="" />
+      </MemoryRouter>
+    )
+    await act(() => root.render(render()))
+    await act(() => mocks.digestReady?.(3))
+    expect(mocks.reader.mutateItem).not.toHaveBeenCalled()
+    mocks.reader.mutationTarget = { kind: "story", storyId: "cts_direct", revision: 4 }
+    await act(() => root.render(render()))
+    expect(mocks.reader.mutateItem).toHaveBeenCalledExactlyOnceWith(
+      { kind: "story", storyId: "cts_direct", revision: 3 },
+      { read: true },
+    )
+    await act(() => root.render(render()))
+    expect(mocks.reader.mutateItem).toHaveBeenCalledTimes(1)
+  })
   it("私人Story不使用官方EntryContent", async () => {
     mocks.reader.target = { kind: "story", storyId: "private-story" }
     mocks.reader.storyId = "private-story"
@@ -200,6 +233,32 @@ describe("统一原生正文", () => {
     expect(host.querySelector('[data-story="private-story"]')).not.toBeNull()
     expect(mocks.original).not.toHaveBeenCalled()
     expect(mocks.sdkEntry).not.toHaveBeenCalled()
+  })
+  it("汇总显示独立正文，只确认实际展示的修订，不误用综述或原文入口", async () => {
+    const id = "ctr_local"
+    mocks.reader.target = { kind: "story", storyId: id }
+    mocks.reader.storyId = id
+    mocks.reader.mutationTarget = { kind: "story", storyId: id, revision: 2 }
+    await act(() =>
+      root.render(
+        <MemoryRouter>
+          <NativeReaderContent entryId="" />
+        </MemoryRouter>,
+      ),
+    )
+    expect(host.querySelector('[data-content-roundup="ctr_local"]')).not.toBeNull()
+    expect(host.querySelector("[data-content-story], [data-story]")).toBeNull()
+    expect(host.textContent).not.toContain("processing.generated.tools")
+    expect(mocks.reader.mutateItem).not.toHaveBeenCalled()
+    await act(() => {
+      mocks.digestReady?.(4)
+      mocks.digestReady?.(4)
+    })
+    expect(mocks.reader.mutateItem).toHaveBeenCalledExactlyOnceWith(
+      { kind: "story", storyId: id, revision: 4 },
+      { read: true },
+    )
+    expect(mocks.original).not.toHaveBeenCalled()
   })
   it("原文正文在没有虚拟行时独立订阅SDK读态与收藏", async () => {
     mocks.reader.active = true

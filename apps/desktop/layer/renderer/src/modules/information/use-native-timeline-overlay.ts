@@ -107,12 +107,20 @@ export function useNativeTimelineOverlay(
     () => new Map(publications.value?.items.map((item) => [item.storyId, item])),
     [publications.value],
   )
-  const coverage = useMemo(
-    () => (mode === "processed" ? (publications.value?.coverage ?? []) : []),
-    [mode, publications.value],
+  const collectionOnly = query?.collectedOnly || query?.mode === "collections"
+  const coverage = useMemo(() => {
+    if (mode !== "processed" || !publications.value) return []
+    // 按当前范围的已发布成员隐藏原文，卡片的读态和所在页只影响卡片本身。
+    return publications.value.coverage.filter(({ storyId, revision }) => {
+      if (!isContentRoundup(storyId)) return true
+      const card = publishedById.get(storyId)
+      return card?.revision === revision && (!collectionOnly || card.collected === true)
+    })
+  }, [mode, publications.value, publishedById, collectionOnly])
+  const covered = useMemo(
+    () => coveredTimelineEntryKeys(coverage, new Map(inventory.map((item) => [item.id, item]))),
+    [coverage, inventory],
   )
-  // 首次固定库存只应用已有的综述覆盖，汇总等双流共同确认卡片可达后再隐藏。
-  const covered = useMemo(() => coveredTimelineEntryKeys(coverage), [coverage])
   const visibleIds = useMemo(() => new Set(entries.entriesIds), [entries.entriesIds])
   const originals = useMemo(
     () => inventory.filter((item) => visibleIds.has(item.id)),
@@ -127,7 +135,6 @@ export function useNativeTimelineOverlay(
       reader?.failed || !reader?.page ? [] : reader.items.filter((item) => item.kind === "story"),
     [reader?.failed, reader?.page, reader?.items],
   )
-  const collectionOnly = query?.collectedOnly || query?.mode === "collections"
   const canAddStory = useCallback(
     // 收藏状态缺失时，综述不属于收藏筛选结果。
     (item: GeneratedReaderItem) =>
@@ -178,26 +185,12 @@ export function useNativeTimelineOverlay(
   const pages = entries.paginationPageCount ?? 0
   const stories = reader?.items.length ?? 0
   const current = snapshot?.key === key ? snapshot : null
-  const readRoundupsInRange = useMemo(() => {
-    if (!current || mode !== "processed" || !query?.unreadOnly || collectionOnly) return []
-    // 汇总与原文的读态独立同步；覆盖仍随规则、搜索范围和当前双流页尾变化。
-    const end = Math.min(current.frame.originalEnd, current.frame.storyEnd)
-    return (
-      publications.value?.items.filter(
-        (item) =>
-          isContentRoundup(item.storyId) &&
-          item.read === true &&
-          timelinePosition(item.publishedAt, sortOrder) <= end,
-      ) ?? []
-    )
-  }, [current, mode, query?.unreadOnly, collectionOnly, publications.value, sortOrder])
   const processedFrame = useMemo(() => {
     if (!current) return null
     const rawIds = new Set(entries.rawEntryIds ?? entries.entriesIds)
     return applyTimelineProcessing(current.frame, {
       stories: [...publishedById.values()],
       coverage,
-      readRoundupsInRange,
       authoritative: publications.value !== null,
       isEntryHidden: entries.isEntryHidden ?? ((id) => rawIds.has(id) && !visibleIds.has(id)),
       sortOrder,
@@ -212,7 +205,6 @@ export function useNativeTimelineOverlay(
     publishedById,
     publications.value,
     coverage,
-    readRoundupsInRange,
     sortOrder,
     canAddStory,
   ])
@@ -483,8 +475,7 @@ export function useNativeTimelineOverlay(
     selectedCollected: currentRoundup
       ? reader.selectedCollected
       : (selected?.collected ?? reader.selectedCollected),
-    updatesAvailable:
-      !!frame && timelineHasUpdates(frame, originals, coverage, readRoundupsInRange),
+    updatesAvailable: !!frame && timelineHasUpdates(frame, originals, coverage),
     hasNextPage,
     loading:
       fillingEmpty ||

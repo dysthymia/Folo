@@ -1,29 +1,30 @@
 import type { DatabaseSync } from "node:sqlite"
 
-// changed 由调用方限定在当前账号和这次需要重算的主题。两个分支使用各自的主题索引。
-// 有判定的原文只进一个主汇总；明确无主主题的简报也不会被旧的细标签重新拉进来。
-export const roundupMemberRefs = `refs(owner_id,label_id,source_key,item_id,read_state,published_at) AS (
-  SELECT m.owner_id,m.label_id,m.source_key,m.item_id,m.read_state,m.published_at
-    FROM changed c CROSS JOIN content_tag_members m ON m.owner_id=:owner AND m.label_id=c.label_id
-    JOIN content_tag_items t ON t.owner_id=m.owner_id AND t.source_key=m.source_key AND t.item_id=m.item_id
-    WHERE t.status='ready' AND NOT EXISTS (SELECT 1 FROM content_tag_roundup_profiles p
-      WHERE p.owner_id=t.owner_id AND p.identity_key=t.identity_key AND p.fingerprint=t.fingerprint)
-  UNION ALL
-  SELECT t.owner_id,p.topic_id,t.source_key,t.item_id,t.read_state,t.published_at
+// 新成员必须有已核实的事件归属。旧主题用以账号和主题开头的主键定点读取凭据；来源索引用于样本反查。
+export const roundupMemberRefs = `refs(owner_id,label_id,source_key,item_id,read_state,published_at,is_event,reading) AS (
+  SELECT t.owner_id,p.topic_id,t.source_key,t.item_id,t.read_state,t.published_at,1,p.reading_evidence
     FROM changed c CROSS JOIN content_tag_roundup_profiles p ON p.owner_id=:owner AND p.topic_id=c.label_id
     CROSS JOIN content_tag_items t ON t.owner_id=p.owner_id AND t.identity_key=p.identity_key
       AND t.fingerprint=p.fingerprint AND t.status='ready'
+    WHERE p.event_state='event' AND p.event_material_version=json_extract(t.payload,'$.roundupMaterial.version')
+  UNION ALL
+  SELECT DISTINCT t.owner_id,c.label_id,t.source_key,t.item_id,t.read_state,t.published_at,0,NULL
+    FROM changed c CROSS JOIN content_roundup_confirmed old INDEXED BY sqlite_autoindex_content_roundup_confirmed_1 ON old.owner_id=:owner AND old.label_id=c.label_id
+    JOIN content_tag_items t ON t.owner_id=old.owner_id AND t.source_key=old.source_key AND t.item_id=old.item_id
+      AND t.fingerprint=old.fingerprint AND t.status='ready'
+    LEFT JOIN content_tag_roundup_profiles p ON p.owner_id=t.owner_id AND p.identity_key=t.identity_key AND p.fingerprint=t.fingerprint
+    WHERE p.event_state IS NULL AND (p.topic_id=c.label_id OR (p.identity_key IS NULL AND EXISTS (
+      SELECT 1 FROM content_tag_members m WHERE m.owner_id=t.owner_id AND m.source_key=t.source_key
+        AND m.item_id=t.item_id AND m.label_id=c.label_id)))
 )`
 
-// 试运行从样本的实际归属出发，与正式投影使用相同的新旧资料边界。
+// 试运行仅在样本获证实的事件或已发布的旧归属内取候选。
 export const sampleRoundupTopics = `sample AS (
   SELECT * FROM content_tag_items WHERE owner_id=:owner AND source_key=:source AND item_id=:item AND status='ready'
-), profile AS (
-  SELECT p.topic_id FROM sample t JOIN content_tag_roundup_profiles p USING(owner_id,identity_key,fingerprint)
 ), changed(label_id) AS (
-  SELECT topic_id FROM profile WHERE topic_id IS NOT NULL
-  UNION ALL SELECT m.label_id FROM sample t JOIN content_tag_members m USING(owner_id,source_key,item_id)
-    WHERE NOT EXISTS (SELECT 1 FROM profile)
+  SELECT p.topic_id FROM sample t JOIN content_tag_roundup_profiles p USING(owner_id,identity_key,fingerprint)
+    WHERE p.event_state='event' AND p.event_material_version=json_extract(t.payload,'$.roundupMaterial.version') AND p.topic_id IS NOT NULL
+  UNION SELECT old.label_id FROM sample t JOIN content_roundup_confirmed old USING(owner_id,source_key,item_id,fingerprint)
 )`
 
 /** 将新旧归属的变更通知已有的增量投影；阅读状态始终取原文现有记录。 */

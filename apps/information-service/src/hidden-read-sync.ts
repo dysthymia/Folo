@@ -44,8 +44,9 @@ export class HiddenReadOutbox {
       );
 
       -- 跟随提交成功的隐藏方，排队记录与去重结果一起落库。
-      CREATE TRIGGER IF NOT EXISTS hidden_read_new_duplicate AFTER UPDATE OF duplicate ON content_dedupe_pairs
-      WHEN NEW.duplicate=1 AND OLD.duplicate=0
+      DROP TRIGGER IF EXISTS hidden_read_new_duplicate;
+      CREATE TRIGGER IF NOT EXISTS hidden_read_new_duplicate_v2 AFTER UPDATE OF duplicate ON content_dedupe_pairs
+      WHEN NEW.duplicate=1 AND OLD.duplicate=0 AND NEW.roundup_protected=0
       BEGIN
         INSERT OR IGNORE INTO hidden_read_outbox(owner_id,source_key,item_id,reason)
         SELECT i.owner_id,i.source_key,i.item_id,'dedupe'
@@ -56,8 +57,10 @@ export class HiddenReadOutbox {
           AND NOT EXISTS (SELECT 1 FROM hidden_read_baseline b WHERE b.owner_id=i.owner_id AND b.item_id=i.item_id);
       END;
 
-      -- 执行器首次确认汇总成员时与折叠一起入队。读过、历史排除或已发送的原文不重复写回。
-      CREATE TRIGGER IF NOT EXISTS hidden_read_roundup_members AFTER INSERT ON content_roundup_confirmed
+      -- 首次入组是新的隐藏动作，原文曾命中过其他规则也要处理。已有成员和成功回执不重放。
+      DROP INDEX IF EXISTS hidden_read_sendable;
+      DROP TRIGGER IF EXISTS hidden_read_roundup_members;
+      CREATE TRIGGER IF NOT EXISTS hidden_read_roundup_members_v2 AFTER INSERT ON content_roundup_confirmed
       WHEN NEW.initial_read=0
       BEGIN
         INSERT OR IGNORE INTO hidden_read_outbox(owner_id,source_key,item_id,reason)
@@ -67,7 +70,6 @@ export class HiddenReadOutbox {
             AND t.item_id=NEW.item_id AND t.read_state=0
         )
         AND EXISTS (SELECT 1 FROM hidden_read_activation a WHERE a.owner_id=NEW.owner_id)
-        AND NOT EXISTS (SELECT 1 FROM hidden_read_baseline b WHERE b.owner_id=NEW.owner_id AND b.item_id=NEW.item_id)
         AND NOT EXISTS (SELECT 1 FROM hidden_read_outbox q WHERE q.owner_id=NEW.owner_id AND q.item_id=NEW.item_id AND q.done=1);
       END;
 

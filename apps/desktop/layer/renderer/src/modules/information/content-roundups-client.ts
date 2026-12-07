@@ -15,6 +15,15 @@ const contentRoundupSchema = z.object({
       title: z.string(),
       description: z.string(),
       sourceTitle: z.string(),
+      // 旧详情无标记时同样逐篇展示；新服务只标出同卡已有代表的确证重复。
+      duplicateOf: z.string().optional(),
+      readingKind: z
+        .enum(["report", "development", "correction", "analysis", "reaction", "context"])
+        .optional(),
+      importantUpdate: z.boolean().optional(),
+      related: z.boolean().optional(),
+      highlight: z.string().optional(),
+      read: z.boolean().nullish(),
       // 兼容尚未返回成员标签的旧版详情。
       labels: contentTagLabelsSchema.default([]),
       // 旧汇总未分组，新汇总的个别资料也可能没有小标题。

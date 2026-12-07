@@ -1699,6 +1699,7 @@ async function publishDecision(
       decision,
       entry: input.body,
       text: originalText,
+      sharedReading: (entry) => options.store.contentTags.sharedReading(entry),
       aiConfig: options.aiConfig,
       runtimeDir: options.runtimeDir,
       signal: options.signal,

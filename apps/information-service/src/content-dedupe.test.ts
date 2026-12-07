@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { DatabaseSync } from "node:sqlite"
 
@@ -7,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import type { CodexJsonOptions } from "./codex"
 import type { ContentDedupePair } from "./content-dedupe"
 import { ContentDedupeStore, contentDedupeTitleKeySql } from "./content-dedupe"
-import { contentDedupeEvidence } from "./content-dedupe-evidence"
+import { contentDedupeEventEvidence, contentDedupeEvidence } from "./content-dedupe-evidence"
 import { contentDedupeReadingPolicy, runContentDedupeWorker } from "./content-dedupe-worker"
 import type { ContentTagEntry } from "./content-tags"
 import { ContentTagStore } from "./content-tags"
@@ -107,7 +108,11 @@ const positive = (
   hide = pair.items[1],
 ): SemanticDuplicateEvaluation => {
   // 这类存储测试模拟已核验全文后的模型输出，缺失材料保护另行测试。
-  for (const item of pair.items) item.material ??= { ...item.entry, content: "完整正文" }
+  for (const item of pair.items)
+    item.material ??= {
+      ...item.entry,
+      content: "北望大学校务会以八票通过新校长任命，并公布九月一日履职。",
+    }
   return {
     pairKey: pair.key,
     duplicate: true,
@@ -198,16 +203,8 @@ it.each(["corrected", "repeated-conflict", "different"] as const)(
     }
     await runContentDedupeWorker(options)
     const roles = store.contentDedupe.roles()
-    if (outcome === "corrected") {
-      expect(roles).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({ itemId: long.id, kind: "keeper", relatedEntryIds: [short.id] }),
-          expect.objectContaining({ itemId: short.id, kind: "merged", relatedEntryIds: [long.id] }),
-        ]),
-      )
-    } else {
-      expect(roles).toEqual([])
-    }
+    // 即便一次有限补判确认了单向完整包含，新增的实际数字仍须作为独立报道保留。
+    expect(roles).toEqual([])
     const expectedCalls = outcome === "different" ? 1 : 2
     expect(prompts).toHaveLength(expectedCalls)
     expect(prompts[1]?.includes("前次结果的文章身份或引文归属冲突") ?? false).toBe(
@@ -220,6 +217,77 @@ it.each(["corrected", "repeated-conflict", "different"] as const)(
 )
 
 describe("标签驱动的独立去重", () => {
+  it("角色轮询只在有效关系改变时返回列表，恢复、事务回滚和切换账号均立即生效", () => {
+    const { tag, dedupe, db, changeOwner } = setup()
+    tag(entry("a"))
+    tag(entry("b"))
+    dedupe.plan(now)
+    const pair = dedupe.claim(now)[0]!
+    const empty = dedupe.roleUpdates("")
+    tag(entry("independent"), ["独立主题"])
+    expect(dedupe.roleUpdates(empty.version)).toEqual({ version: empty.version, unchanged: true })
+    dedupe.finish(pair, positive(pair))
+    const merged = dedupe.roleUpdates(empty.version)
+    expect(merged.roles?.some((role) => role.kind === "merged")).toBe(true)
+    const keeper = dedupe.roles().find((role) => role.kind === "keeper")!
+    const group = dedupe.group(keeper.inputSeq, { offset: 0, limit: 20 })
+    // 临时恢复不能污染回滚后的已确认版本；真正提交后立即通知原生时间线。
+    db.exec("BEGIN")
+    dedupe.restore(group.members[0]!.inputSeq!, group.fingerprint)
+    expect(dedupe.roleUpdates(merged.version).roles?.some((role) => role.kind === "restored")).toBe(
+      true,
+    )
+    db.exec("ROLLBACK")
+    expect(dedupe.roleUpdates(merged.version)).toEqual({ version: merged.version, unchanged: true })
+    dedupe.restore(group.members[0]!.inputSeq!, group.fingerprint)
+    const restored = dedupe.roleUpdates(merged.version)
+    expect(restored.roles?.some((role) => role.kind === "restored")).toBe(true)
+    changeOwner("other")
+    expect(dedupe.roleUpdates(restored.version).roles).toEqual([])
+  })
+
+  it("按 List 成员判断的角色在来源移出 List 后立即重新校验", () => {
+    const store = new Store(":memory:")
+    try {
+      store.bindOwner("owner")
+      enableContentDedupe(store)
+      const scope: ConditionSet = {
+        anyOf: [{ allOf: [{ field: "list_id", operator: "in", value: ["watch"] }] }],
+      }
+      const draft = store.automation.draft()
+      const saved = store.automation.saveDraft(
+        {
+          ...draft.config,
+          rules: draft.config.rules.map((rule) => ({
+            ...rule,
+            when: scope,
+            actions: [{ type: "ai_dedupe", engine: "content", scope }],
+          })),
+        },
+        draft.revision,
+      )
+      store.automation.publish(saved.revision, { mode: "future" }, randomUUID())
+      const membership = (ids: string[]) =>
+        store.sourceSync.saveListMembership(
+          "list/watch",
+          { feedIds: ids, complete: true, ownerId: "owner" },
+          new Date(now).toISOString(),
+        )
+      membership(["news"])
+      const includedQueueVersion = store.contentAutomation.dedupeQueueVersion()
+      const first = store.contentDedupe.roleUpdates("")
+      const allowed = () =>
+        store.contentAutomation.readingSnapshot().allowsPair("dedupe", entry("a"), entry("b"))
+      expect(allowed()).toBe(true)
+      membership([])
+      expect(store.contentAutomation.dedupeQueueVersion()).not.toBe(includedQueueVersion)
+      expect(store.contentDedupe.roleUpdates(first.version)).toHaveProperty("roles")
+      expect(allowed()).toBe(false)
+    } finally {
+      store.close()
+    }
+  })
+
   it("历史未读及近48小时已读参加，过期已读、未知读态和不同标签不参加", () => {
     const { tag, dedupe } = setup()
     tag(entry("old-unread", { publishedAt: "2020-01-01T00:00:00Z" }))
@@ -334,7 +402,7 @@ describe("标签驱动的独立去重", () => {
   })
 })
 
-it("已读只作参考：等价保留已读，未读有新增信息时双方保留", () => {
+it("已读只作参考：优先保留最佳原文，不能把仍未读的代表反向折叠", () => {
   const { tag, dedupe } = setup()
   tag(entry("read", { read: true }))
   tag(entry("unread"))
@@ -343,10 +411,8 @@ it("已读只作参考：等价保留已读，未读有新增信息时双方保�
   for (const item of pair.items) item.material = { ...item.entry, content: "完整原文" }
   const read = pair.items.find((item) => item.entry.read)!
   const unread = pair.items.find((item) => !item.entry.read)!
-  expect(contentDedupeReadingPolicy(pair, positive(pair, unread, read))).toMatchObject({
-    keepEntryId: "read",
-    hideEntryId: "unread",
-  })
+  expect(contentDedupeReadingPolicy(pair, positive(pair, read, unread)).hideEntryId).toBe("unread")
+  expect(contentDedupeReadingPolicy(pair, positive(pair, unread, read)).duplicate).toBe(false)
   expect(
     contentDedupeReadingPolicy(pair, {
       ...positive(pair, unread, read),
@@ -484,7 +550,7 @@ it("完整正文相同不调用模型，缺正文或提取失败不隐藏且不�
   store.bindOwner("owner")
   enableContentDedupe(store)
   for (const id of ["a", "b"]) {
-    store.contentTags.enqueue([entry(id)], now)
+    store.contentTags.enqueue([entry(id, { title: "OpenRouter 发布循环防护功能" })], now)
     store.contentTags.finish(store.contentTags.claim(now)[0]!, [
       { id: null, name: "OpenRouter循环防护" },
     ])
@@ -492,7 +558,7 @@ it("完整正文相同不调用模型，缺正文或提取失败不隐藏且不�
   const reader = {
     detail: vi.fn(async (_source: unknown, value: SourceEntry) => ({
       ...value,
-      content: "<p>同一篇完整正文</p>",
+      content: "<p>OpenRouter 宣布在十二月发布循环防护功能，用户可以在设置页启用。</p>",
     })),
     hydrateLinkedMaterials: vi.fn(async (value: SourceEntry) => value),
   }
@@ -597,7 +663,7 @@ describe("同标题快速通道", () => {
     const reader = {
       detail: vi.fn(async (_source: unknown, value: SourceEntry) => ({
         ...value,
-        content: `<p>完整报道：信贷金额为${same || value.id === "a" ? "1.5" : "15"}亿美元。</p>`,
+        content: `<p>本次公布的企业信贷计划明确说明，获批项目对应的信贷金额为${same || value.id === "a" ? "1.5" : "15"}亿美元。</p>`,
       })),
       hydrateLinkedMaterials: async (value: SourceEntry) => value,
     }
@@ -854,4 +920,752 @@ it("先领取最早未读参与的比较，仍维持每批三对上限", () => {
   expect(
     pairs.slice(0, 2).every((pair) => pair.items.every((item) => item.entry.id.startsWith("old-"))),
   ).toBe(true)
+})
+
+it("diagnostic: unrelated content row must not regenerate queue with article-level rules", () => {
+  const store = new Store(":memory:")
+  connections.push(store)
+  store.bindOwner("owner")
+  enableContentDedupe(store)
+  const draft = store.automation.draft()
+  const scope: ConditionSet = {
+    anyOf: [{ allOf: [{ field: "visible_length", operator: "gt", value: 1 }] }],
+  }
+  const saved = store.automation.saveDraft(
+    {
+      ...draft.config,
+      rules: draft.config.rules.map((rule) => ({
+        ...rule,
+        when: scope,
+        actions: [{ type: "ai_dedupe", engine: "content", scope }],
+      })),
+    },
+    draft.revision,
+  )
+  store.automation.publish(saved.revision, { mode: "future" }, randomUUID())
+  const db = (store as unknown as { db: DatabaseSync }).db
+  const depth = () => Number(db.prepare("SELECT count(*) AS n FROM content_dedupe_queue").get()!.n)
+  const current = Date.now()
+  for (let i = 0; i < 40; i++) {
+    store.contentTags.enqueue(
+      [
+        entry(`distinct-${i}`, {
+          title: `completely unrelated fixture title ${i}`,
+          publishedAt: new Date(current - 1000).toISOString(),
+        }),
+      ],
+      current,
+    )
+  }
+  for (let i = 0; i < 4; i++) store.contentDedupe.plan(current)
+  expect(depth()).toBe(0)
+  const roleVersion = store.contentAutomation.version()
+  const queueVersion = store.contentAutomation.queueVersion()
+  db.prepare("INSERT INTO entries VALUES(?,?,?)").run(
+    "feed/news",
+    "unrelated",
+    JSON.stringify({ id: "unrelated", sourceKey: "feed/news" }),
+  )
+  expect(store.contentAutomation.version()).not.toBe(roleVersion)
+  expect(store.contentAutomation.queueVersion()).toBe(queueVersion)
+  store.contentDedupe.plan(current)
+  expect(depth()).toBe(0)
+})
+
+it("diagnostic: real stored metadata changes enqueue only the affected indexed row; identical replacements do not", () => {
+  const store = new Store(":memory:")
+  connections.push(store)
+  store.bindOwner("owner")
+  enableContentDedupe(store)
+  const draft = store.automation.draft()
+  const scope: ConditionSet = {
+    anyOf: [{ allOf: [{ field: "entry_author", operator: "eq", value: "new" }] }],
+  }
+  const saved = store.automation.saveDraft(
+    {
+      ...draft.config,
+      rules: draft.config.rules.map((rule) => ({
+        ...rule,
+        when: scope,
+        actions: [{ type: "ai_dedupe", engine: "content", scope }],
+      })),
+    },
+    draft.revision,
+  )
+  store.automation.publish(saved.revision, { mode: "future" }, randomUUID())
+  const db = (store as unknown as { db: DatabaseSync }).db
+  const current = Date.now()
+  const queue = () =>
+    db
+      .prepare("SELECT item_id FROM content_dedupe_queue ORDER BY item_id")
+      .all()
+      .map((r) => r.item_id)
+  const items = Array.from({ length: 30 }, (_, i) =>
+    entry(`metadata-${i}`, {
+      title: `Independent distinct article ${i}`,
+      publishedAt: new Date(current - 1000).toISOString(),
+    }),
+  )
+  for (const e of items)
+    db.prepare("INSERT INTO entries VALUES (?, ?, ?)").run(
+      e.sourceKey,
+      e.id,
+      JSON.stringify({ ...e, author: "old" }),
+    )
+  store.contentTags.enqueue(items, current)
+  for (let i = 0; i < 4; i++) store.contentDedupe.plan(current)
+  expect(queue()).toEqual([])
+  const e = items[0]!
+  expect(store.contentAutomation.allows("dedupe", e)).toBe(false)
+  db.prepare("INSERT OR REPLACE INTO entries VALUES (?, ?, ?)").run(
+    e.sourceKey,
+    e.id,
+    JSON.stringify({ ...e, author: "old" }),
+  )
+  expect(queue()).toEqual([])
+  db.prepare("INSERT OR REPLACE INTO entries VALUES (?, ?, ?)").run(
+    e.sourceKey,
+    e.id,
+    JSON.stringify({ ...e, author: "new" }),
+  )
+  expect(queue()).toEqual([e.id])
+  expect(store.contentAutomation.allows("dedupe", e)).toBe(true)
+  store.contentDedupe.plan(current)
+  expect(queue()).toEqual([])
+})
+
+it("分类去重迁移复用旧标记，来源主页变动保留既有队列和角色", () => {
+  const store = new Store(":memory:")
+  connections.push(store)
+  store.bindOwner("owner")
+  enableContentDedupe(store)
+  store.replaceSources(
+    [
+      {
+        key: "feed/news",
+        kind: "feed",
+        id: "news",
+        title: "测试",
+        view: 0,
+        category: "Blockchain",
+      },
+    ],
+    new Date().toISOString(),
+  )
+  const draft = store.automation.draft()
+  const scope: ConditionSet = {
+    anyOf: [
+      {
+        allOf: [{ field: "category_ref", operator: "eq", value: { view: 0, name: "Blockchain" } }],
+      },
+    ],
+  }
+  const other: ConditionSet = {
+    anyOf: [{ allOf: [{ field: "visible_length", operator: "gt", value: 1 }] }],
+  }
+  const base = draft.config.rules[0]!
+  const saved = store.automation.saveDraft(
+    {
+      ...draft.config,
+      rules: [
+        { ...base, when: scope, actions: [{ type: "ai_dedupe", engine: "content", scope }] },
+        {
+          ...base,
+          id: "other",
+          name: "Other",
+          order: 1,
+          when: other,
+          actions: [
+            {
+              type: "ai_aggregate",
+              engine: "content",
+              scope: other,
+              mode: "same_event",
+              createPrompt: "Create",
+              updatePrompt: "Update",
+            },
+          ],
+        },
+      ],
+    },
+    draft.revision,
+  )
+  store.automation.publish(saved.revision, { mode: "future" }, randomUUID())
+  const db = (store as unknown as { db: DatabaseSync }).db
+  const initial = store.contentDedupe.roleUpdates("")
+  const version = store.contentAutomation.version()
+  db.prepare("INSERT INTO entries VALUES(?,?,?)").run(
+    "feed/news",
+    "unrelated",
+    JSON.stringify({ id: "unrelated", sourceKey: "feed/news" }),
+  )
+  expect(store.contentAutomation.version()).not.toBe(version)
+  expect(store.contentDedupe.roleUpdates(initial.version)).toEqual({
+    version: initial.version,
+    unchanged: true,
+  })
+  const current = Date.now()
+  const queue = () => Number(db.prepare("SELECT count(*) AS n FROM content_dedupe_queue").get()!.n)
+  store.contentTags.enqueue(
+    Array.from({ length: 30 }, (_, i) =>
+      entry(`category-${i}`, {
+        title: `Unique category news ${i}`,
+        publishedAt: new Date(current - 1000).toISOString(),
+      }),
+    ),
+    current,
+  )
+  for (let i = 0; i < 3; i++) store.contentDedupe.plan(current)
+  expect(queue()).toBe(0)
+  // Exact prior on-disk full-source marker migration must not requeue or discard pending work.
+  const legacyFullVersion = store.contentAutomation.dedupeLegacyQueueVersion()!
+  const projectedVersion = store.contentAutomation.dedupeQueueVersion()
+  db.prepare("UPDATE content_dedupe_meta SET key=? WHERE key=?").run(
+    `policy:owner:${legacyFullVersion}`,
+    `policy:owner:${projectedVersion}`,
+  )
+  // Inspect only the migration, independently of ordinary plan consumption.
+  db.prepare("INSERT INTO content_dedupe_queue VALUES(?,?,?,?)").run(
+    "owner",
+    "feed/news",
+    "category-0",
+    7,
+  )
+  ;(store.contentDedupe as unknown as { refreshPolicy(owner: string): void }).refreshPolicy("owner")
+  expect(db.prepare("SELECT generation FROM content_dedupe_queue").all()).toEqual([
+    { generation: 7 },
+  ])
+  store.contentDedupe.plan(current)
+  expect(queue()).toBe(0)
+  const rolesBefore = store.contentDedupe.roleUpdates("")
+  store.replaceSources(
+    [
+      {
+        key: "feed/news",
+        kind: "feed",
+        id: "news",
+        title: "测试",
+        view: 0,
+        category: "Blockchain",
+        siteUrl: "https://new.example.org",
+      },
+    ],
+    new Date().toISOString(),
+  )
+  expect(store.contentAutomation.queueVersion()).not.toBe(legacyFullVersion)
+  expect(store.contentAutomation.dedupeQueueVersion()).toBe(projectedVersion)
+  expect(store.contentDedupe.roleUpdates(rolesBefore.version)).toEqual({
+    version: rolesBefore.version,
+    unchanged: true,
+  })
+  store.contentDedupe.plan(current)
+  expect(queue()).toBe(0)
+  // 模拟旧版本 marker：全局读修订不同，但同一规则配置摘要。
+  const stableVersion = store.contentAutomation.dedupeQueueVersion()
+  const marker = `policy:owner:${stableVersion}`
+  db.prepare("UPDATE content_dedupe_meta SET key=? WHERE key=?").run(
+    `policy:owner:${stableVersion}:obsolete-read-revision`,
+    marker,
+  )
+  store.contentDedupe.plan(current)
+  expect(queue()).toBe(0)
+  expect(db.prepare("SELECT 1 FROM content_dedupe_meta WHERE key=?").get(marker)).toBeTruthy()
+  // 配置摘要不一致必须真实重召回，不得因迁移跳过。
+  db.prepare("UPDATE content_dedupe_meta SET key=? WHERE key=?").run(
+    `policy:owner:${"f".repeat(64)}:old`,
+    marker,
+  )
+  store.contentDedupe.plan(current)
+  expect(queue()).toBe(6)
+  store.replaceSources(
+    [{ key: "feed/news", kind: "feed", id: "news", title: "测试", view: 0, category: "Other" }],
+    new Date().toISOString(),
+  )
+  expect(store.contentDedupe.roleUpdates(initial.version)).toHaveProperty("roles")
+})
+
+it("仅当前全文锚定的同事件可跨标签召回，旧包含不投影也不回放", () => {
+  const { db, tag, dedupe } = setup()
+  for (const [id, state, version] of [
+    ["a", "event", "a"],
+    ["b", "event", "b"],
+    ["broad", "none", "broad"],
+    ["stale", "event", "old"],
+  ] as const) {
+    tag(entry(id, { title: `动态${id}` }), [`不同标签${id}`])
+    db.prepare(
+      "UPDATE content_tag_items SET payload=json_set(payload,'$.roundupMaterial.version',?) WHERE item_id=?",
+    ).run(id, id)
+    db.prepare(
+      `INSERT INTO content_tag_roundup_profiles(owner_id,identity_key,fingerprint,topic_id,section,entity_labels,event_state,event_material_version)
+      SELECT owner_id, identity_key, fingerprint, 'event-topic', NULL, '[]',?,? FROM content_tag_items WHERE item_id=?`,
+    ).run(state, version, id)
+  }
+  const prepare = vi.spyOn(db, "prepare")
+  expect(dedupe.plan(now)).toBe(1)
+  const sql = prepare.mock.calls.find(([query]) =>
+    query.includes("FROM content_tag_roundup_profiles origin"),
+  )![0]
+  prepare.mockRestore()
+  const plan = db
+    .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+    .all("owner", "unused", "fp", "v", "a", 0, "2000", "2100")
+    .map((row) => row.detail)
+    .join("\n")
+  expect(plan).toContain("content_tag_roundup_topic (owner_id=? AND topic_id=?)")
+  expect(plan).toContain(
+    "content_tag_exact (owner_id=? AND identity_key=? AND fingerprint=? AND status=?)",
+  )
+  const [pair] = dedupe.claim(now)
+  expect(pair!.items.map(({ entry }) => entry.id)).toEqual(["a", "b"])
+  dedupe.finish(pair!, positive(pair!))
+  expect(dedupe.roles().some((role) => role.kind === "merged")).toBe(true)
+  // 模拟没有判定策略字段的历史 decided 记录；不从旧 reason 文字猜测等价，也不回放。
+  db.prepare("UPDATE content_dedupe_pairs SET comparison_policy=NULL WHERE pair_key=?").run(
+    pair!.key,
+  )
+  expect(dedupe.roles()).toEqual([])
+  expect(dedupe.claim(now)).toEqual([])
+})
+
+it("X 原帖须逐个核实引用，媒体规则结论及截断预览都不构成等价证据", () => {
+  const { tag, dedupe } = setup()
+  tag(entry("a"))
+  tag(entry("b"))
+  dedupe.plan(now)
+  const item = dedupe.claim(now)[0]!.items[0]
+  const original = {
+    ...item.entry,
+    url: "https://x.com/news/status/111",
+    content: "星河项目宣布开放申请。",
+  }
+  for (const extra of [
+    { content: "星河项目宣布开放申请…" },
+    { content: `${original.content}<a href="https://x.com/news/status/120">原文</a>` },
+    {
+      content: `${
+        original.content
+      }<blockquote>公开名额十个。</blockquote><blockquote><a href="https://x.com/news/status/112">引用原帖</a></blockquote>`,
+    },
+    {
+      content: `${original.content}<img src="chart.png">`,
+      context: { images: "complete" as const },
+    },
+  ]) {
+    item.material = { ...original, ...extra }
+    expect(contentDedupeEventEvidence(item).contentComplete).toBe(false)
+  }
+  item.material = {
+    ...original,
+    content: `${original.content}<blockquote>公开名额十个。</blockquote>`,
+  }
+  expect(contentDedupeEventEvidence(item).contentComplete).toBe(true)
+})
+
+it.each([true, false])("只复用同一全文指纹的官方正文并保留引用，命中=%s", async (matches) => {
+  vi.useFakeTimers().setSystemTime(now)
+  const store = new Store(":memory:")
+  connections.push(store)
+  store.bindOwner("owner")
+  enableContentDedupe(store)
+  const title = "星河项目宣布本次十二月开放申请"
+  const content =
+    "<p>星河项目宣布十二月开放申请，成功通过审核后获得十个名额。</p><blockquote>每个机构最多申请一次。</blockquote>"
+  // 用可核对的名额变化验证缓存失效后仍会取得新正文并比较。
+  const revised = "星河项目宣布十二月开放申请，本次名额由十个增至十五个。"
+  for (const id of ["a", "b"]) {
+    const official = {
+      ...entry(id, { title }),
+      updatedAt: new Date(now).toISOString(),
+      mediaLength: 0,
+      content,
+    }
+    const material = { ...official, content: !matches && id === "b" ? revised : content }
+    // 先落盘官方缓存，再模拟列表带回新的正文签名。
+    store.saveEntry(official)
+    store.processingState.setMaterial(store.automation.current(official.sourceKey, id)!, "complete")
+    store.contentTags.prefetchUnread([material], now)
+  }
+  const detail = vi.fn(async (_source: unknown, row: SourceEntry) => ({
+    ...row,
+    content: revised,
+  }))
+  const reader = { detail, hydrateLinkedMaterials: async (row: SourceEntry) => row }
+  const evaluate = vi.fn(async () => ({
+    evaluations: [],
+    durationMs: 0,
+    executed: true,
+    model: "test",
+    provider: "codex" as const,
+    usage: null,
+  }))
+  const aiConfig = {
+    read: async () => ({ model: "test", provider: "codex" }),
+    execution: async () => undefined,
+  }
+  const result = await runContentDedupeWorker({
+    store,
+    reader: async () => reader as unknown as FoloReader,
+    aiConfig: aiConfig as unknown as Parameters<typeof runContentDedupeWorker>[0]["aiConfig"],
+    runtimeDir: "/unused",
+    signal: new AbortController().signal,
+    evaluate,
+  })
+  expect(detail).toHaveBeenCalledTimes(matches ? 0 : 1)
+  expect(result).toEqual({ processed: 1, modelPairs: matches ? 0 : 1 })
+  expect(store.contentDedupe.roles().some((role) => role.kind === "merged")).toBe(matches)
+})
+
+it("两个独立事件种子下的同一篇完整原文仍可零模型折叠", async () => {
+  vi.useFakeTimers().setSystemTime(now)
+  const store = new Store(":memory:")
+  connections.push(store)
+  store.bindOwner("owner")
+  enableContentDedupe(store)
+  const title = "甲交易所启用 BTC 储备"
+  const content = `${title}，12 月 4 日启用的新账户公布独立托管规则。`
+  for (const id of ["a", "b"]) {
+    const body = { ...entry(id, { title }), mediaLength: 0, content }
+    store.saveEntry(body)
+    store.contentTags.prefetchUnread([body], now)
+    const [job] = store.contentTags.claim(now)
+    store.contentTags.finish(job!, [{ id: null, name: "BTC" }], {
+      topic: title,
+      section: null,
+      people: [],
+      organizations: ["甲交易所"],
+      event: {
+        subject: "甲交易所",
+        action: "启用 BTC 储备",
+        anchor: title,
+        recurring: false,
+        occurrence: null,
+      },
+    })
+  }
+  const seeds = store["db"]
+    .prepare(
+      "SELECT DISTINCT topic_id FROM content_tag_roundup_profiles WHERE event_state='event' AND topic_id IS NOT NULL",
+    )
+    .all()
+  expect(seeds).toHaveLength(2)
+  const reader = vi.fn()
+  const evaluate = vi.fn()
+  const result = await runContentDedupeWorker({
+    store,
+    reader,
+    evaluate,
+    aiConfig: {} as Parameters<typeof runContentDedupeWorker>[0]["aiConfig"],
+    runtimeDir: "/unused",
+    signal: new AbortController().signal,
+  })
+  expect(result).toEqual({ processed: 1, modelPairs: 0 })
+  expect(reader).not.toHaveBeenCalled()
+  expect(evaluate).not.toHaveBeenCalled()
+  expect(
+    store.contentDedupe
+      .roles()
+      .map(({ kind }) => kind)
+      .sort(),
+  ).toEqual(["keeper", "merged"])
+})
+
+it("Folo 分隔线引用须有实际原话、签名和原帖链接，缺图、占位或截断保留待判", () => {
+  const { tag, dedupe } = setup()
+  tag(entry("a"))
+  tag(entry("b"))
+  dedupe.plan(now)
+  const item = dedupe.claim(now)[0]!.items[0]
+  const url = "https://x.com/cameron/status/2128694638877741058"
+  const sourceLink = `<a href="${url}" target="_blank">${url}</a>`
+  const excerpt =
+    "Amazon CloudFront. The @Gemini team started looking into the lift and shift away from Cloudflare this morning."
+  const evidence = (quote: string, additional: Partial<SourceEntry> = {}) => {
+    item.material = {
+      ...item.entry,
+      url: "https://x.com/news/status/1234",
+      content: `Gemini cloud update.<hr>${quote}`,
+      ...additional,
+    }
+    return contentDedupeEventEvidence(item).contentComplete
+  }
+  const format = (body: string) =>
+    `<div>Cameron Winklevoss:\u2002${body}<br><br>Link: ${sourceLink}</div>`
+  expect(evidence(format(excerpt))).toBe(true)
+  for (const incomplete of ["", "Quoted post", "CloudFront…", "[图片不可用]"])
+    expect(evidence(format(incomplete))).toBe(false)
+  expect(evidence(`<div>${sourceLink}</div>`)).toBe(false)
+  expect(evidence(`<div>${excerpt}<br>Link: ${sourceLink}</div>`)).toBe(false)
+  expect(evidence(format(excerpt), { imageCount: 1 })).toBe(false)
+  const linked = {
+    url,
+    resolvedUrl: url,
+    title: "Gemini",
+    content: excerpt,
+    status: "complete" as const,
+    failure: null,
+  }
+  const raw = `<p>Gemini cloud update: ${sourceLink}</p>`
+  expect(
+    evidence("", { originalContent: raw, content: raw + excerpt, linkedMaterials: [linked] }),
+  ).toBe(true)
+  expect(
+    evidence("", {
+      originalContent: raw,
+      content: raw + excerpt,
+      linkedMaterials: [{ ...linked, resolvedUrl: "https://x.com/foo/status/111" }],
+    }),
+  ).toBe(false)
+})
+
+// 这两个 1×1 PNG 是本地生成的不同像素，不依赖网络或模型，也不模拟图像解码器。
+const hasPhotoDecoder =
+  spawnSync("ffmpeg", ["-version"], { stdio: "ignore", timeout: 2_000 }).status === 0
+const testPng = [
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC",
+]
+function photoPost(id: number, count = 1): SourceEntry {
+  const title = "星河项目公布首期申请细则"
+  const text =
+    "<p>星河项目发布首期开放申请的具体细则，同一机构本月限申请一次。</p><blockquote>每个机构须在月底前完成登记。</blockquote>"
+  const photos = Array.from(
+    { length: count },
+    (_, i) => `<img src="https://pbs.twimg.com/media/p${id}-${i}.png">`,
+  ).join("")
+  return {
+    ...entry(`post-${id}`, { title, url: `https://x.com/issuer/status/${id}` }),
+    imageCount: count,
+    mediaLength: count,
+    content: text + photos,
+  }
+}
+function setupPhotoWorker(posts: SourceEntry[]) {
+  vi.useFakeTimers({ toFake: ["Date"] }).setSystemTime(now)
+  const store = new Store(":memory:")
+  connections.push(store)
+  store.bindOwner("owner")
+  enableContentDedupe(store)
+  // 由官方未读页和正式规则自然触发同题候选，实际详情读取保留原帖身份及全部图片。
+  store.contentTags.prefetchUnread(posts, now)
+  const detail = vi.fn(async (_source: unknown, row: SourceEntry) =>
+    posts.find((post) => post.id === row.id)!,
+  )
+  const reader = { detail, hydrateLinkedMaterials: async (row: SourceEntry) => row }
+  const evaluate = vi.fn()
+  const run = () =>
+    runContentDedupeWorker({
+      store,
+      reader: async () => reader as unknown as FoloReader,
+      evaluate,
+      aiConfig: {} as Parameters<typeof runContentDedupeWorker>[0]["aiConfig"],
+      runtimeDir: "/unused",
+      signal: new AbortController().signal,
+    })
+  return { store, detail, evaluate, run }
+}
+function photoResponse(color: number) {
+  const bytes = Uint8Array.from(Buffer.from(testPng[color]!, "base64"))
+  return new Response(bytes, {
+    headers: { "content-type": "image/png", "content-length": String(bytes.byteLength) },
+  })
+}
+it.each([
+  "same",
+  "different",
+  "reordered",
+  "mixed",
+  "different-author",
+  "short",
+  "missing-quote",
+  "oversize",
+  "length-mismatch",
+  "new-fact",
+  "changed-during-fetch",
+  "invalid",
+] as const)("选择性图片字节核验：%s", async (scenario) => {
+  const a = photoPost(101, scenario === "reordered" ? 2 : 1)
+  const b = photoPost(102, scenario === "reordered" ? 2 : 1)
+  if (scenario === "different-author") b.url = "https://x.com/another/status/102"
+  if (scenario === "mixed")
+    b.content += '<video src="https://video.twimg.com/ext_tw_video/test.mp4"></video>'
+  if (scenario === "short") b.content = b.content!.replace(/<p>.*?<\/p>/u, "<p>仅为摘要…</p>")
+  if (scenario === "new-fact") b.content += "<p>主办方追加五个名额。</p>"
+  if (scenario === "missing-quote")
+    b.content += '<blockquote><a href="https://x.com/test/status/998">查看原帖</a></blockquote>'
+  const { store, detail, run, evaluate } = setupPhotoWorker([a, b])
+  const download = vi.fn(async (url: string) => {
+    if (scenario === "changed-during-fetch") {
+      const changed = { ...b, content: `${b.content}<p>主办方追加五个名额。</p>` }
+      store.contentTags.prefetchUnread([changed], now)
+    }
+    if (scenario === "length-mismatch")
+      return new Response(new Uint8Array(2), {
+        headers: { "content-type": "image/png", "content-length": "3" },
+      })
+    if (scenario === "oversize")
+      return new Response(new Uint8Array(1), {
+        headers: { "content-type": "image/png", "content-length": String(1024 * 1024 + 1) },
+      })
+    if (scenario === "invalid")
+      return new Response(new Uint8Array(2), {
+        headers: { "content-type": "image/png", "content-length": "2" },
+      })
+    const redFirst = scenario === "reordered" && (url.includes("p101-1") || url.includes("p102-0"))
+    return photoResponse(Number(redFirst || (scenario === "different" && url.includes("p102-"))))
+  })
+  vi.stubGlobal("fetch", download)
+  try {
+    await run()
+    expect(detail).toHaveBeenCalledTimes(2)
+    expect(evaluate).not.toHaveBeenCalled()
+    expect(store.contentDedupe.roles().some(({ kind }) => kind === "merged")).toBe(
+      scenario === "same" && hasPhotoDecoder,
+    )
+    const expected = {
+      same: hasPhotoDecoder ? 2 : 1,
+      different: hasPhotoDecoder ? 2 : 1,
+      reordered: hasPhotoDecoder ? 4 : 1,
+      mixed: 0,
+      "different-author": 0,
+      short: 0,
+      "missing-quote": 0,
+      oversize: 1,
+      "length-mismatch": 1,
+      "new-fact": 0,
+      "changed-during-fetch": 1,
+      invalid: 1,
+    }
+    expect(download).toHaveBeenCalledTimes(expected[scenario])
+    for (const [url] of download.mock.calls)
+      expect(url).toMatch(/^https:\/\/pbs\.twimg\.com\/media\/p\d+-\d\?format=png&name=orig$/u)
+    await run()
+    expect(download).toHaveBeenCalledTimes(expected[scenario])
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+it.skipIf(!hasPhotoDecoder)(
+  "同版图片证明跨候选复用，每批最多下载四幅，换版只重新核实该帖",
+  async () => {
+    const posts = [photoPost(101, 2), photoPost(102, 2), photoPost(103, 2)]
+    const { store, evaluate, run } = setupPhotoWorker(posts)
+    const download = vi.fn(async (url: string) => photoResponse(Number(url.includes("-1?"))))
+    vi.stubGlobal("fetch", download)
+    try {
+      await run()
+      expect(download).toHaveBeenCalledTimes(4)
+      await run()
+      expect(download).toHaveBeenCalledTimes(6)
+      expect(store.contentDedupe.roles().filter(({ kind }) => kind === "merged")).toHaveLength(2)
+      // 同一 itemId 取得新原帖资料：改动原图地址后重新核验，另外两篇仍复用当前证明。
+      const changed = posts[2]!
+      changed.content = changed.content!.replaceAll("p103-", "p203-")
+      store.contentTags.prefetchUnread([changed], now)
+      await run()
+      expect(download).toHaveBeenCalledTimes(8)
+      expect(evaluate).not.toHaveBeenCalled()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  },
+)
+
+// 覆盖比较发出后的真实读态变化。直接检查落库的决定，防止 UI 过滤暂时掩盖错误的折叠。
+it.each([true, null] as const)("模型返回前拟隐藏原文的读态变为 %s，保留两方及原方向", (read) => {
+  const { tag, tags, dedupe, db } = setup()
+  const a = entry("81001"),
+    b = entry("81002")
+  tag(a)
+  tag(b)
+  dedupe.plan(now)
+  const pair = dedupe.claim(now)[0]!
+  const hide = pair.items[1],
+    keep = pair.items[0]
+  const result = positive(pair, keep, hide)
+  if (read === true)
+    tags.originalReads.transaction(() =>
+      tags.originalReads.apply("owner", false, [{ id: hide.entry.id, read: true }], 9, now + 1),
+    )
+  else tags.enqueue([{ ...hide.entry, read }], now)
+  dedupe.finish(pair, result)
+  expect(
+    db.prepare("SELECT duplicate,hide_seq,keep_seq FROM content_dedupe_pairs").get(),
+  ).toMatchObject({ duplicate: 0, hide_seq: null, keep_seq: null })
+  expect(dedupe.roles()).toEqual([])
+})
+
+it.each([
+  ["同一篇完整正文。谢谢分享。", 0],
+  ["感谢分享！".repeat(9), 0],
+  ["Thank you!", 0],
+  ["今天的心情就和天气一样好。", 0],
+  ["统计局公布就业岗位减少6000个。", 1],
+] as const)("普通短文比较及重复入队的调用次数：%s", async (body, expected) => {
+  const store = new Store(":memory:")
+  connections.push(store)
+  store.bindOwner("owner")
+  enableContentDedupe(store)
+  const publishedAt = new Date(Date.now() - 1000).toISOString()
+  const articles = ["short-a", "short-b"].map((id) => ({
+    ...entry(id),
+    read: false,
+    title: "两家来源都使用的相同标题",
+    publishedAt,
+    content: body,
+  }))
+  for (const e of articles) store.saveEntry(e)
+  store.contentTags.enqueue(articles)
+  const evaluate = vi.fn<NonNullable<Parameters<typeof runContentDedupeWorker>[0]["evaluate"]>>(
+    async ({ candidates }) => ({
+      evaluations: candidates.map((c) => ({
+        pairKey: c.pairKey,
+        status: "decided" as const,
+        duplicate: true,
+        confidence: 0.99,
+        verdict: "equivalent" as const,
+        keepEntryId: c.keepEntryId,
+        hideEntryId: c.testEntryId,
+        reason: "核对了同一组就业数据",
+      })),
+      model: "offline",
+      provider: "codex",
+      usage: null,
+      durationMs: 1,
+      executed: true,
+    }),
+  )
+  const reader = async () =>
+    ({
+      detail: async (_source: unknown, e: SourceEntry) => articles.find((a) => a.id === e.id),
+      hydrateLinkedMaterials: async (e: SourceEntry) => e,
+    }) as unknown as FoloReader
+  const options = {
+    store,
+    reader,
+    aiConfig: {
+      read: async () => ({ provider: "codex", model: "offline", reasoningEffort: "low" }),
+      execution: async () => undefined,
+    } as unknown as Parameters<typeof runContentDedupeWorker>[0]["aiConfig"],
+    runtimeDir: "",
+    signal: new AbortController().signal,
+    evaluate,
+  }
+  await runContentDedupeWorker(options)
+  expect(evaluate).toHaveBeenCalledTimes(expected)
+  expect(store.contentDedupe.roles().some((r) => r.kind === "merged")).toBe(expected === 1)
+  store.contentTags.enqueue(articles)
+  await runContentDedupeWorker(options)
+  expect(evaluate).toHaveBeenCalledTimes(expected)
+})
+
+it("即使比较器返回等价，通用短句也不能落成重复关系", () => {
+  const { tag, dedupe } = setup()
+  tag(entry("a"))
+  tag(entry("b"))
+  dedupe.plan(now)
+  const pair = dedupe.claim(now)[0]!
+  for (const item of pair.items) item.material = { ...item.entry, content: "同一篇完整正文" }
+  dedupe.finish(pair, positive(pair))
+  expect(dedupe.roles()).toEqual([])
 })

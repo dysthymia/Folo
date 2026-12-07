@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import type { DatabaseSync } from "node:sqlite"
 
 import { contentIdentity } from "./content-identity"
+import { readingView } from "./content-roundup-attention"
 import type { ContentRoundup } from "./content-roundups"
 import type { ContentTag } from "./content-tags"
 
@@ -78,6 +79,16 @@ function mergeMembers(db: DatabaseSync, owner: string, target: ContentTag, alias
   db.prepare(
     "DELETE FROM content_roundup_confirmed WHERE owner_id=? AND label_id IN (SELECT value FROM json_each(?))",
   ).run(owner, ids)
+  // 关联分析保留原来的读态，迁移只搬仍与当前原文一致的引用。
+  db.prepare(
+    `INSERT OR IGNORE INTO content_roundup_linked(owner_id,label_id,rule_key,source_key,item_id,fingerprint,initial_read)
+    SELECT p.owner_id,?,p.rule_key,p.source_key,p.item_id,p.fingerprint,p.initial_read FROM content_roundup_linked p
+    JOIN content_tag_items t ON t.owner_id=p.owner_id AND t.source_key=p.source_key AND t.item_id=p.item_id AND t.fingerprint=p.fingerprint
+    WHERE p.owner_id=? AND p.label_id IN (SELECT value FROM json_each(?))`,
+  ).run(target.id, owner, ids)
+  db.prepare(
+    "DELETE FROM content_roundup_linked WHERE owner_id=? AND label_id IN (SELECT value FROM json_each(?))",
+  ).run(owner, ids)
   return new Set(
     [...members, ...classified].map((row) => JSON.stringify([row.source_key, row.item_id])),
   ).size
@@ -107,12 +118,15 @@ function mergeReaderState(
     .all(owner, JSON.stringify([target, ...aliases]))
   if (!states.length) return
   const seen = new Set<string>()
+  const signals = new Set<string>()
   let readRevision = 0
   let collectedAt: string | null = null
   let collected = false
   for (const row of states) {
     const card = before.get(String(row.roundup_id))
-    if (card && card.revision === row.read_revision) {
+    if (row.read_signals)
+      for (const key of JSON.parse(String(row.read_signals)) as string[]) signals.add(key)
+    if (card && row.read_revision && readingView(card, new Map(), row).read) {
       for (const source of card.sources) seen.add(contentIdentity(source))
     }
     readRevision ||= Number(row.read_revision)
@@ -122,11 +136,22 @@ function mergeReaderState(
       if (date && (!collectedAt || date < collectedAt)) collectedAt = date
     }
   }
-  if (after && after.sources.every((source) => seen.has(contentIdentity(source))))
+  const fullySeen = after && after.sources.every((source) => seen.has(contentIdentity(source)))
+  if (!fullySeen) readRevision = 0
+  if (fullySeen) {
     readRevision = after.revision
+    for (const key of readingView(after, new Map()).snapshot) signals.add(key)
+  }
   db.prepare(
-    "INSERT OR REPLACE INTO content_roundup_reader(owner_id,roundup_id,read_revision,collected,collected_at) VALUES(?,?,?,?,?)",
-  ).run(owner, target, readRevision, Number(collected), collectedAt)
+    "INSERT OR REPLACE INTO content_roundup_reader(owner_id,roundup_id,read_revision,collected,collected_at,read_signals) VALUES(?,?,?,?,?,?)",
+  ).run(
+    owner,
+    target,
+    readRevision,
+    Number(collected),
+    collectedAt,
+    fullySeen && signals.size ? JSON.stringify([...signals]) : null,
+  )
   db.prepare(
     "DELETE FROM content_roundup_reader WHERE owner_id=? AND roundup_id IN (SELECT value FROM json_each(?))",
   ).run(owner, ids)

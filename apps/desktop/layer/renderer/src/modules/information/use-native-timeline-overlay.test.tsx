@@ -64,6 +64,15 @@ const story: Extract<GeneratedReaderItem, { kind: "story" }> = {
   sourceKeys: ["feed/source"],
   hasImportantUpdate: false,
 }
+// 使用正式阅读列表的原文 ID 构造汇总成员覆盖。
+const roundup = { ...story, id: "ctr_new", storyId: "ctr_new" }
+const roundupCoverage = {
+  storyId: roundup.storyId,
+  revision: roundup.revision,
+  title: roundup.title,
+  itemId: "sdk-old",
+  sourceKey: "feed/source",
+}
 const staleOriginal: Extract<GeneratedReaderItem, { kind: "entry" }> = {
   kind: "entry",
   origin: "original",
@@ -147,7 +156,10 @@ function Probe({
   projection = useNativeTimelineOverlay(reader, entries)
   return null
 }
-async function render(reader = makeReader(), entries = makeEntries()) {
+async function render(
+  reader = makeReader(),
+  entries: Parameters<typeof useNativeTimelineOverlay>[1] = makeEntries(),
+) {
   stores.data = {
     "sdk-new": {
       title: "官方新条目",
@@ -179,6 +191,128 @@ afterEach(async () => {
 
 // 混合时间线必须保留 SDK 全集及各自游标，不能从服务库存或失败状态推断官方全集。
 describe("原生时间线双流投影", () => {
+  it("汇总补入冻结列表时折叠成员，修订保持位置，切原始模式或撤回规则恢复原文", async () => {
+    const reader = makeReader()
+    publications.value = { items: [], coverage: [] }
+    await render(reader)
+    publications.value = { items: [roundup], coverage: [roundupCoverage] }
+    expect((await render(reader)).items.map((item) => item.id)).toEqual([
+      "sdk-new",
+      "story-row",
+      "ctr_new",
+    ])
+    // 桌面只应用覆盖。隐藏产生的官方读态统一由后台同步。
+    expect(reader.mutateItem).not.toHaveBeenCalled()
+    publications.value = {
+      items: [{ ...roundup, revision: 2, publishedAt: date(13), read: false }],
+      coverage: [{ ...roundupCoverage, revision: 2 }],
+    }
+    expect((await render(reader)).items[2]).toMatchObject({
+      id: roundup.id,
+      revision: 2,
+      publishedAt: date(11),
+      read: false,
+    })
+    publications.mode = "original"
+    expect((await render(reader)).items.map((item) => item.id)).toContain("sdk-old")
+    publications.mode = "processed"
+    expect((await render(reader)).items.map((item) => item.id)).not.toContain("sdk-old")
+    publications.value = { items: [], coverage: [] }
+    expect((await render(reader)).items.map((item) => item.id)).toEqual([
+      "sdk-new",
+      "story-row",
+      "sdk-old",
+    ])
+  })
+  it("汇总读完退出未读列表后，SDK 读态还没同步的成员继续隐藏", async () => {
+    const reader = makeReader({ query: { mode: "stories", unreadOnly: true } })
+    publications.value = { items: [roundup], coverage: [roundupCoverage] }
+    expect((await render(reader)).items.map((item) => item.id)).not.toContain("sdk-old")
+    publications.value = { items: [{ ...roundup, read: true }], coverage: [roundupCoverage] }
+    const frozen = await render(reader)
+    expect(frozen.items.find((item) => item.id === roundup.id)?.read).toBe(true)
+    expect(frozen.items.map((item) => item.id)).not.toContain("sdk-old")
+
+    // 新未读快照不含已读汇总，官方 SDK 仍返回原有未读成员。
+    const fresh = { ...reader, queryKey: "fresh-unread" }
+    const result = await render(fresh)
+    expect(stores.data["sdk-old"]?.read).toBe(false)
+    expect(result.items.map((item) => item.id)).not.toContain(roundup.id)
+    expect(result.items.map((item) => item.id)).not.toContain("sdk-old")
+    expect(reader.mutateItem).not.toHaveBeenCalled()
+
+    publications.mode = "original"
+    expect((await render(fresh)).items.map((item) => item.id)).toContain("sdk-old")
+    publications.mode = "processed"
+    publications.value = { items: [], coverage: [] }
+    expect((await render(fresh)).items.map((item) => item.id)).toContain("sdk-old")
+  })
+  it.each([false, true])("汇总读态为 %s，卡片尚未翻到也隐藏已入组原文", async (read) => {
+    const reader = makeReader({ query: { mode: "stories", unreadOnly: true } })
+    const entries = {
+      ...makeEntries({ hasNextPage: true }),
+      paginationPageCount: 1,
+      paginationBoundary: date(10),
+    }
+    publications.value = {
+      items: [{ ...roundup, publishedAt: date(9), read }],
+      coverage: [roundupCoverage],
+    }
+    expect((await render(reader, entries)).items.map((item) => item.id)).not.toContain("sdk-old")
+    expect(projection?.items.some((item) => item.id === roundup.id)).toBe(false)
+    const result = await render(reader, {
+      ...entries,
+      paginationPageCount: 2,
+      paginationBoundary: date(8),
+    })
+    expect(result.items.some((item) => item.id === roundup.id)).toBe(!read)
+    expect(result.items.map((item) => item.id)).not.toContain("sdk-old")
+  })
+  it("仅使用已发布修订的成员，过期覆盖或只有候选时保留原文", async () => {
+    const reader = makeReader()
+    publications.value = { items: [{ ...roundup, revision: 2 }], coverage: [roundupCoverage] }
+    expect((await render(reader)).items.map((item) => item.id)).toContain("sdk-old")
+    publications.value = { items: [], coverage: [roundupCoverage] }
+    expect((await render(reader)).items.map((item) => item.id)).toContain("sdk-old")
+  })
+  it("仅收藏过滤掉的汇总不接管原文覆盖", async () => {
+    const reader = makeReader({
+      query: { mode: "stories", unreadOnly: true, collectedOnly: true },
+    })
+    publications.value = { items: [{ ...roundup, read: true }], coverage: [roundupCoverage] }
+    expect((await render(reader)).items.map((item) => item.id)).toContain("sdk-old")
+    expect(projection?.items.some((item) => item.id === roundup.id)).toBe(false)
+  })
+  it("列表范围用实际查询的列表身份匹配覆盖，成员来源不串到其他列表", async () => {
+    const reader = makeReader({ query: { mode: "stories", sourceKeys: ["list/active"] } })
+    const item = { ...roundup, sourceKeys: ["list/active"] }
+    publications.value = {
+      items: [item],
+      coverage: [{ ...roundupCoverage, sourceKey: "list/other" }],
+    }
+    expect((await render(reader)).items.map((entry) => entry.id)).toContain("sdk-old")
+    publications.value = {
+      items: [item],
+      coverage: [{ ...roundupCoverage, sourceKey: "list/active" }],
+    }
+    const result = await render(reader)
+    expect(result.items.map((entry) => entry.id)).toContain(roundup.id)
+    expect(result.items.map((entry) => entry.id)).not.toContain("sdk-old")
+  })
+  it("全部列表中的 List 镜像能补入对应汇总并折叠同 ID 的 Feed 原文", async () => {
+    const reader = makeReader()
+    publications.value = { items: [], coverage: [] }
+    await render(reader)
+    const item = { ...roundup, sourceKeys: ["list/mirror"] }
+    publications.value = {
+      items: [item],
+      coverage: [{ ...roundupCoverage, sourceKey: "list/mirror" }],
+    }
+    const result = await render(reader)
+    expect(result.items.map((entry) => entry.id)).toContain(roundup.id)
+    expect(result.items.map((entry) => entry.id)).not.toContain("sdk-old")
+    expect(result.items.map((entry) => entry.id)).toContain("sdk-new")
+  })
   it("新综述替代成功覆盖的原文，原始模式和恢复后保留原文", async () => {
     const published = { ...story, id: "cts_new", storyId: "cts_new" }
     publications.value = {
@@ -662,35 +796,116 @@ describe("原生时间线双流投影", () => {
     expect(projection!.items.map((item) => item.id)).toEqual(["sdk-old", "story-row", "sdk-new"])
   })
 
-  it("正序全隐藏原文页只发起一次自动翻页，通知迟到时仍展示新页", async () => {
+  it("缓存首屏为空时等待后台刷新，并接纳同一页返回的未读原文", async () => {
+    const reader = makeReader({ items: [], page: { ...makeReader().page!, items: [], total: 0 } })
+    const entries = {
+      ...makeEntries({ entriesIds: [], isFetching: true, isRefetching: true, fetchedTime: 1 }),
+      paginationPageCount: 1,
+    }
+    expect((await render(reader, entries)).loading).toBe(true)
+    // 后台刷新替换首屏时页数不变，不能把之前的空结果一直保留到下次手动刷新。
+    const refreshed = await render(reader, {
+      ...entries,
+      entriesIds: ["sdk-old"],
+      isFetching: false,
+      isRefetching: false,
+      fetchedTime: 2,
+    })
+    expect(refreshed.items.map((item) => item.id)).toEqual(["sdk-old"])
+    expect(refreshed.loading).toBe(false)
+  })
+
+  it.each(["首屏", "处理结果更新后"])("%s被已读汇总完全覆盖时继续查找未读文章", async (when) => {
     const reader = makeReader({ query: { mode: "stories", unreadOnly: true, sortOrder: "asc" } })
     const entries = {
-      ...makeEntries({ entriesIds: [], hasNextPage: true }),
-      rawEntryIds: ["sdk-old"],
+      ...makeEntries({ entriesIds: ["sdk-old"], hasNextPage: true }),
       paginationBoundary: date(10),
       paginationPageCount: 1,
     }
+    if (when === "处理结果更新后") {
+      const first = await render(reader, entries)
+      expect(first.items.map((item) => item.id)).toEqual(["sdk-old"])
+      expect(entries.fetchNextPage).not.toHaveBeenCalled()
+    }
+    // 原文已返回，但最终可见行为空；另一条流的未读卡片位于官方首屏页尾之后。
+    publications.value = {
+      items: [{ ...roundup, read: true, publishedAt: date(9) }],
+      coverage: [roundupCoverage],
+    }
+    const waiting = await render(reader, entries)
+    expect(waiting.items).toEqual([])
+    expect(entries.fetchNextPage).toHaveBeenCalledOnce()
+    expect(waiting.loading).toBe(true)
     await render(reader, entries)
-    expect(projection!.items).toEqual([])
     expect(entries.fetchNextPage).toHaveBeenCalledOnce()
 
-    await act(() =>
-      root.render(
-        <Probe
-          reader={reader}
-          entries={{
-            ...entries,
-            entriesIds: ["sdk-new"],
-            rawEntryIds: ["sdk-old", "sdk-new"],
-            paginationBoundary: date(12),
-            paginationPageCount: 2,
-          }}
-        />,
-      ),
-    )
-    expect(projection!.items.map((item) => item.id)).toEqual(["story-row", "sdk-new"])
-    expect(entries.fetchNextPage).toHaveBeenCalledOnce()
+    const next = await render(reader, {
+      ...entries,
+      entriesIds: ["sdk-old", "sdk-new"],
+      paginationPageCount: 2,
+      paginationBoundary: date(12),
+      hasNextPage: false,
+    })
+    expect(next.items.map((item) => item.id)).toEqual(["story-row", "sdk-new"])
+    expect(next.loading).toBe(false)
+    expect(reader.mutateItem).not.toHaveBeenCalled()
   })
+
+  it("汇总服务失败时仍翻过隐藏的原文页，原文耗尽后才结束加载", async () => {
+    const reader = makeReader({ failed: true, loading: true })
+    const entries = {
+      ...makeEntries({ entriesIds: [], hasNextPage: true }),
+      rawEntryIds: ["sdk-old"],
+      paginationPageCount: 1,
+    }
+    expect((await render(reader, entries)).loading).toBe(true)
+    expect(entries.fetchNextPage).toHaveBeenCalledOnce()
+    const end = await render(reader, { ...entries, hasNextPage: false, paginationPageCount: 2 })
+    expect(end.items).toEqual([])
+    expect(end.loading).toBe(false)
+  })
+
+  it.each([false, true])(
+    "正序全隐藏原文页只翻一次，兼容汇总还有后续页 %s",
+    async (storyHasNext) => {
+      const reader = makeReader({
+        query: { mode: "stories", unreadOnly: true, sortOrder: "asc" },
+        hasNextPage: storyHasNext,
+        page: { ...makeReader().page!, nextCursor: storyHasNext ? "later-stories" : null },
+      })
+      const entries = {
+        ...makeEntries({ entriesIds: [], hasNextPage: true }),
+        rawEntryIds: ["sdk-old"],
+        paginationBoundary: date(10),
+        paginationPageCount: 1,
+      }
+      await render(reader, entries)
+      expect(projection!.items).toEqual([])
+      expect(entries.fetchNextPage).toHaveBeenCalledOnce()
+      // 正序原文页尾比汇总更早，自动补页只需推进原文。
+      expect(reader.loadMore).not.toHaveBeenCalled()
+
+      await act(() =>
+        root.render(
+          <Probe
+            reader={reader}
+            entries={{
+              ...entries,
+              entriesIds: ["sdk-new"],
+              rawEntryIds: ["sdk-old", "sdk-new"],
+              paginationBoundary: date(12),
+              paginationPageCount: 2,
+            }}
+          />,
+        ),
+      )
+      expect(projection!.items.map((item) => item.id)).toEqual(
+        storyHasNext ? ["story-row"] : ["story-row", "sdk-new"],
+      )
+      expect(entries.fetchNextPage).toHaveBeenCalledOnce()
+      expect(reader.loadMore).not.toHaveBeenCalled()
+    },
+  )
   it("去重即时隐藏与恢复已加载原文，不依赖远程缓存仍保有该文章", async () => {
     const hidden = new Set<string>()
     const entries = { ...makeEntries(), isEntryHidden: (id: string) => hidden.has(id) }
