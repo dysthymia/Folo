@@ -45,15 +45,19 @@ export function contentIdentity(
 }
 
 export function expandXContexts(store: Store) {
+  // 没有保存查询的绑定就不扫描正文，也不占用其他后台通道需要的写锁。
+  const boundPosts = store.xQueries.boundPostIds()
+  if (!boundPosts.size) return
   const originals = new Map<string, SourceEntry>()
   // 扩展 X 查询上下文也按小批扫描，避免 worker 启动时先保留全部订阅正文。
   for (const input of store.automation.scanInputs()) {
     const id = xPostId(input.body)
-    if (!id) continue
+    if (!id || !boundPosts.has(id)) continue
     const previous = originals.get(id)
     if (!previous || (input.body.content?.length ?? 0) > (previous.content?.length ?? 0))
       originals.set(id, input.body)
   }
+  if (!originals.size) return
   store.transaction(() => {
     for (const [postId, original] of originals) {
       for (const context of store.xQueries.postContexts(postId)) {

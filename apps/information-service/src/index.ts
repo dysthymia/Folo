@@ -511,9 +511,24 @@ try {
     "unknown_command",
     "production_web_build_required",
   ])
+  // 只记录 SQLite 的数字错误码和执行线程，不输出查询、文章或模型返回。
+  const sqliteErrcode =
+    error instanceof Error &&
+    "code" in error &&
+    error.code === "ERR_SQLITE_ERROR" &&
+    "errcode" in error &&
+    typeof error.errcode === "number"
+      ? error.errcode
+      : undefined
   print({
     error:
       error instanceof Error && commandErrors.has(error.message) ? error.message : errorCode(error),
+    sqliteErrcode,
+    ...(isLegacyWorker()
+      ? { workerLane: "legacy" }
+      : command === "worker"
+        ? { workerLane: "main" }
+        : {}),
   })
   process.exitCode = 1
 } finally {

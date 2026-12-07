@@ -3,13 +3,34 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 
 import { join } from "pathe"
-import { expect, it } from "vitest"
+import { expect, it, vi } from "vitest"
 
 import { AIConfigStore } from "./ai-config"
 import type { CodexJsonOptions } from "./codex"
 import { contentIdentity, expandXContexts, originalUrlIdentity, xPostId } from "./content-identity"
 import { runEntryProcessing } from "./processing-engine"
 import { Store } from "./store"
+
+it("没有保存查询绑定时不扫描原文或持有 SQLite 写锁", () => {
+  const store = new Store(":memory:")
+  try {
+    store.bindOwner("owner")
+    store.xQueries.create({
+      query: "test",
+      title: "空查询",
+      view: 0,
+      category: null,
+      enabled: true,
+    })
+    const scan = vi.spyOn(store.automation, "scanInputs")
+    const transaction = vi.spyOn(store, "transaction")
+    expandXContexts(store)
+    expect(scan).not.toHaveBeenCalled()
+    expect(transaction).not.toHaveBeenCalled()
+  } finally {
+    store.close()
+  }
+})
 
 it.each([false, true])(
   "同一原帖跨查询上下文与水合小批复用，separateBatches=%s",
