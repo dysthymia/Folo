@@ -8,7 +8,9 @@ import { join } from "pathe"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { AIConfigStore } from "./ai-config"
+import { legacyRevision, readingView } from "./content-roundup-attention"
 import type { ContentRoundupClassification } from "./content-roundup-classification"
+import type { ContentRoundup } from "./content-roundups"
 import type { ContentTagEntry } from "./content-tags"
 import { ContentUnreadPrefetch } from "./content-unread-prefetch"
 import type { Source } from "./folo"
@@ -258,6 +260,42 @@ describe("轻量主题汇总", () => {
       read: false,
       hasImportantUpdate: false,
     })
+  })
+
+  it("升级前只读过旧修订时保留后加资料的未读状态和排序时间", () => {
+    const sources = [3, 2, 1].map((i) => ({
+      id: String(i),
+      sourceKey: "feed/a",
+      title: `旧报道 ${i}`,
+      description: `既有简介 ${i}`,
+      publishedAt: new Date(Date.UTC(2026, 4, i)).toISOString(),
+      url: null,
+      sourceTitle: "来源",
+    }))
+    const title = "港口停航",
+      earlier = legacyRevision(title, sources.slice(1))
+    const card: ContentRoundup = {
+      id: "port",
+      title,
+      sources,
+      revision: legacyRevision(title, sources),
+      updatedAt: sources[0]!.publishedAt,
+    }
+    const keepers = new Map<string, string>()
+    const oldReceipt = { read_revision: earlier }
+    expect(readingView(card, keepers, oldReceipt)).toMatchObject({
+      read: false,
+      updatedAt: card.updatedAt,
+      substantiveRevision: card.revision,
+    })
+    const seen = [
+      ...readingView({ ...card, sources: sources.slice(1), revision: earlier }, keepers, oldReceipt)
+        .snapshot,
+    ]
+    expect(
+      readingView(card, keepers, { ...oldReceipt, read_signals: JSON.stringify(seen) }).read,
+    ).toBe(false)
+    expect(readingView(card, keepers, { read_revision: card.revision }).read).toBe(true)
   })
 
   it("贡献引文无法定位时保持待判，原文继续独立可读", () => {

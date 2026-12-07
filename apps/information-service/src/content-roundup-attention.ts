@@ -73,6 +73,7 @@ function computeReadingView(
       : undefined
   const snapshot = new Set<string>()
   const important = new Map<string, string[]>()
+  let unseenLegacySource = false
   const seenEquivalent = new Set<string>()
   const idKey = (s: RoundupSource) =>
     `source:${readingKey(JSON.stringify([s.id, s.title, s.description]))}`
@@ -117,7 +118,9 @@ function computeReadingView(
   const ordered = [...card.sources].sort(
     (a, b) => arrival(a) - arrival(b) || a.id.localeCompare(b.id),
   )
-  let updatedAt = ordered[1] ? new Date(arrival(ordered[1])).toISOString() : card.updatedAt
+  const hasReading = card.sources.some((source) => source.reading)
+  let updatedAt =
+    hasReading && ordered[1] ? new Date(arrival(ordered[1])).toISOString() : card.updatedAt
   let headlinePublished = ""
   for (const source of ordered) {
     // 重复回执或迟到转述不会把卡再顶上来。真正迟到的新事实按首次确认时间提醒，原文仍显示发稿时间。
@@ -125,6 +128,13 @@ function computeReadingView(
     remember(source, snapshot)
     if (keepers.has(source.id) || isRelated(source)) continue
     const kind = source.reading?.kind
+    // 老卡的新成员可能早于价值分级。保留当时的时间和未读资格，读过此前的前缀不代表读过它。
+    if (!kind || kind === "unassessed") {
+      if (source.publishedAt > updatedAt) updatedAt = source.publishedAt
+      if (seen && !acknowledged && !seen.has(idKey(source)) && !seenEquivalent.has(source.id))
+        unseenLegacySource = true
+      continue
+    }
     const explicit = kind === "development" || kind === "correction"
     if (!explicit) continue
     if (!keys.length) continue
@@ -147,11 +157,13 @@ function computeReadingView(
   const unreadLegacy = Boolean(readRevision && !acknowledged && !seen)
   const hasImportantUpdate = Boolean(readRevision && (delta.size || unreadLegacy))
   return {
-    read: Boolean(readRevision) && !hasImportantUpdate,
+    read: Boolean(readRevision) && !hasImportantUpdate && !unseenLegacySource,
     hasImportantUpdate,
     delta,
     snapshot,
-    substantiveRevision: revisionOf([card.id, [...new Set([...important.values()].flat())].sort()]),
+    substantiveRevision: hasReading
+      ? revisionOf([card.id, [...new Set([...important.values()].flat())].sort()])
+      : card.revision,
     updatedAt,
     title: headline && !card.title.includes(headline) ? `${card.title} · ${headline}` : card.title,
   }
