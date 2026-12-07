@@ -258,6 +258,20 @@ export class XQueryStore {
     return save
   }
 
+  boundPostIds(): Set<string> {
+    const owner = this.owner()
+    if (!owner) return new Set()
+    return new Set(
+      this.db
+        .prepare(
+          `SELECT DISTINCT b.post_id FROM x_post_bindings b
+           JOIN x_saved_queries q ON q.id=b.query_id WHERE q.owner_id=?`,
+        )
+        .all(owner)
+        .map(({ post_id }) => String(post_id)),
+    )
+  }
+
   // 供 worker 从一份 canonical 正文展开所有保存查询上下文，不能只保留首次命中的 query。
   postContexts(
     postId: string,
