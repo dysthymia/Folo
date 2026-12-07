@@ -129,7 +129,17 @@ const runLegacyJob = async (signal: AbortSignal) => {
 }
 const runLegacyProcessing = async (signal: AbortSignal) => {
   const processing = await runProcessingWorker(
-    { store, aiConfig, reader, runtimeDir: join(dataDir, "runtime") },
+    {
+      store,
+      aiConfig,
+      reader,
+      runtimeDir: join(dataDir, "runtime"),
+      // 单次命令没有下一轮，仍把写锁超时交给调用方。
+      reportScheduleBusy:
+        command === "run-once"
+          ? undefined
+          : (event) => print({ legacyScheduleBusy: { at: new Date().toISOString(), ...event } }),
+    },
     signal,
   )
   if (processing) {
@@ -525,9 +535,9 @@ try {
       error instanceof Error && commandErrors.has(error.message) ? error.message : errorCode(error),
     sqliteErrcode,
     ...(isLegacyWorker()
-      ? { workerLane: "legacy" }
+      ? { workerLane: "legacy", at: new Date().toISOString() }
       : command === "worker"
-        ? { workerLane: "main" }
+        ? { workerLane: "main", at: new Date().toISOString() }
         : {}),
   })
   process.exitCode = 1

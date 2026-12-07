@@ -80,6 +80,8 @@ export const MAX_PROCESSING_BATCHES_PER_RUN = 4
 const MAX_SOURCE_ROUNDS_PER_RUN = 4
 const inventoryRefreshTimes = new WeakMap<Store, number>()
 
+type SchedulePhase = "eligibility" | "inventory" | "tick" | "claim"
+
 export type ProcessingWorkerOptions = {
   store: Store
   reader: () => Promise<FoloReader>
@@ -90,40 +92,67 @@ export type ProcessingWorkerOptions = {
   aggregate?: typeof runStoryAggregation
   repair?: typeof runStoryRepair
   dedupe?: typeof runSemanticDedupe
+  reportScheduleBusy?: (event: { phase: SchedulePhase; sqliteErrcode: number }) => void
+}
+
+async function prepareProcessing(options: ProcessingWorkerOptions, signal: AbortSignal) {
+  const { store } = options
+  let phase: SchedulePhase = "eligibility"
+  try {
+    if (!store.ownerId || signal.aborted) return null
+    const cancelled = store.schedule.cancelPausedAutomatic()
+    if (!store.schedule.canRun()) return { cancelled }
+    if (!store.schedule.snapshot().config || !store.automation.releases().length) return null
+    // 三项新动作由独立执行器处理，不能因为总开关开启再唤醒整套旧模型流水线。
+    const active = store.automation.effective().config
+    const legacy = active ? legacyProcessingRules(active) : null
+    if (
+      active?.rules.some((rule) =>
+        rule.actions.some((action) => "engine" in action && action.engine === "content"),
+      ) &&
+      !legacy?.rules.some((rule) => rule.enabled)
+    )
+      return null
+    // 零匹配也必须先发现新增订阅，不能被旧规则范围提前截断。
+    const now = Date.now()
+    const hasPendingTrigger = store.schedule.hasPendingTrigger()
+    if (!hasPendingTrigger && now - (inventoryRefreshTimes.get(store) ?? 0) < 60_000) return null
+    inventoryRefreshTimes.set(store, now)
+    phase = "inventory"
+    const inventory = await refreshSourceSnapshot(store, options.reader, signal)
+    const ruleSources =
+      store.schedule.snapshot().config?.scope.mode === "rules"
+        ? resolveAIRuleSourceKeys(store, legacy)
+        : null
+    // 规则停用或暂时没有匹配来源时，旧队列也不能重新触发模型。
+    if (ruleSources?.length === 0) return null
+    phase = "tick"
+    store.schedule.tick(new Date())
+    if (!store.automation.releases().length) return null
+    phase = "claim"
+    const trigger = store.schedule.claim(new Date(), 30 * 60_000)
+    return { trigger, inventory, ruleSources }
+  } catch (error) {
+    const sqliteErrcode = error instanceof Error && "errcode" in error ? error.errcode : undefined
+    if (
+      typeof sqliteErrcode !== "number" ||
+      (sqliteErrcode & 255) !== 5 ||
+      !options.reportScheduleBusy
+    )
+      throw error
+    // 领取前遇到写锁且当前事务已回滚；等下一轮正常调度，本轮没有已发送的模型请求。
+    options.reportScheduleBusy({ phase, sqliteErrcode })
+    return null
+  }
 }
 
 // 调度只领取明确保存的范围；尚未选择来源或发布规则时不会生成模型请求。
 export async function runProcessingWorker(options: ProcessingWorkerOptions, signal: AbortSignal) {
+  const prepared = await prepareProcessing(options, signal)
+  if (!prepared) return null
+  if ("cancelled" in prepared) return prepared.cancelled
   const { store } = options
-  if (!store.ownerId || signal.aborted) return null
-  const cancelled = store.schedule.cancelPausedAutomatic()
-  if (!store.schedule.canRun()) return cancelled
-  if (!store.schedule.snapshot().config || !store.automation.releases().length) return null
-  // 三项新动作由独立执行器处理，不能因为总开关开启再唤醒整套旧模型流水线。
-  const active = store.automation.effective().config
-  const legacy = active ? legacyProcessingRules(active) : null
-  if (
-    active?.rules.some((rule) =>
-      rule.actions.some((action) => "engine" in action && action.engine === "content"),
-    ) &&
-    !legacy?.rules.some((rule) => rule.enabled)
-  )
-    return null
-  // 零匹配也必须先发现新增订阅，不能被旧规则范围提前截断。
-  const now = Date.now()
-  const hasPendingTrigger = store.schedule.hasPendingTrigger()
-  if (!hasPendingTrigger && now - (inventoryRefreshTimes.get(store) ?? 0) < 60_000) return null
-  inventoryRefreshTimes.set(store, now)
-  const inventory = await refreshSourceSnapshot(store, options.reader, signal)
-  const ruleSources =
-    store.schedule.snapshot().config?.scope.mode === "rules"
-      ? resolveAIRuleSourceKeys(store, legacy)
-      : null
-  // 规则停用或暂时没有匹配来源时，旧队列也不能重新触发模型。
-  if (ruleSources?.length === 0) return null
-  store.schedule.tick(new Date())
-  if (!store.automation.releases().length) return null
-  const trigger = store.schedule.claim(new Date(), 30 * 60_000)
+  const { trigger, inventory, ruleSources } = prepared
   if (!trigger?.leaseToken) return null
   if (ruleSources)
     trigger.sourceKeys = trigger.sourceKeys.filter((key) => ruleSources.includes(key))

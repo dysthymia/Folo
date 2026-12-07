@@ -1,5 +1,8 @@
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { DatabaseSync } from "node:sqlite"
 
+import { join } from "pathe"
 import { afterEach, describe, expect, it } from "vitest"
 
 import { ProcessingScheduleStore } from "./processing-schedule"
@@ -33,6 +36,54 @@ afterEach(() => {
 })
 
 describe("处理计划", () => {
+  it("另一连接尝试写入时仍能推进水位，再且仅领取一次到点的任务", () => {
+    const directory = mkdtempSync(join(tmpdir(), "folo-schedule-lock-"))
+    const path = join(directory, "schedule.sqlite")
+    const db = new DatabaseSync(path, { timeout: 0 })
+    const other = new DatabaseSync(path, { timeout: 0 })
+    try {
+      db.exec(`PRAGMA journal_mode=WAL;
+        CREATE TABLE concurrent_writes (value INTEGER);
+        CREATE TABLE fixture_owner (id TEXT);
+        INSERT INTO fixture_owner VALUES ('owner');`)
+      const owner = db.prepare("SELECT id FROM fixture_owner")
+      const attempts: number[] = []
+      let competing = false
+      const schedule = new ProcessingScheduleStore(db, () => {
+        const id = String(owner.get()?.id)
+        if (competing) {
+          competing = false
+          // 模拟其他连接在调度开始读库后、更新水位前提交。
+          try {
+            other.exec("INSERT INTO concurrent_writes VALUES (1)")
+            attempts.push(0)
+          } catch (error) {
+            if (!(error instanceof Error) || !("errcode" in error) || error.errcode !== 5)
+              throw error
+            attempts.push(error.errcode)
+          }
+        }
+        return id
+      })
+      configure(schedule, { times: ["23:00"] })
+      schedule.tick("2026-04-01T14:50:00.000Z")
+      competing = true
+      expect(schedule.tick("2026-04-01T15:01:00.000Z")).toHaveLength(1)
+      expect(attempts).toEqual([5])
+      other.exec("INSERT INTO concurrent_writes VALUES (2)")
+      competing = true
+      const trigger = schedule.claim("2026-04-01T15:01:01.000Z")
+      expect(trigger).toMatchObject({ scheduledFor: "2026-04-01T23:00", status: "running" })
+      expect(attempts).toEqual([5, 5])
+      expect(schedule.tick("2026-04-01T15:02:00.000Z")).toEqual([])
+      expect(schedule.claim("2026-04-01T15:02:00.000Z")).toBeNull()
+    } finally {
+      other.close()
+      db.close()
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
   it("保存显式范围、默认五时点与 CAS revision", () => {
     const { schedule } = fixture()
     expect(configure(schedule)).toMatchObject({

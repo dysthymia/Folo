@@ -4,6 +4,8 @@ import type { DatabaseSync } from "node:sqlite"
 import type { ScheduleScope } from "@follow/information-core"
 import { scheduleScopeSchema } from "@follow/information-core"
 
+import { sqliteWriteTransaction } from "./sqlite-write"
+
 export const defaultScheduleTimes = ["08:00", "12:00", "15:00", "20:00", "23:00"] as const
 
 export type ProcessingScheduleInput = {
@@ -373,16 +375,8 @@ export class ProcessingScheduleStore {
   }
 
   private transaction<T>(operation: () => T): T {
-    // 可嵌入 Store 的外层事务，确保水位推进和触发记录不会半提交。
-    this.db.exec("SAVEPOINT processing_schedule_write")
-    try {
-      const value = operation()
-      this.db.exec("RELEASE processing_schedule_write")
-      return value
-    } catch (error) {
-      this.db.exec("ROLLBACK TO processing_schedule_write; RELEASE processing_schedule_write")
-      throw error
-    }
+    // 调度先取写锁再查询水位或租约，也可嵌入 Store 的外层事务。
+    return sqliteWriteTransaction(this.db, operation)
   }
 
   private ownerId(): string {

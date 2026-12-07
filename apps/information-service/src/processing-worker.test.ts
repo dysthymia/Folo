@@ -1,18 +1,23 @@
 import { randomUUID } from "node:crypto"
+import { mkdtempSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { DatabaseSync } from "node:sqlite"
 
+import { join } from "pathe"
 import { describe, expect, it, vi } from "vitest"
 
 import { AIConfigStore } from "./ai-config"
 import type { Source, SourceEntry } from "./folo"
 import { FoloReader } from "./folo"
 import { processListLoaded } from "./processing-list-load"
+import { ProcessingScheduleStore } from "./processing-schedule"
 import { acquireSources } from "./processing-source-sync"
 import { runProcessingWorker } from "./processing-worker"
 import { PublicArticleError } from "./public-article"
 import { Store } from "./store"
 
-function fixture() {
-  const store = new Store(":memory:")
+function fixture(path = ":memory:") {
+  const store = new Store(path)
   store.bindOwner("owner")
   const source = {
     key: "feed/1",
@@ -62,6 +67,77 @@ function fixture() {
 }
 
 describe("调度到处理的后台链路", () => {
+  it.each(["tick", "claim"] as const)(
+    "旧调度等待写锁时保留队列并在下一轮继续：%s",
+    async (phase) => {
+      const directory = mkdtempSync(join(tmpdir(), "folo-worker-lock-"))
+      const path = join(directory, "information.sqlite")
+      const options = fixture(path)
+      const db = new DatabaseSync(path, { timeout: 0 })
+      const other = new DatabaseSync(path, { timeout: 0 })
+      try {
+        vi.useFakeTimers({ toFake: ["Date"] })
+        vi.setSystemTime(new Date("2026-12-08T01:00:00.000Z"))
+        const { store, processEntries, acquire } = options
+        store.schedule.save(
+          {
+            sourceKeys: ["feed/1"],
+            historySince: "2026-01-01T00:00:00.000Z",
+            timeZone: "UTC",
+            times: ["23:00"],
+            enabled: true,
+          },
+          0,
+        )
+        store.automation.publish(0, { mode: "future" }, randomUUID())
+        const queued = store.schedule.manual(randomUUID(), new Date())
+        const contender = new ProcessingScheduleStore(db, () => "owner")
+        const underWriteLock = <T>(operation: () => T): T => {
+          other.exec("BEGIN IMMEDIATE")
+          try {
+            return operation()
+          } finally {
+            other.exec("ROLLBACK")
+          }
+        }
+        if (phase === "tick") {
+          const tick = (now: Date | string) => underWriteLock(() => contender.tick(now))
+          vi.spyOn(store.schedule, "tick").mockImplementationOnce(tick).mockImplementationOnce(tick)
+        } else {
+          const claim = (now: Date | string, leaseMs?: number) =>
+            underWriteLock(() => contender.claim(now, leaseMs))
+          vi.spyOn(store.schedule, "claim")
+            .mockImplementationOnce(claim)
+            .mockImplementationOnce(claim)
+        }
+        const reportScheduleBusy = vi.fn()
+        const signal = new AbortController().signal
+        await expect(runProcessingWorker(options, signal)).rejects.toMatchObject({ errcode: 5 })
+        expect(await runProcessingWorker({ ...options, reportScheduleBusy }, signal)).toBeNull()
+        expect(reportScheduleBusy).toHaveBeenCalledExactlyOnceWith({ phase, sqliteErrcode: 5 })
+        expect(store.schedule.pendingTriggers().map(({ id }) => id)).toEqual([queued.id])
+        expect(acquire).not.toHaveBeenCalled()
+        expect(processEntries).not.toHaveBeenCalled()
+
+        expect(await runProcessingWorker({ ...options, reportScheduleBusy }, signal)).toMatchObject(
+          {
+            id: queued.id,
+            status: "succeeded",
+          },
+        )
+        expect(store.schedule.pendingTriggers()).toEqual([])
+        expect(store.schedule.triggers().filter(({ id }) => id === queued.id)).toHaveLength(1)
+        expect(acquire).toHaveBeenCalledTimes(1)
+      } finally {
+        vi.useRealTimers()
+        other.close()
+        db.close()
+        options.store.close()
+        rmSync(directory, { recursive: true, force: true })
+      }
+    },
+  )
+
   it("采集最多80页即交还租约，续采从保存游标继续", async () => {
     const options = fixture()
     try {
