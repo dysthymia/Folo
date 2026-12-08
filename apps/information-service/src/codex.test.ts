@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
+import { execFileSync } from "node:child_process"
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { afterEach, test } from "node:test"
+import { after, afterEach, before, test } from "node:test"
 import { setTimeout as delay } from "node:timers/promises"
 
 import { join } from "pathe"
@@ -18,6 +19,24 @@ test("仅未启动的资源错误可安全补领，权限错误和已启动的�
 })
 
 const temporaryDirs: string[] = []
+let launcherDir: string
+let fakeCommand: string
+before(async () => {
+  // macOS 首次执行外置盘上的新脚本可能超过用例的 500ms 期限。共用已预热的入口，各用例仍启动独立进程。
+  launcherDir = await mkdtemp(join(tmpdir(), "folo-test-launcher-"))
+  fakeCommand = join(launcherDir, "fake-codex")
+  await writeFile(
+    fakeCommand,
+    `#!${process.execPath}
+if (process.argv[2] !== "--warmup") require(require("node:path").resolve(process.cwd(), "../../scenario.cjs"));
+`,
+    { mode: 0o700 },
+  )
+  execFileSync(fakeCommand, ["--warmup"])
+})
+after(async () => {
+  if (launcherDir) await rm(launcherDir, { recursive: true, force: true })
+})
 afterEach(async () => {
   await Promise.all(
     temporaryDirs.splice(0).map((path) => rm(path, { recursive: true, force: true })),
@@ -39,14 +58,12 @@ const validate = (value: unknown): value is { summary: string } =>
 const fixture = async (body: string) => {
   const root = await mkdtemp(join(tmpdir(), "folo-codex-test-"))
   temporaryDirs.push(root)
-  const command = join(root, "fake-codex")
   const runtimeDir = join(root, "runtime")
   await mkdir(runtimeDir)
   // 本地假 CLI 只模拟进程与 JSONL 协议，不读取认证，也不会进行付费模型调用。
   await writeFile(
-    command,
-    `#!${process.execPath}
-const fs = require("node:fs");
+    join(root, "scenario.cjs"),
+    `const fs = require("node:fs");
 const args = process.argv.slice(2);
 const output = args[args.indexOf("--output-last-message") + 1];
 const emit = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
@@ -54,10 +71,9 @@ const result = (value) => fs.writeFileSync(output, JSON.stringify(value));
 ${body}
 `,
   )
-  await chmod(command, 0o700)
   const run = (overrides: Partial<Parameters<typeof runCodexJson<{ summary: string }>>[0]> = {}) =>
     runCodexJson({
-      command,
+      command: fakeCommand,
       runtimeDir,
       prompt: "仅总结这段中文文章。",
       model: "test-model",
