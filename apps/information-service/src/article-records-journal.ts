@@ -32,6 +32,7 @@ export type ArticleRecordStage =
   | "story"
 export type ArticleRecordWrite = {
   stage: ArticleRecordStage
+  execution?: "local"
   status: "pending" | "completed" | "failed" | "skipped"
   refs: ArticleRecordRef[]
   batchId?: string
@@ -117,6 +118,7 @@ function prepareWrite(owner: string, record: ArticleRecordWrite) {
   if (raw.state === "withheld" || raw.state === "redacted") flags.redacted = true
   const body = JSON.stringify({
     stage: record.stage,
+    execution: record.execution === "local" ? "local" : undefined,
     status: record.status,
     batchId: text(record.batchId, 256),
     callId: text(record.callId, 256),

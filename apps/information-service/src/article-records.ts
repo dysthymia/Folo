@@ -20,6 +20,7 @@ import type { ContentDedupeStore } from "./content-dedupe"
 type View = Pick<
   ArticleRecordWrite,
   | "status"
+  | "execution"
   | "rule"
   | "version"
   | "model"
@@ -221,6 +222,13 @@ export class ArticleRecords {
               : undefined,
       })
       if (tag.event_state) {
+        const evidence = json(tag.event_evidence)
+        // 旧标签回执的执行方式可能未知，只有带本地恢复标识的事件才可以这样说明。
+        const recoveredLocally =
+          evidence !== null &&
+          typeof evidence === "object" &&
+          "recovery" in evidence &&
+          typeof evidence.recovery === "string"
         const stale =
           tag.event_state !== "pending" && tag.event_material_version !== tag.current_material
         const state = stale ? "pending" : tag.event_state
@@ -231,11 +239,12 @@ export class ArticleRecords {
           null,
           {
             materialFingerprint: str(tag.event_material_version),
+            execution: !stale && state === "event" && recoveredLocally ? "local" : undefined,
             parsed: {
               state,
               topicId: tag.topic_id,
               section: tag.section,
-              evidence: json(tag.event_evidence),
+              evidence,
               contribution: json(tag.reading_evidence),
             },
             action: state === "event" ? "已确定具体事件" : "保留原文",

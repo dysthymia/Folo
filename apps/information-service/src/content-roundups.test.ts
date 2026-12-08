@@ -123,6 +123,42 @@ function setup(rules = [rule("roundup")], path = ":memory:") {
   return { store, add, publish }
 }
 
+function acquisitionIngest(store: Store) {
+  const actor = "Northstar Labs",
+    action = "完成收购 SolarGrid Systems"
+  const title = `${actor} ${action}`
+  const anchor = `${title}，交易编号 MNA-2026-SG71，双方已于今日签署交割文件。`
+  return (id: string, src: string, pending = false) => {
+    const entry = {
+      id,
+      sourceKey: `feed/${src}`,
+      title,
+      content: `${anchor}另一位记者补充：${id}，目前仍需要阅读两边新闻。`,
+      read: false,
+      url: `https://press.example/${id}`,
+      description: id,
+      publishedAt: new Date(Date.now() - 30_000).toISOString(),
+    }
+    store.saveEntry(entry)
+    store.contentTags.prefetchUnread([entry])
+    const job = store.contentTags.claim()[0]!
+    store.contentTags.finish(
+      job,
+      [{ id: null, name: title }],
+      {
+        topic: title,
+        section: null,
+        people: [],
+        organizations: [actor],
+        needsEvidence: pending,
+        event: { anchor, subject: actor, action, recurring: false, occurrence: null },
+      },
+      { id: "cte_northstar_close", name: title },
+    )
+    return entry
+  }
+}
+
 afterEach(async () => {
   // 删除临时库前等所有连接和已接收的旁路记录排空。
   await Promise.all(stores.splice(0).map((store) => store.close()))
@@ -131,6 +167,130 @@ afterEach(async () => {
 })
 
 describe("轻量主题汇总", () => {
+  it("后台优先复核新入库，已读旧卡保留身份，历史破损或超出规则的原文继续待判", () => {
+    vi.useFakeTimers()
+    const now = Date.UTC(2026, 11, 7, 9)
+    vi.setSystemTime(now)
+    const dir = mkdtempSync(join(tmpdir(), "roundup-local-recovery-"))
+    directories.push(dir)
+    const path = join(dir, "test.sqlite")
+    const { store } = setup(
+      [
+        rule("news", scope("feed/a", "feed/b", "feed/c"), scope("feed/a", "feed/b", "feed/c")),
+        {
+          ...rule("tags"),
+          actions: [{ type: "ai_classify", engine: "content", tagIds: ["topic:ai"] }],
+        },
+      ],
+      path,
+    )
+    const ingest = acquisitionIngest(store)
+    ingest("starter", "a")
+    ingest("other", "b")
+    const db = new DatabaseSync(path)
+    try {
+      // 十张旧的坏回执夾在游标中，普通读取和下一次正常确认均须继续。
+      for (let i = 0; i < 10; i++)
+        db.prepare(
+          "INSERT INTO content_tag_roundup_profiles(owner_id,identity_key,fingerprint,entity_labels,event_state,event_material_version) VALUES(?,?,?,?,?,?)",
+        ).run("owner", `broken-${i}`, "fingerprint", "{", "pending", "version")
+      store.contentRoundups.confirmMembers()
+      const first = store.contentRoundups.publishedItems()[0]!
+      expect(first).toBeTruthy()
+      store.contentRoundups.readerState(first.id, { revision: first.revision, read: true })
+      const late = ingest("late", "c", true),
+        outside = ingest("outside", "d", true),
+        invalid = ingest("bad-date", "c", true)
+      db.prepare(
+        "UPDATE content_tag_items SET payload=json_set(payload,'$.publishedAt','-271821-04-20T00:00:00.000Z') WHERE item_id='bad-date'",
+      ).run()
+      const lateStatus = () => store.contentTags.query([late])[0]!.roundupState
+      expect(lateStatus()).toBe("pending")
+      expect(store.contentRoundups.detail(first.id)?.sources).toHaveLength(2)
+      vi.setSystemTime(now + 6_000)
+      // 外层事务回滚时不能推进游标或发布记录；另一连接仍可完成本轮，旧卡不分叉。
+      expect(() =>
+        store.transaction(() => {
+          store.contentRoundups.confirmMembers()
+          throw new Error("rollback")
+        }),
+      ).toThrow("rollback")
+      expect(lateStatus()).toBe("pending")
+      const peer = new Store(path)
+      stores.push(peer)
+      peer.contentRoundups.confirmMembers()
+      store.contentRoundups.confirmMembers()
+      expect(lateStatus()).toBe("event")
+      expect(store.contentTags.query([outside, invalid]).map((x) => x.roundupState)).toEqual([
+        "pending",
+        "pending",
+      ])
+      const later = store.contentRoundups.publishedItems()[0]!
+      expect(later.id).toBe(first.id)
+      expect(later.title).toBe(first.title)
+      expect(
+        store.contentRoundups
+          .detail(first.id)!
+          .sources.map((s) => s.id)
+          .sort(),
+      ).toEqual(["late", "other", "starter"])
+      expect(store.contentRoundups.readerState(first.id)?.read).toBe(false)
+      store.contentRoundups.confirmMembers()
+      expect(store.contentRoundups.publishedItems()[0]!.revision).toBe(later.revision)
+      expect(store.contentTags.claim()).toHaveLength(0)
+    } finally {
+      db.close()
+    }
+  })
+
+  it("待判扫描结束后，旧公告的核验恢复可由低频后台重检接回，不依赖主题序号", () => {
+    vi.useFakeTimers()
+    const now = Date.UTC(2026, 11, 7, 11)
+    vi.setSystemTime(now)
+    const dir = mkdtempSync(join(tmpdir(), "roundup-local-recheck-"))
+    directories.push(dir)
+    const path = join(dir, "read.sqlite")
+    const { store } = setup(
+      [
+        rule("roundup"),
+        {
+          ...rule("tags"),
+          actions: [{ type: "ai_classify", engine: "content", tagIds: ["topic:ai"] }],
+        },
+      ],
+      path,
+    )
+    const ingest = acquisitionIngest(store),
+      pending = ingest("first-pending", "a", true)
+    store.contentRoundups.confirmMembers()
+    expect(store.contentTags.query([pending])[0]!.roundupState).toBe("pending")
+    const later = ingest("verified-later", "b")
+    const db = new DatabaseSync(path)
+    try {
+      db.prepare(
+        "INSERT OR REPLACE INTO content_read_checks(owner_id,source_key,item_id,published_at,checked_at) VALUES(?,?,?,?,?)",
+      ).run("owner", later.sourceKey, later.id, later.publishedAt, -1)
+      vi.setSystemTime(now + 6 * 60_000)
+      store.contentRoundups.confirmMembers()
+      expect(store.contentTags.query([pending])[0]!.roundupState).toBe("pending")
+      const sequence = () =>
+        db.prepare("SELECT max(seq) AS n FROM content_roundup_topics WHERE owner_id='owner'").get()
+          ?.n
+      const before = sequence()
+      db.prepare("UPDATE content_read_checks SET checked_at=1 WHERE item_id=?").run(later.id)
+      expect(sequence()).toBe(before)
+      vi.setSystemTime(now + 8 * 60_000)
+      store.contentRoundups.confirmMembers()
+      expect(store.contentTags.query([pending])[0]!.roundupState).toBe("pending")
+      vi.setSystemTime(now + 37 * 60_000)
+      store.contentRoundups.confirmMembers()
+      expect(store.contentTags.query([pending])[0]!.roundupState).toBe("event")
+      expect(store.contentRoundups.publishedItems()).toHaveLength(1)
+    } finally {
+      db.close()
+    }
+  })
+
   it.each(["证据完整", "归属待判"] as const)(
     "Aztec 开源 Oxide 的两家报道按原文依据归组：%s",
     (mode) => {

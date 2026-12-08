@@ -223,10 +223,10 @@ function ArticleRecordCard({
     [t("processing.article_records.fingerprint"), record.materialFingerprint],
     [t("processing.article_records.input"), record.inputSummary],
   ].filter(([, value]) => value !== undefined)
-  // 精确去重和卡片成员更新只运行本地逻辑，不应把它们描述成遗失了模型回复。
+  // 本地事件恢复、精确去重和卡片成员更新都无需模型回复。
   const responseNotice =
     record.rawResponseState === "missing" &&
-    (record.stage === "roundup" || record.stage === "exact_dedupe")
+    (record.execution === "local" || record.stage === "roundup" || record.stage === "exact_dedupe")
       ? "local"
       : record.rawResponseState === "truncated" && !record.rawResponse
         ? "oversize"

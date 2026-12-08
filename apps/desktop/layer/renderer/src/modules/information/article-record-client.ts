@@ -29,6 +29,7 @@ const articleRecordSchema = z.object({
   rule: z.string().optional(),
   version: z.string().optional(),
   model: z.string().optional(),
+  execution: z.literal("local").optional(),
   batchId: z.string().optional(),
   callId: z.string().optional(),
   durationMs: z.number().nonnegative().optional(),

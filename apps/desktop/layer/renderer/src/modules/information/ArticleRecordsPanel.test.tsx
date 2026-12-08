@@ -97,13 +97,14 @@ describe("ArticleRecordsPanel", () => {
     expect(container.textContent).toContain("processing.article_records.response.missing")
   })
 
-  it("精确去重不提示丢失回复，超过容量时说明是否还保留文字", async () => {
+  it("本地精确去重和事件恢复无需模型回复，超限时说明是否保留文字", async () => {
     const result = response()
     const base = result.records[0]!
     request.mockResolvedValueOnce({
       ...result,
       records: [
         { ...base, stage: "exact_dedupe" },
+        { ...base, recordId: "local-event", stage: "event", execution: "local" },
         { ...base, recordId: "oversize", rawResponseState: "truncated" },
       ],
     })

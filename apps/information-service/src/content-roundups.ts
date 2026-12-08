@@ -22,6 +22,7 @@ import {
   roundupMemberRefs,
   sampleRoundupTopics,
 } from "./content-roundup-membership"
+import { installPendingRoundupIndex, PendingRoundupRecovery } from "./content-roundup-recovery"
 import { contentRoundupId, mergeRoundupTopics } from "./content-roundup-topic-merge"
 import type {
   ContentStoryReaderChanges,
@@ -199,6 +200,7 @@ function groupsForTopic(
 
 /** 只读投影已发布的轻量标签索引；成员正文、阅读状态和后台模型队列均独立。 */
 export class ContentRoundupStore {
+  private readonly recovery: PendingRoundupRecovery
   private duplicates = { version: "", representatives: new Map<string, string>() }
 
   // 现有角色投影已核对正文版本、事件等价证据、规则范围和人工恢复。仅在版本变化时建索引。
@@ -238,6 +240,7 @@ export class ContentRoundupStore {
     private readonly dedupe: ContentDedupeStore,
     readonly articleRecord?: ArticleRecordSink,
   ) {
+    this.recovery = new PendingRoundupRecovery(db, policy, articleRecord)
     db.exec("SAVEPOINT install_content_roundup")
     try {
       const installed = db
@@ -272,6 +275,7 @@ export class ContentRoundupStore {
         "CREATE INDEX IF NOT EXISTS content_roundup_unmigrated_reads ON content_roundup_reader(owner_id) WHERE read_revision>0 AND read_signals IS NULL",
       )
       installRoundupClassificationChanges(db)
+      installPendingRoundupIndex(db)
       for (const event of ["INSERT", "UPDATE", "DELETE"]) {
         const ref = event === "DELETE" ? "OLD" : "NEW"
         // 后台和 HTTP 可在不同进程，确认/撤销也须使对方的只读投影定点失效。
@@ -705,6 +709,9 @@ export class ContentRoundupStore {
 
   // 后台确认成员时，同一事务登记新入组原文的已读请求。卡片保有独立读态。
   confirmMembers(): RoundupCoverage[] {
+    // 后台确认入口同时复核一小页已有正文的待判项。普通读取仅查看旧投影。
+    const owner = this.ownerId()
+    if (owner) this.recovery.refresh(owner, Date.now())
     const cache = this.projection()
     if (!cache) return []
     if (cache.enabled && !cache.running) return []
