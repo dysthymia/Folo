@@ -236,8 +236,9 @@ export async function runContentDedupeWorker(options: {
       }
       return store.contentDedupe.sameVerifiedPhotos(...pair.items)
     }
-    const finishPair = (pair: ContentDedupePair, decision: SemanticDuplicateEvaluation | null) =>
-      store.waitForWrite(() => store.contentDedupe.finish(pair, decision))
+    // 等锁只重试同一次结算，保留精确比较的阶段和原判定。
+    const finishPair = (...args: Parameters<typeof store.contentDedupe.finish>) =>
+      store.waitForWrite(() => store.contentDedupe.finish(...args))
     for (const [index, comparison] of candidates.entries()) {
       const pair = permittedPairs[index]!
       const [left, right] = comparison.entries

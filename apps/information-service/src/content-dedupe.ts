@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite"
 
 import type { ArticleRecordSink } from "./article-record-capture"
-import { articleRef, recordArticle } from "./article-record-capture"
+import { articleRef, recordCommittedArticle } from "./article-record-capture"
 import { AutomationError } from "./automation-store"
 import type { ContentAutomationPolicy, ReadingGroupRules } from "./content-automation-policy"
 import {
@@ -807,7 +807,7 @@ export class ContentDedupeStore {
       )
       .run(this.ownerId() ?? "", pair.key, pair.attempt)
     if (write.changes)
-      recordArticle(this.articleRecord, pair.items[0].owner, () => ({
+      recordCommittedArticle(this.db, this.articleRecord, pair.items[0].owner, () => ({
         stage: "semantic_dedupe",
         status: "pending",
         batchId: pair.attempt,
@@ -878,7 +878,7 @@ export class ContentDedupeStore {
       )
     // 只登记本次尝试实际更新的记录；已过期的任务不能把后来任务的结果算作自己的。
     if (updated.changes)
-      recordArticle(this.articleRecord, left.owner, () => ({
+      recordCommittedArticle(this.db, this.articleRecord, left.owner, () => ({
         stage,
         status: !valid
           ? "skipped"

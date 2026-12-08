@@ -12,6 +12,7 @@ import { runContentTagWorker } from "./content-tags-worker"
 import type { FoloReader, Source } from "./folo"
 import { refreshSourceSnapshot } from "./processing-source-sync"
 import { installWorkerSqliteDiagnostics, sqliteFailure } from "./sqlite-diagnostics"
+import { afterSqliteCommit, sqliteWriteTransaction } from "./sqlite-write"
 import { Store } from "./store"
 import { runWorkerLoop } from "./worker-lifecycle"
 
@@ -24,9 +25,9 @@ function fixture() {
   return {
     store,
     writer,
-    close() {
+    async close() {
       writer.close()
-      store.close()
+      await store.close()
       rmSync(directory, { recursive: true, force: true })
     },
   }
@@ -73,7 +74,7 @@ it("主 worker 读完来源后等写锁时仍推进其他通道，清单和成�
     expect(store.sourceSync.inventoryStatus()).toMatchObject({ snapshot: "fresh", failure: null })
   } finally {
     clearTimeout(release)
-    close()
+    await close()
   }
 })
 
@@ -164,13 +165,47 @@ it("标签模型返回后遇到写锁，只重试本地发布并保留单份运�
       labels: [{ name: "并发标签" }],
     })
     expect(writer.prepare("SELECT count(*) AS n FROM content_tag_runs").get()?.n).toBe(1)
+    // 等锁重试只提交一次；外层事务成功后，单篇也能查到最终应用动作。
+    const applied = (await store.articleJournal.read("owner", item.sourceKey, item.id)).filter(
+      (row) => row.stage === "tags" && row.action === "已应用标签",
+    )
+    expect(applied).toHaveLength(1)
   } finally {
     clearTimeout(release)
-    close()
+    await close()
   }
 })
 
-it("写锁日志记录语句摘要和位置，隐藏 SQL 文本及绑定值", () => {
+it("保存点回滚只撤销该段处理记录，最外层回滚不发布任何动作", () => {
+  const db = new DatabaseSync(":memory:")
+  const applied: string[] = []
+  const wave = () => {
+    afterSqliteCommit(db, () => applied.push("首条"))
+    expect(() =>
+      sqliteWriteTransaction(db, () => {
+        afterSqliteCommit(db, () => applied.push("已回滚"))
+        throw new Error("取消子批")
+      }),
+    ).toThrow("取消子批")
+    sqliteWriteTransaction(db, () => afterSqliteCommit(db, () => applied.push("末条")))
+    expect(applied).toEqual([])
+  }
+  try {
+    expect(() =>
+      sqliteWriteTransaction(db, () => {
+        wave()
+        throw new Error("取消整批")
+      }),
+    ).toThrow("取消整批")
+    expect(applied).toEqual([])
+    sqliteWriteTransaction(db, wave)
+    expect(applied).toEqual(["首条", "末条"])
+  } finally {
+    db.close()
+  }
+})
+
+it("写锁日志记录语句摘要和位置，隐藏 SQL 文本及绑定值", async () => {
   installWorkerSqliteDiagnostics()
   const { writer, close } = fixture()
   const file = String(writer.prepare("PRAGMA database_list").get()?.file)
@@ -194,6 +229,6 @@ it("写锁日志记录语句摘要和位置，隐藏 SQL 文本及绑定值", ()
     }
   } finally {
     other.close()
-    close()
+    await close()
   }
 })

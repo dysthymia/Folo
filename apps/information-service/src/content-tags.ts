@@ -4,7 +4,7 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite"
 import { z } from "zod"
 
 import type { ArticleRecordSink } from "./article-record-capture"
-import { articleRef, recordArticle } from "./article-record-capture"
+import { articleRef, recordCommittedArticle } from "./article-record-capture"
 import type { ArticleRecordRef, ArticleRecordWrite } from "./article-records-journal"
 import type { ContentAutomationPolicy } from "./content-automation-policy"
 import { ContentOriginalReads } from "./content-original-reads"
@@ -408,9 +408,8 @@ export class ContentTagStore {
 
   private recordTagReuse(owner: string, refs: ArticleRecordRef[]) {
     // 复用只归入实际展示标签的来源版本，不给镜像条目复制一次模型调用。
-    if (this.db.isTransaction) return
     for (let offset = 0; offset < refs.length; offset += 40) {
-      recordArticle(this.articleRecord, owner, () => ({
+      recordCommittedArticle(this.db, this.articleRecord, owner, () => ({
         stage: "tags",
         status: "completed",
         rule: "content-tags",
@@ -940,16 +939,11 @@ export class ContentTagStore {
     // 兼容现行恢复任务的布尔参数和旧候选直接提供的事件分组凭据。
     groupOrRetry?: BoundEvent | boolean,
     retryBeforeStart = false,
-    afterCommit?: Array<() => void>,
   ) {
     const eventGroup = typeof groupOrRetry === "object" ? groupOrRetry : undefined
     const retryableBeforeStart = typeof groupOrRetry === "boolean" ? groupOrRetry : retryBeforeStart
-    const record = (make: () => ArticleRecordWrite) => {
-      if (!this.articleRecord || (this.db.isTransaction && !afterCommit)) return
-      const emit = () => recordArticle(this.articleRecord, job.owner, make)
-      if (afterCommit) afterCommit.push(emit)
-      else emit()
-    }
+    const record = (make: () => ArticleRecordWrite) =>
+      recordCommittedArticle(this.db, this.articleRecord, job.owner, make)
     const info = () => ({
       refs: [articleRef(job.entry, job.fingerprint)],
       batchId: job.attempt,
@@ -1189,13 +1183,10 @@ export class ContentTagStore {
   ) {
     if (!results.length) return
     // 任何一篇导致整波回滚时，均不能留下“已应用”的日志。
-    const outerTransaction = this.db.isTransaction
-    const afterCommit: Array<() => void> = []
     sqliteWriteTransaction(this.db, () => {
       for (const { job, labels, roundup, eventGroup, retryableBeforeStart } of results)
-        this.finish(job, labels, roundup, eventGroup, retryableBeforeStart, afterCommit)
+        this.finish(job, labels, roundup, eventGroup, retryableBeforeStart)
     })
-    if (!outerTransaction) for (const emit of afterCommit) emit()
   }
 
   // 人工命名校正只修改指定正文版本的标签，不改共享旧标签的其他文章，也不重新调用模型。

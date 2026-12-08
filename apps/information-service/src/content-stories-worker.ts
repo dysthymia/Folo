@@ -254,7 +254,12 @@ export async function runContentStoryWorker(options: {
     if (!committed) failureReason = "结果、引用、实际来源范围或材料版本未通过写入核验"
     return committed ? { processed: 1, modelCalls } : { processed: 0, failed: 1, modelCalls }
   } catch (error) {
-    if (sqliteBusyCode(error)) throw error
+    if (sqliteBusyCode(error)) {
+      // 模型可能已返回；结算未确认时只记录等待原因，不能宣告已应用或模型失败。
+      outcome = "write_pending"
+      failureReason = "本机数据库仍被占用，尚未确认处理结果"
+      throw error
+    }
     failureReason = "执行中断或模型响应不可用"
     if (!modelCalls) {
       await stories.waitForWrite(() => stories.deferUnsent(prepared ?? job))
@@ -272,7 +277,7 @@ export async function runContentStoryWorker(options: {
         rule: job.labelId,
         version: prepared?.instructionVersion,
         status:
-          outcome === "deferred"
+          outcome === "deferred" || outcome === "write_pending"
             ? "pending"
             : outcome === "published"
               ? "completed"

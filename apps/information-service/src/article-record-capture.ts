@@ -1,3 +1,5 @@
+import type { DatabaseSync } from "node:sqlite"
+
 import type { ArticleRecordRef, ArticleRecordWrite } from "./article-records-journal"
 import type { ProcessingInput } from "./automation-store"
 import type { CodexJsonOptions } from "./codex"
@@ -6,6 +8,7 @@ import { ContentModelDeferred } from "./content-model-backoff"
 import { DECISIONS_CANONICAL_MODEL } from "./decisions-config"
 import { DecisionsError, requestDecisions } from "./openrouter-decisions"
 import { ENTRY_PROMPT_VERSION } from "./processing-prompt"
+import { afterSqliteCommit } from "./sqlite-write"
 import type { Store } from "./store"
 
 export type ArticleRecordSink = (owner: string, record: ArticleRecordWrite) => void
@@ -47,6 +50,16 @@ export function recordArticle(
   } catch {
     /* 封存不可用时保留业务结论。 */
   }
+}
+
+// 写锁重试或保存点回滚时不产生“已应用”记录，组装日志也移出主库的写事务。
+export function recordCommittedArticle(
+  db: DatabaseSync,
+  sink: ArticleRecordSink | undefined,
+  owner: string,
+  make: () => ArticleRecordWrite,
+) {
+  if (sink) afterSqliteCommit(db, () => recordArticle(sink, owner, make))
 }
 
 // 每次真实执行只关联一次批回执；业务应用动作在版本和事务守卫通过之后单独登记。
