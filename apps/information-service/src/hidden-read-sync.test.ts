@@ -55,6 +55,31 @@ function fixture(path = ":memory:") {
 }
 
 describe("新隐藏结果的已读同步", () => {
+  it("官方成功回执遇到写锁时只补写本地，下一轮不会再发已读请求", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "folo-hidden-receipt-"))
+    temporaryDirectories.push(directory)
+    const path = join(directory, "receipt.sqlite")
+    const { db, outbox, run, decide, markEntriesRead } = fixture(path)
+    db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000")
+    const competing = new DatabaseSync(path, { timeout: 0 })
+    connections.push(competing)
+    outbox.activate("owner", () => new Set(["101"]))
+    decide("fresh")
+    let release: ReturnType<typeof setTimeout> | undefined
+    markEntriesRead.mockImplementationOnce(async () => {
+      competing.exec("BEGIN IMMEDIATE")
+      release = setTimeout(() => competing.exec("ROLLBACK"), 120)
+    })
+    try {
+      expect(await run(["102"])).toEqual({ synced: 1 })
+      expect(await run(["102"])).toBeNull()
+      expect(markEntriesRead).toHaveBeenCalledOnce()
+      expect(outbox.alreadySent("owner", "102")).toBe(true)
+    } finally {
+      clearTimeout(release)
+    }
+  })
+
   it("恢复待发的汇总回执，仅首次入组的未读成员入队，重叠规则按原文同步一次", async () => {
     const { db, outbox, run, decide, markEntriesRead, signal } = fixture()
     outbox.activate("owner", () => new Set())

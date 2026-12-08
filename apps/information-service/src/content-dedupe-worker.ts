@@ -22,6 +22,7 @@ import type {
 } from "./semantic-dedupe"
 import { evaluateSemanticDuplicateCandidates } from "./semantic-dedupe"
 import { sourceText } from "./service"
+import { sqliteBusyCode } from "./sqlite-write"
 import type { Store } from "./store"
 import { xDedupePhotoHash, xDedupePhotos } from "./x-dim-media"
 
@@ -105,12 +106,14 @@ export async function runContentDedupeWorker(options: {
 }) {
   const { store, signal } = options
   if (signal.aborted) return null
-  store.contentDedupe.plan()
+  await store.waitForWrite(() => store.contentDedupe.plan())
   // 暂停模型期间仍更新本地候选索引，保留尚未提交的比较。
   if (options.canStart?.() === false) return null
   // 事件种子由各原文独立产生，不同种子仍需按正常候选路径核对全文。
-  const pairs = store.contentDedupe.claim()
+  const pairs = await store.waitForWrite(() => store.transaction(() => store.contentDedupe.claim()))
   if (!pairs.length) return null
+  const saveMaterial = (item: ContentDedupeItem, material: SourceEntry | null) =>
+    store.waitForWrite(() => store.contentDedupe.saveMaterial(item, material))
   const hydrated = new Map<number, ContentDedupeItem>()
   let reader: FoloReader | undefined
   try {
@@ -132,7 +135,7 @@ export async function runContentDedupeWorker(options: {
           try {
             const official = cachedOfficialMaterial(store, item)
             if (official) {
-              store.contentDedupe.saveMaterial(item, official)
+              await saveMaterial(item, official)
               hydrated.set(item.seq, item)
               continue
             }
@@ -169,7 +172,7 @@ export async function runContentDedupeWorker(options: {
             const inspection = inspectMaterialContext(material)
             if (Object.keys(inspection.verified).length)
               material.context = { ...material.context, ...inspection.verified }
-            store.contentDedupe.saveMaterial(
+            await saveMaterial(
               item,
               contentDedupeNeedsFullText(material) ||
                 (expectedVersion &&
@@ -178,18 +181,21 @@ export async function runContentDedupeWorker(options: {
                 ? null
                 : material,
             )
-          } catch {
-            store.contentDedupe.saveMaterial(item, null)
+          } catch (error) {
+            if (sqliteBusyCode(error)) throw error
+            await saveMaterial(item, null)
           }
         }
         hydrated.set(item.seq, item)
       }
     // 抓取正文期间规则也可能变化，模型发送前重新核对，范围外任务保留待后续重评。
-    const permittedPairs = pairs.filter((pair) => {
-      if (store.contentDedupe.permitted(pair)) return true
-      store.contentDedupe.defer(pair)
-      return false
-    })
+    const permittedPairs = await store.waitForWrite(() =>
+      pairs.filter((pair) => {
+        if (store.contentDedupe.permitted(pair)) return true
+        store.contentDedupe.defer(pair)
+        return false
+      }),
+    )
     const candidates = permittedPairs.map(candidate)
     const paid: SemanticDuplicateCandidate[] = []
     const paidPairs: ContentDedupePair[] = []
@@ -216,8 +222,9 @@ export async function runContentDedupeWorker(options: {
             remainingPhotos--
             hashes.push(await xDedupePhotoHash(url, signal))
           }
-          store.contentDedupe.savePhotoHashes(item, hashes)
-        } catch {
+          await store.waitForWrite(() => store.contentDedupe.savePhotoHashes(item, hashes))
+        } catch (error) {
+          if (sqliteBusyCode(error)) throw error
           signal.throwIfAborted()
           failedPhotos.add(item.seq)
           return false
@@ -225,13 +232,15 @@ export async function runContentDedupeWorker(options: {
       }
       return store.contentDedupe.sameVerifiedPhotos(...pair.items)
     }
+    const finishPair = (pair: ContentDedupePair, decision: SemanticDuplicateEvaluation | null) =>
+      store.waitForWrite(() => store.contentDedupe.finish(pair, decision))
     for (const [index, comparison] of candidates.entries()) {
       const pair = permittedPairs[index]!
       const [left, right] = comparison.entries
       const verifiedPhotos =
         !left.contentComplete && !right.contentComplete && (await verifyPhotos(pair))
       if (verifiedPhotos === "defer") {
-        store.contentDedupe.defer(pair)
+        await store.waitForWrite(() => store.contentDedupe.defer(pair))
         continue
       }
       if (
@@ -240,7 +249,7 @@ export async function runContentDedupeWorker(options: {
           (item) => item.contentComplete && insufficientDedupeText(item.content ?? ""),
         )
       ) {
-        store.contentDedupe.finish(pair, {
+        await finishPair(pair, {
           pairKey: pair.key,
           duplicate: false,
           confidence: 0,
@@ -263,7 +272,7 @@ export async function runContentDedupeWorker(options: {
           left.publishedAt.slice(0, 10) === right.publishedAt.slice(0, 10) &&
           !pair.items.some((item) => xStatusId(item.entry.url)))
       ) {
-        store.contentDedupe.finish(
+        await finishPair(
           pair,
           contentDedupeReadingPolicy(pair, {
             pairKey: pair.key,
@@ -281,7 +290,7 @@ export async function runContentDedupeWorker(options: {
         continue
       }
       if (!left.contentComplete || !right.contentComplete) {
-        store.contentDedupe.finish(pair, {
+        await finishPair(pair, {
           pairKey: pair.key,
           duplicate: false,
           confidence: 0,
@@ -303,7 +312,7 @@ export async function runContentDedupeWorker(options: {
         (independentReadingFact(one.reading, sourceText(right.content ?? "")) ||
           independentReadingFact(two.reading, sourceText(left.content ?? "")))
       ) {
-        store.contentDedupe.finish(pair, {
+        await finishPair(pair, {
           pairKey: pair.key,
           duplicate: false,
           confidence: 1,
@@ -319,7 +328,7 @@ export async function runContentDedupeWorker(options: {
         .reduce((sum, entry) => sum + (entry.content?.length ?? 0), 0)
       // 未发送的候选留给后续批次，单次全文总量有上限，不能截断正文后继续判重。
       if (characters + extra > 120_000 && paid.length) {
-        store.contentDedupe.defer(pair)
+        await store.waitForWrite(() => store.contentDedupe.defer(pair))
         continue
       }
       characters += extra
@@ -333,8 +342,10 @@ export async function runContentDedupeWorker(options: {
       const config = await options.aiConfig.read()
       const execution = await options.aiConfig.execution(config)
       const allowed = paidPairs.map((pair) => store.contentDedupe.permitted(pair))
-      for (const [index, pair] of paidPairs.entries())
-        if (!allowed[index]) store.contentDedupe.defer(pair)
+      await store.waitForWrite(() => {
+        for (const [index, pair] of paidPairs.entries())
+          if (!allowed[index]) store.contentDedupe.defer(pair)
+      })
       const currentPaid = paid.filter((_, index) => allowed[index])
       if (!currentPaid.length) return { processed: pairs.length, modelPairs: 0 }
       modelPairs = currentPaid.length
@@ -360,22 +371,30 @@ export async function runContentDedupeWorker(options: {
         const matches = evaluations.filter((result) => result.pairKey === pair.key)
         return matches.length === 1 ? contentDedupeReadingPolicy(pair, matches[0]!) : null
       }
-      for (const [index, pair] of paidPairs.entries()) {
-        if (!allowed[index]) continue
-        const result = resultFor(pair, response.evaluations)
-        if (result?.status === "invalid_result" && result.reviewableConflict) {
-          review.push({ pair, candidate: paid[index]!, initial: result })
-        } else {
-          store.contentDedupe.finish(pair, result)
-        }
-      }
-      store.contentDedupe.recordRun(currentPaid.length, "completed", response)
+      // 模型已经返回，等锁仅重试本地结算。补判候选随同成功的事务返回。
+      await store.waitForWrite(() =>
+        store.transaction(() => {
+          review.length = 0
+          for (const [index, pair] of paidPairs.entries()) {
+            if (!allowed[index]) continue
+            const result = resultFor(pair, response.evaluations)
+            if (result?.status === "invalid_result" && result.reviewableConflict) {
+              review.push({ pair, candidate: paid[index]!, initial: result })
+            } else {
+              store.contentDedupe.finish(pair, result)
+            }
+          }
+          store.contentDedupe.recordRun(currentPaid.length, "completed", response)
+        }),
+      )
       // 只补判身份或证据冲突的候选，复用已获取正文，补判仍冲突时按无效结论保存。
-      const reviewing = review.filter((job) => {
-        if (!signal.aborted && store.contentDedupe.permitted(job.pair)) return true
-        store.contentDedupe.finish(job.pair, job.initial)
-        return false
-      })
+      const reviewing = await store.waitForWrite(() =>
+        review.filter((job) => {
+          if (!signal.aborted && store.contentDedupe.permitted(job.pair)) return true
+          store.contentDedupe.finish(job.pair, job.initial)
+          return false
+        }),
+      )
       if (reviewing.length) {
         modelPairs += reviewing.length
         try {
@@ -384,26 +403,42 @@ export async function runContentDedupeWorker(options: {
             candidates: reviewing.map((job) => job.candidate),
             review: true,
           })
-          for (const job of reviewing) {
-            const result = resultFor(job.pair, reviewed.evaluations)
-            store.contentDedupe.finish(job.pair, result ?? job.initial)
-          }
-          store.contentDedupe.recordRun(reviewing.length, "completed", reviewed)
+          await store.waitForWrite(() =>
+            store.transaction(() => {
+              for (const job of reviewing) {
+                const result = resultFor(job.pair, reviewed.evaluations)
+                store.contentDedupe.finish(job.pair, result ?? job.initial)
+              }
+              store.contentDedupe.recordRun(reviewing.length, "completed", reviewed)
+            }),
+          )
         } catch (error) {
-          for (const job of reviewing) store.contentDedupe.finish(job.pair, job.initial)
-          if (!(error instanceof ContentModelDeferred))
-            store.contentDedupe.recordRun(reviewing.length, "failed")
+          if (sqliteBusyCode(error)) throw error
+          await store.waitForWrite(() =>
+            store.transaction(() => {
+              for (const job of reviewing) store.contentDedupe.finish(job.pair, job.initial)
+              if (!(error instanceof ContentModelDeferred))
+                store.contentDedupe.recordRun(reviewing.length, "failed")
+            }),
+          )
         }
       }
     }
     return { processed: pairs.length, modelPairs }
   } catch (error) {
+    if (sqliteBusyCode(error)) throw error
     if (error instanceof ContentModelDeferred) {
-      for (const pair of pairs) store.contentDedupe.defer(pair)
+      await store.waitForWrite(() => {
+        for (const pair of pairs) store.contentDedupe.defer(pair)
+      })
       return { processed: 0, deferred: pairs.length }
     }
-    for (const pair of pairs) store.contentDedupe.finish(pair, null)
-    store.contentDedupe.recordRun(pairs.length, "failed")
+    await store.waitForWrite(() =>
+      store.transaction(() => {
+        for (const pair of pairs) store.contentDedupe.finish(pair, null)
+        store.contentDedupe.recordRun(pairs.length, "failed")
+      }),
+    )
     return { processed: 0, failed: pairs.length }
   }
 }

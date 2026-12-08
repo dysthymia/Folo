@@ -67,8 +67,14 @@ function fixture() {
     sourceSync: state,
     // 真实 Store 负责同时更新主来源表和来源同步快照；替身保持同一契约。
     replaceSources: vi.fn((sources: Source[], syncedAt?: string) => {
-      if (syncedAt) state.replaceSources(sources, syncedAt)
+      if (syncedAt) {
+        state.replaceSources(sources, syncedAt)
+        state.recordInventory(syncedAt, "fresh", null)
+      }
     }),
+    async waitForWrite<T>(write: () => T) {
+      return write()
+    },
     transaction(operation: () => void) {
       operation()
     },

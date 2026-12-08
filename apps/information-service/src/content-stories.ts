@@ -9,6 +9,7 @@ import { contentDedupeEvidence } from "./content-dedupe-evidence"
 import type { ContentTagEntry } from "./content-tags"
 import { missingMaterialContext } from "./material-context"
 import { sourceText } from "./service"
+import { sqliteWriteTransaction, waitForWorkerSqliteWrite } from "./sqlite-write"
 
 const VERSION = 2
 const WINDOW = 48 * 60 * 60 * 1000
@@ -1128,7 +1129,16 @@ export class ContentStoryStore {
     )
   }
 
+  // 回执与状态指针在同一个事务内，等锁时保留当前模型结果。
+  waitForWrite<T>(write: () => T) {
+    return waitForWorkerSqliteWrite(this.db, write)
+  }
+
   finish(job: ContentStoryJob, output: unknown, now = Date.now()) {
+    return sqliteWriteTransaction(this.db, () => this.finishLocked(job, output, now))
+  }
+
+  private finishLocked(job: ContentStoryJob, output: unknown, now: number) {
     if (this.ownerId() !== job.owner) return false
     const row = this.row(job.owner, job.id)
     if (

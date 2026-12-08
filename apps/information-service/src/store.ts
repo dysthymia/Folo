@@ -32,6 +32,7 @@ import { ProcessingSemanticStore } from "./processing-semantic-store"
 import { SourceSyncStore } from "./processing-source-sync"
 import { ProcessingStateStore } from "./processing-state"
 import { ResearchStore } from "./research-store"
+import { sqliteWriteTransaction, waitForWorkerSqliteWrite } from "./sqlite-write"
 import { StoryStore } from "./story-store"
 import { SubscriptionTagStore } from "./subscription-tags"
 import { XQueryStore } from "./x-query-store"
@@ -371,15 +372,12 @@ export class Store {
     }
   }
 
-  transaction(operation: () => void) {
-    this.db.exec("BEGIN IMMEDIATE")
-    try {
-      operation()
-      this.db.exec("COMMIT")
-    } catch (error) {
-      this.db.exec("ROLLBACK")
-      throw error
-    }
+  transaction<T>(operation: () => T) {
+    return sqliteWriteTransaction(this.db, operation)
+  }
+
+  waitForWrite<T>(write: () => T) {
+    return waitForWorkerSqliteWrite(this.db, write)
   }
 
   get ownerId(): string | null {
@@ -403,7 +401,10 @@ export class Store {
         .prepare("INSERT OR REPLACE INTO metadata VALUES ('source_inventory_known', '1')")
         .run()
       // 增量同步传入时间时，来源条件快照与主来源表必须同一事务提交。
-      if (syncedAt) this.sourceSync.replaceSources(sources, syncedAt)
+      if (syncedAt) {
+        this.sourceSync.replaceSources(sources, syncedAt)
+        this.sourceSync.recordInventory(syncedAt, "fresh", null)
+      }
     })
   }
 

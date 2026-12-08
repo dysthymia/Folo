@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite"
 
 import type { ContentOriginalReads } from "./content-original-reads"
 import type { FoloReader, SourceEntry } from "./folo"
+import { sqliteBusyCode, sqliteWriteTransaction, waitForWorkerSqliteWrite } from "./sqlite-write"
 
 type RecentReason = "subscription" | "block"
 type Reason = "dedupe" | "story" | "roundup" | RecentReason
@@ -163,8 +164,7 @@ export class HiddenReadOutbox {
       ON CONFLICT(owner_id,source_key,item_id) DO UPDATE SET body=excluded.body
     `)
     let queued = 0
-    this.db.exec("SAVEPOINT hidden_read_recent")
-    try {
+    return sqliteWriteTransaction(this.db, () => {
       for (const { entry, reason } of values) {
         const insertedAt = Date.parse(entry.insertedAt ?? "")
         if (
@@ -190,12 +190,8 @@ export class HiddenReadOutbox {
           queued++
         }
       }
-      this.db.exec("RELEASE hidden_read_recent")
       return queued
-    } catch (error) {
-      this.db.exec("ROLLBACK TO hidden_read_recent; RELEASE hidden_read_recent")
-      throw error
-    }
+    })
   }
 
   pending(owner: string, now: number): PendingHiddenRead[] {
@@ -266,8 +262,7 @@ export class HiddenReadOutbox {
     const dropObservation = this.db.prepare(
       "DELETE FROM hidden_read_observations WHERE owner_id=? AND item_id=?",
     )
-    this.db.exec("SAVEPOINT hidden_read_receipt")
-    try {
+    sqliteWriteTransaction(this.db, () => {
       if (receipt && this.originalReads && items.length) {
         // 只应用本次官方成功的写入；旧的已发送记号不能覆盖后来人工恢复的未读。
         this.originalReads.apply(
@@ -282,11 +277,7 @@ export class HiddenReadOutbox {
         stmt.run(owner, item.id)
         dropObservation.run(owner, item.id)
       }
-      this.db.exec("RELEASE hidden_read_receipt")
-    } catch (error) {
-      this.db.exec("ROLLBACK TO hidden_read_receipt; RELEASE hidden_read_receipt")
-      throw error
-    }
+    })
   }
 
   retry(owner: string, items: PendingHiddenRead[], now: number) {
@@ -298,6 +289,10 @@ export class HiddenReadOutbox {
       const delay = Math.min(900_000, 30_000 * 2 ** Math.min(item.attempts, 5))
       stmt.run(now + delay, owner, item.sourceKey, item.id, item.reason)
     }
+  }
+
+  waitForWrite<T>(operation: () => T) {
+    return waitForWorkerSqliteWrite(this.db, operation)
   }
 
   alreadySent(owner: string, itemId: string) {
@@ -331,17 +326,21 @@ export async function syncNewHiddenReads(options: {
   const pending = outbox.pending(owner, now())
   if (!pending.length) return null
   const belongs = () => !signal.aborted && options.ownerId() === owner && options.allowed()
-  const candidates = pending.filter((item) => {
-    if (!officialId.test(item.id) || !officialSource.test(item.sourceKey)) {
-      outbox.discard(owner, item)
-      return false
-    }
-    if (outbox.alreadySent(owner, item.id) || outbox.currentRead(owner, item) === true) {
-      outbox.complete(owner, [item])
-      return false
-    }
-    return true
-  })
+  const candidates = await outbox.waitForWrite(() =>
+    belongs()
+      ? pending.filter((item) => {
+          if (!officialId.test(item.id) || !officialSource.test(item.sourceKey)) {
+            outbox.discard(owner, item)
+            return false
+          }
+          if (outbox.alreadySent(owner, item.id) || outbox.currentRead(owner, item) === true) {
+            outbox.complete(owner, [item])
+            return false
+          }
+          return true
+        })
+      : [],
+  )
   if (!candidates.length) return null
   const eligible = (items: PendingHiddenRead[]) => {
     const isHidden = options.hidden(items)
@@ -353,7 +352,7 @@ export async function syncNewHiddenReads(options: {
       return true
     })
   }
-  const first = eligible(candidates)
+  const first = await outbox.waitForWrite(() => (belongs() ? eligible(candidates) : []))
   if (!first.length) return null
   let synced = 0
   try {
@@ -365,17 +364,19 @@ export async function syncNewHiddenReads(options: {
       if (!belongs()) return { synced }
       const group = first.filter((item) => item.inbox === inbox)
       if (!group.length) continue
-      const batch = eligible(group)
+      const batch = await outbox.waitForWrite(() => (belongs() ? eligible(group) : []))
       if (!batch.length) continue
       const ids = [...new Set(batch.map((item) => item.id))]
       const started = now()
       const syncId = await reader.markEntriesRead(ids, inbox, signal)
-      outbox.complete(owner, batch, { syncId, started })
+      // 官方已回执时只重试本地结案，不能因为写入等待再次提交已读请求。
+      await outbox.waitForWrite(() => outbox.complete(owner, batch, { syncId, started }))
       synced += ids.length
     }
     return { synced }
-  } catch {
-    if (belongs()) outbox.retry(owner, first, now())
+  } catch (error) {
+    if (sqliteBusyCode(error)) throw error
+    if (belongs()) await outbox.waitForWrite(() => outbox.retry(owner, first, now()))
     // 网络或登录失败只推迟读态同步，不阻塞标签、去重、综述通道。
     return { synced, deferred: true }
   }

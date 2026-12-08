@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite"
 
 import type { ContentTagEntry } from "./content-tags"
 import type { FoloReader } from "./folo"
+import { sqliteBusyCode, sqliteWriteTransaction, waitForWorkerSqliteWrite } from "./sqlite-write"
 
 type Target = { sourceKey: string; id: string; publishedAt: string }
 type Observation = { id: string; read: boolean | null }
@@ -174,15 +175,11 @@ export class ContentOriginalReads {
   }
 
   transaction<T>(operation: () => T): T {
-    this.db.exec("SAVEPOINT sync_original_reads")
-    try {
-      const result = operation()
-      this.db.exec("RELEASE sync_original_reads")
-      return result
-    } catch (error) {
-      this.db.exec("ROLLBACK TO sync_original_reads; RELEASE sync_original_reads")
-      throw error
-    }
+    return sqliteWriteTransaction(this.db, operation)
+  }
+
+  waitForWrite<T>(operation: () => T) {
+    return waitForWorkerSqliteWrite(this.db, operation)
   }
 }
 
@@ -217,7 +214,9 @@ export class ContentReadSync {
       if (cursor === null) {
         cursor = await reader.readSyncHead(requestSignal)
         if (!active()) return
-        this.reads.setCursor(owner, cursor)
+        await this.reads.waitForWrite(() => {
+          if (active()) this.reads.setCursor(owner, cursor!)
+        })
       }
       let changed = 0
       if (now >= this.nextPoll) {
@@ -226,21 +225,30 @@ export class ContentReadSync {
         if (delta.reset) {
           const head = await reader.readSyncHead(requestSignal)
           if (!active()) return
-          this.reads.transaction(() => this.reads.setCursor(owner, head, true))
+          await this.reads.waitForWrite(() =>
+            this.reads.transaction(() => {
+              if (active()) this.reads.setCursor(owner, head, true)
+            }),
+          )
           this.nextCheck = 0
           return
         }
-        this.reads.transaction(() => {
-          for (const event of delta.changes)
-            changed += this.reads.apply(
-              owner,
-              event.inbox,
-              event.ids.map((id) => ({ id, read: event.read })),
-              event.syncId,
-              now,
-            )
-          if (delta.cursor !== cursor) this.reads.setCursor(owner, delta.cursor)
-        })
+        changed += await this.reads.waitForWrite(() =>
+          this.reads.transaction(() => {
+            if (!active()) return 0
+            let applied = 0
+            for (const event of delta.changes)
+              applied += this.reads.apply(
+                owner,
+                event.inbox,
+                event.ids.map((id) => ({ id, read: event.read })),
+                event.syncId,
+                now,
+              )
+            if (delta.cursor !== cursor) this.reads.setCursor(owner, delta.cursor)
+            return applied
+          }),
+        )
         cursor = delta.cursor
         if (delta.more) {
           this.nextCheck = 0
@@ -264,28 +272,32 @@ export class ContentReadSync {
         }
         const observations = page.value.filter((row) => row.read !== null)
         const inbox = target.sourceKey.startsWith("inbox/")
-        changed += this.reads.transaction(() => {
-          let count = this.reads.apply(owner, inbox, observations, cursor, now)
-          if (!observations.some((row) => row.id === target.id)) {
-            // List 移除成员、条目删除或读态缺失只影响本次取样，不反转其他来源已核实的值。
-            const last = this.reads.known(owner, target.sourceKey, target.id)
-            count += this.reads.apply(
-              owner,
-              inbox,
-              [{ id: target.id, read: last ?? null }],
-              cursor,
-              now,
-              target.sourceKey,
-            )
-          }
-          return count
-        })
+        changed += await this.reads.waitForWrite(() =>
+          this.reads.transaction(() => {
+            if (!active()) return 0
+            let count = this.reads.apply(owner, inbox, observations, cursor, now)
+            if (!observations.some((row) => row.id === target.id)) {
+              // List 移除成员、条目删除或读态缺失只影响本次取样，不反转其他来源已核实的值。
+              const last = this.reads.known(owner, target.sourceKey, target.id)
+              count += this.reads.apply(
+                owner,
+                inbox,
+                [{ id: target.id, read: last ?? null }],
+                cursor,
+                now,
+                target.sourceKey,
+              )
+            }
+            return count
+          }),
+        )
       }
       if (targets.length) this.nextCheck = 0
       return targets.length || changed
         ? { changed, pages: pages.filter((p) => p.status === "fulfilled").length }
         : undefined
-    } catch {
+    } catch (error) {
+      if (sqliteBusyCode(error)) throw error
       // 网络故障保留游标和已有读态，到下一轮再试，不中断其他后台工作。
       this.session = undefined
       return

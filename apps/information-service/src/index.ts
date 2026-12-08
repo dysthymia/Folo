@@ -41,6 +41,8 @@ import { runProcessingWorker } from "./processing-worker"
 import { ResearchSelectionService } from "./research-selection"
 import { createInformationServer, verifyWebBuild } from "./server"
 import { errorCode, InformationService, readCredential } from "./service"
+import { installWorkerSqliteDiagnostics, sqliteFailure } from "./sqlite-diagnostics"
+import { sqliteBusyCode } from "./sqlite-write"
 import { Store } from "./store"
 import { createWebAuthenticator } from "./web-auth"
 import {
@@ -76,6 +78,7 @@ const publicOrigin = new URL(process.env.FOLO_INFORMATION_PUBLIC_ORIGIN ?? "http
   .origin
 if (!/^https?:\/\//.test(publicOrigin)) throw new Error("invalid_public_origin")
 const command = positionals[0] ?? "status"
+if (serviceRoles(command).worker) installWorkerSqliteDiagnostics()
 let releaseProjectionLock: (() => void) | undefined
 if (command === "rebuild-projections" && positionals[1] === "roles") {
   // 在打开业务库前排除另一重建进程，避免网页和 worker 重复扫描。
@@ -324,6 +327,19 @@ async function main() {
           if (activated) print({ hiddenRead: activated })
           return !!activated
         }
+        const reportDbDeferral = (lane: string, error: unknown) => {
+          const sqliteErrcode = sqliteBusyCode(error)
+          if (!sqliteErrcode || roles.once) return false
+          print({
+            workerDbDeferred: {
+              at: new Date().toISOString(),
+              lane,
+              sqliteErrcode,
+              sql: sqliteFailure(error),
+            },
+          })
+          return true
+        }
         await runWorkerLoop({
           signal: controller.signal,
           once: roles.once,
@@ -337,14 +353,28 @@ async function main() {
           runJob: (signal) => legacy?.run("job", signal) ?? runLegacyJob(signal),
           runProcessing: (signal) =>
             legacy?.run("processing", signal) ?? runLegacyProcessing(signal),
+          onLaneError: (lane, error) =>
+            print({
+              workerLaneFailure: {
+                at: new Date().toISOString(),
+                lane,
+                error: errorCode(error),
+                sql: sqliteFailure(error),
+              },
+            }),
+          // 只允许能在下一轮重做的入口推迟。远端调用及结算由各自通道保护。
+          deferLaneError: (lane, error) =>
+            ["prefetchUnread", "planStories", "scanHiddenReads", "syncOriginalReads"].includes(
+              lane,
+            ) && reportDbDeferral(lane, error),
           // 三个后台通道独立推进，模型请求统一受同一runtime的五槽位限制。
           lanes: [
             // 独立拉取官方读态，用户在其他设备阅读以及暂停规则期间的变化都能跟上。
-            async (signal) => {
+            async function syncOriginalReads(signal) {
               const result = await originalReads.run(signal)
               if (result?.changed) print({ originalReads: result })
             },
-            async (signal) => {
+            async function prefetchUnread(signal) {
               // 只有新规则时旧执行器会跳过同步；这里独立定期更新订阅的隐藏状态。
               if (Date.now() >= nextRuleSourceRefresh) {
                 if (!store.ownerId || !store.schedule.snapshot().config?.enabled) return
@@ -369,7 +399,7 @@ async function main() {
               if (prefetched) print({ oldestUnreadPrefetch: prefetched })
             },
             // 预取有自己的90秒/5分钟请求预算和三波库存上限。模型校准不能拖延下一次发现。
-            async (signal) => {
+            async function tagEntries(signal) {
               if (!ruleSourcesReady || ruleSourceRefreshRunning || !modelBackoff.canStart()) return
               contentTagWaveRunning = true
               try {
@@ -379,6 +409,7 @@ async function main() {
                   runtimeDir: join(dataDir, "runtime"),
                   signal,
                   execute: modelBackoff.execute,
+                  waitForWrite: (write) => store.waitForWrite(write),
                   reportTiming: (timing) => print({ contentTagTiming: timing }),
                 })
                 if (result) print({ contentTags: result })
@@ -386,7 +417,7 @@ async function main() {
                 contentTagWaveRunning = false
               }
             },
-            async (signal) => {
+            async function dedupeEntries(signal) {
               if (!ruleSourcesReady) return
               contentDedupeBatchRunning = true
               try {
@@ -404,7 +435,7 @@ async function main() {
                 contentDedupeBatchRunning = false
               }
             },
-            async (signal) => {
+            async function planStories(signal) {
               const now = Date.now()
               if (
                 signal.aborted ||
@@ -416,11 +447,10 @@ async function main() {
               // 只筛选入库候选，不调用模型；写作通道繁忙时也继续清理没有互补材料的主题。
               nextContentStoryPlan = now + 5_000
               const versions: Array<{ id: string; signature: string }> = []
-              const queued = store.contentStories.plan(
-                store.contentDedupe,
-                now,
-                32,
-                (id, signature) => versions.push({ id, signature }),
+              const queued = await store.waitForWrite(() =>
+                store.contentStories.plan(store.contentDedupe, now, 32, (id, signature) =>
+                  versions.push({ id, signature }),
+                ),
               )
               // 独立记录真实进入待写的数量，便于区分库存和每小时新增。
               if (queued)
@@ -428,30 +458,31 @@ async function main() {
             },
             ...Array.from(
               { length: roles.once ? 1 : CONTENT_STORY_CONCURRENCY },
-              () => async (signal: AbortSignal) => {
-                if (!ruleSourcesReady || !modelBackoff.canStart()) return
-                // 标签和去重有批次时各预留一格，空闲时由不同主题的综述填满。
-                // 同一主题仍须等待自己的标签与去重落定，发布时重新核对材料。
-                const maxConcurrent =
-                  CONTENT_STORY_CONCURRENCY -
-                  Number(contentTagWaveRunning) -
-                  Number(contentDedupeBatchRunning)
-                const result = await runContentStoryWorker({
-                  store,
-                  aiConfig,
-                  reader,
-                  runtimeDir: join(dataDir, "runtime"),
-                  signal,
-                  canStart: () => modelBackoff.canStart(),
-                  execute: modelBackoff.execute,
-                  plan: false,
-                  maxConcurrent,
-                  reportTiming: (timing) => print({ contentStoryTiming: timing }),
-                })
-                if (result) print({ contentStories: result })
-              },
+              () =>
+                async function writeStory(signal: AbortSignal) {
+                  if (!ruleSourcesReady || !modelBackoff.canStart()) return
+                  // 标签和去重有批次时各预留一格，空闲时由不同主题的综述填满。
+                  // 同一主题仍须等待自己的标签与去重落定，发布时重新核对材料。
+                  const maxConcurrent =
+                    CONTENT_STORY_CONCURRENCY -
+                    Number(contentTagWaveRunning) -
+                    Number(contentDedupeBatchRunning)
+                  const result = await runContentStoryWorker({
+                    store,
+                    aiConfig,
+                    reader,
+                    runtimeDir: join(dataDir, "runtime"),
+                    signal,
+                    canStart: () => modelBackoff.canStart(),
+                    execute: modelBackoff.execute,
+                    plan: false,
+                    maxConcurrent,
+                    reportTiming: (timing) => print({ contentStoryTiming: timing }),
+                  })
+                  if (result) print({ contentStories: result })
+                },
             ),
-            async (signal) => {
+            async function scanHiddenReads(signal) {
               // 查找新隐藏原文与发送读态分开，官方扫描慢时既有队列仍能同步。
               const now = Date.now()
               if (!ruleSourcesReady || now < nextRecentHiddenScan) return
@@ -459,15 +490,20 @@ async function main() {
               const scanned = await scanRecentHiddenReads({ store, reader, signal, now })
               if (scanned) print({ hiddenReadScan: scanned })
             },
-            async (signal) => {
+            async function syncHiddenReadQueue(signal) {
               // 独立低频检查增量队列，空闲时不查询角色投影或官方接口。
               const now = Date.now()
               if (!ruleSourcesReady || now < nextHiddenReadCheck) return
               nextHiddenReadCheck = now + 5_000
               // 另一进程在初始化期间改库时会推迟激活，等下轮再确认，避免在队列就绪前吞掉回执。
-              if (!activateHiddenReads()) return
-              // 确认事件卡成员并同步新入组原文的已读状态，卡片由阅读操作单独标读。
-              store.contentRoundups.confirmMembers()
+              try {
+                if (!(await store.waitForWrite(activateHiddenReads))) return
+                // 确认事件卡成员并同步新入组原文的已读状态，卡片由阅读操作单独标读。
+                await store.waitForWrite(() => store.contentRoundups.confirmMembers())
+              } catch (error) {
+                if (reportDbDeferral("confirmRoundupMembers", error)) return
+                throw error
+              }
               const result = await syncNewHiddenReads({
                 ownerId: () => store.ownerId,
                 outbox: store.hiddenRead,
@@ -534,6 +570,7 @@ try {
     error:
       error instanceof Error && commandErrors.has(error.message) ? error.message : errorCode(error),
     sqliteErrcode,
+    sql: sqliteFailure(error),
     ...(isLegacyWorker()
       ? { workerLane: "legacy", at: new Date().toISOString() }
       : command === "worker"

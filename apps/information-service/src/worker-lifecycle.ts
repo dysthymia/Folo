@@ -41,11 +41,13 @@ export async function runWorkerLoop(options: {
   shouldReload: () => boolean
   once?: boolean
   idleMs?: number
+  onLaneError?: (lane: string, error: unknown) => void
+  deferLaneError?: (lane: string, error: unknown) => boolean
 }) {
   options.recover()
   let failed = false
   const stopped = () => failed || options.signal.aborted || options.shouldReload()
-  const legacy = async (signal: AbortSignal) => {
+  const legacy = async function legacy(signal: AbortSignal) {
     await options.runJob(signal)
     if (!stopped()) await options.runProcessing(signal)
   }
@@ -60,7 +62,11 @@ export async function runWorkerLoop(options: {
   const loop = async (run: (signal: AbortSignal) => Promise<void>) => {
     try {
       while (!stopped()) {
-        await run(options.signal)
+        try {
+          await run(options.signal)
+        } catch (error) {
+          if (!options.deferLaneError?.(run.name, error)) throw error
+        }
         if (stopped()) break
         await setTimeout(options.idleMs ?? 1000, undefined, { signal: options.signal }).catch(
           () => {},
@@ -69,6 +75,8 @@ export async function runWorkerLoop(options: {
     } catch (error) {
       // 一条通道失败后停止领取新任务，其余已付费调用完成提交后再一起退出。
       failed = true
+      // 在其他通道完成在途任务之前记录真正失败时间和通道。
+      options.onLaneError?.(run.name || "unnamed", error)
       throw error
     }
   }

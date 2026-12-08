@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto"
 import type { DatabaseSync } from "node:sqlite"
-import { setTimeout } from "node:timers/promises"
 
 import type {
   AttentionSettings,
@@ -17,6 +16,7 @@ import {
 import { z } from "zod"
 
 import type { SourceEntry } from "./folo"
+import { waitForSqliteWrite } from "./sqlite-write"
 
 // 注意力发布只改变阅读提示；规则的内容指令、范围及策略仍须完全一致。
 function attentionOnlyRuleChange(previous: RuleSet | null, next: RuleSet) {
@@ -169,22 +169,7 @@ export class AutomationStore {
   }
 
   async waitForRuleWrite<T>(write: () => T) {
-    const waitMs = Number(this.db.prepare("PRAGMA busy_timeout").get()?.timeout ?? 0)
-    const deadline = performance.now() + waitMs
-    for (;;) {
-      this.db.exec("PRAGMA busy_timeout=0")
-      try {
-        return write()
-      } catch (error) {
-        const code = error instanceof Error && "errcode" in error ? error.errcode : undefined
-        if (typeof code !== "number" || (code & 255) !== 5 || performance.now() >= deadline)
-          throw error
-      } finally {
-        this.db.exec(`PRAGMA busy_timeout=${waitMs}`)
-      }
-      // 保持原来的等待预算，让其它 HTTP 请求和模型事件在写锁等待期间继续处理。
-      await setTimeout(Math.min(50, Math.max(0, deadline - performance.now())))
-    }
+    return waitForSqliteWrite(this.db, write)
   }
 
   draft(): { revision: number; config: RuleSet } {

@@ -1,5 +1,6 @@
 import type { FoloReader, Source, SourceEntry } from "./folo"
 import { resolveRuleSourceKeys } from "./processing-rule-scope"
+import { sqliteBusyCode } from "./sqlite-write"
 import type { Store } from "./store"
 
 const PAGE_SIZE = 40
@@ -184,7 +185,9 @@ export class ContentUnreadPrefetch {
         }
       }
       if (!authorized()) return null
-      const reserved = this.drainRecent(now, RECENT_QUEUE_RESERVE)
+      const reserved = await this.store.waitForWrite(() =>
+        authorized() ? this.drainRecent(now, RECENT_QUEUE_RESERVE) : { checked: 0, queued: 0 },
+      )
       checked = reserved.checked
       queued = reserved.queued
       reservedQueued = queued
@@ -234,7 +237,11 @@ export class ContentUnreadPrefetch {
           view.restartAt = now + COMPLETE_INTERVAL
           continue
         }
-        const batch = this.store.contentTags.prefetchUnread(earliest, now)
+        const batch = await this.store.waitForWrite(() =>
+          authorized()
+            ? this.store.contentTags.prefetchUnread(earliest, now)
+            : { checked: 0, queued: 0 },
+        )
         if (!batch.checked) break
         checked += batch.checked
         queued += batch.queued
@@ -251,15 +258,18 @@ export class ContentUnreadPrefetch {
           PAGE_SIZE - queued,
           this.store.contentTags.prefetchCapacity() - PAGE_SIZE,
         )
-        const overflow = this.drainRecent(now, spare)
+        const overflow = await this.store.waitForWrite(() =>
+          authorized() ? this.drainRecent(now, spare) : { checked: 0, queued: 0 },
+        )
         checked += overflow.checked
         queued += overflow.queued
         spareQueued = overflow.queued
       }
       this.failures = 0
       return checked || deferred ? { checked, queued, ...(deferred && { deferred }) } : null
-    } catch {
+    } catch (error) {
       if (signal.aborted) return null
+      if (sqliteBusyCode(error)) throw error
       this.failures++
       this.nextAt =
         Date.now() + Math.min(COMPLETE_INTERVAL, INTERVAL * 2 ** Math.min(this.failures - 1, 4))

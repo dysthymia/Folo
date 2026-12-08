@@ -29,6 +29,7 @@ import { contentRoundupGuidance } from "./content-roundup-guidance"
 import type { ContentTag, ContentTagJob, ContentTagStore } from "./content-tags"
 import { CONTENT_TAG_WAVE_BATCHES } from "./content-tags"
 import { sourceText } from "./service"
+import { sqliteBusyCode } from "./sqlite-write"
 
 const outputItem = z
   .object({
@@ -353,6 +354,7 @@ export async function runContentTagWorker(options: {
   runtimeDir: string
   signal: AbortSignal
   execute?: typeof runCodexJson
+  waitForWrite?: <T>(write: () => T) => Promise<T>
   reportTiming?: (trace: {
     batches: Array<
       TagPhase & {
@@ -364,20 +366,27 @@ export async function runContentTagWorker(options: {
   }) => void
 }) {
   if (options.signal.aborted) return null
-  const batches: ContentTagJob[][] = []
-  // 同步领取整波，领取器排除已运行的原文版本，最多处理五批四十篇。
-  for (let i = 0; i < CONTENT_TAG_WAVE_BATCHES - 1; i++) {
-    const jobs = options.tags.claim()
-    if (!jobs.length) break
-    batches.push(jobs)
-  }
-  // 补领最多占最后一组，保留前四组给正常库存；没有补领时仍按原五组运行。
-  const last = options.tags.claimRecovery()
-  if (last.length) batches.push(last)
-  else if (batches.length === CONTENT_TAG_WAVE_BATCHES - 1) {
-    const fresh = options.tags.claim()
-    if (fresh.length) batches.push(fresh)
-  }
+  const write = options.waitForWrite ?? (async <T>(operation: () => T) => operation())
+  // 任意一批拿不到写锁时整波回滚，已经领取的文章不滞留在运行状态。
+  const batches = await write(() =>
+    options.tags.writeWorkerBatch(() => {
+      const batches: ContentTagJob[][] = []
+      // 同步领取整波，领取器排除已运行的原文版本，最多处理五批四十篇。
+      for (let i = 0; i < CONTENT_TAG_WAVE_BATCHES - 1; i++) {
+        const jobs = options.tags.claim()
+        if (!jobs.length) break
+        batches.push(jobs)
+      }
+      // 补领最多占最后一组，保留前四组给正常库存；没有补领时仍按原五组运行。
+      const last = options.tags.claimRecovery()
+      if (last.length) batches.push(last)
+      else if (batches.length === CONTENT_TAG_WAVE_BATCHES - 1) {
+        const fresh = options.tags.claim()
+        if (fresh.length) batches.push(fresh)
+      }
+      return batches
+    }),
+  )
   if (!batches.length) return null
   const jobs = batches.flat()
   const eventKeys = new Map(jobs.map((job, index) => [job, `article:${index}`]))
@@ -386,6 +395,16 @@ export async function runContentTagWorker(options: {
   const batchPhases = new Map<ContentTagJob[], TagPhase>()
   const deferred = new Set<ContentTagJob>()
   let calibration: TagPhase | undefined
+  const runs: Parameters<ContentTagStore["recordRun"]>[] = []
+  const recordRun = async (...args: Parameters<ContentTagStore["recordRun"]>) => {
+    try {
+      await write(() => options.tags.recordRun(...args))
+    } catch (error) {
+      if (!sqliteBusyCode(error)) throw error
+      // 账本暂时无法写入时保留即将发布的模型结果和记录。
+      runs.push(args)
+    }
+  }
   try {
     const config = await options.aiConfig.read()
     const qianwen = await options.aiConfig.execution(config)
@@ -450,7 +469,7 @@ export async function runContentTagWorker(options: {
               }
             })
             if (items.some((item) => item.labels?.length)) successfulBatches++
-            options.tags.recordRun(
+            await recordRun(
               batch[0]!.owner,
               batch.length,
               items.every((item) => item.labels) ? "completed" : "generation_partial",
@@ -467,7 +486,7 @@ export async function runContentTagWorker(options: {
               ...(batchPhases.get(batch) ?? { submittedAt, returnedAt: Date.now() }),
               failureCode,
             })
-            options.tags.recordRun(batch[0]!.owner, batch.length, "failed")
+            await recordRun(batch[0]!.owner, batch.length, "failed")
             return batch.map((job) => ({
               job,
               labels: null,
@@ -624,7 +643,7 @@ export async function runContentTagWorker(options: {
           generated.some(({ key }) => !byKey.has(key)) ||
           reviewed.some(({ key, id }) => !allowedKeys.has(key) || (id && !knownIds.has(id)))
         ) {
-          options.tags.recordRun(jobs[0]!.owner, reviewedCount, "reconciliation_failed", response)
+          await recordRun(jobs[0]!.owner, reviewedCount, "reconciliation_failed", response)
         } else {
           // 只有独立历史候选是锚点，当前文章的错贴ID允许纠正为没有历史ID的新事件。
           const anchors = new Map<string, LabelValue>()
@@ -664,12 +683,7 @@ export async function runContentTagWorker(options: {
             classification.topic = topic
             classification.section = section
           }
-          options.tags.recordRun(
-            jobs[0]!.owner,
-            reviewedCount,
-            "reconciliation_completed",
-            response,
-          )
+          await recordRun(jobs[0]!.owner, reviewedCount, "reconciliation_completed", response)
         }
       } catch (error) {
         // 保留已付费输出，精确同名交给存储层统一；只统计实际提交后的校准失败。
@@ -678,7 +692,7 @@ export async function runContentTagWorker(options: {
             ...(calibration ?? { submittedAt, returnedAt: Date.now() }),
             failureCode: error instanceof CodexRunError ? error.code : "internal_error",
           }
-          options.tags.recordRun(jobs[0]!.owner, reviewedCount, "reconciliation_failed")
+          await recordRun(jobs[0]!.owner, reviewedCount, "reconciliation_failed")
         }
       }
     }
@@ -688,19 +702,25 @@ export async function runContentTagWorker(options: {
       for (const batch of batches) {
         const fresh = batch.filter((job) => job.retryAt === undefined)
         for (const job of batch) if (job.retryAt !== undefined) deferred.add(job)
-        if (fresh.length) options.tags.recordRun(fresh[0]!.owner, fresh.length, "failed")
+        if (fresh.length) await recordRun(fresh[0]!.owner, fresh.length, "failed")
       }
     } else {
-      options.tags.recordRun(
+      await recordRun(
         jobs[0]!.owner,
         staged.filter((item) => item.labels?.length).length,
         "reconciliation_failed",
       )
     }
   }
-  for (const job of deferred) options.tags.defer(job)
   resolveEventGroups(staged)
-  options.tags.finishWave(staged.filter(({ job }) => !deferred.has(job)))
+  // 模型结果和运行记录一起提交。写锁重试只重复本地事务，不会再次发送模型请求。
+  await write(() =>
+    options.tags.writeWorkerBatch(() => {
+      for (const job of deferred) options.tags.defer(job)
+      options.tags.finishWave(staged.filter(({ job }) => !deferred.has(job)))
+      for (const args of runs) options.tags.recordRun(...args)
+    }),
+  )
   // 仅记录处理时间和条目身份，正文、提示词和模型输出不进入时效日志。
   options.reportTiming?.({
     batches: [...batchPhases].map(([batch, phase]) => ({

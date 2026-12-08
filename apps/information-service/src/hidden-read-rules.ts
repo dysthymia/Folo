@@ -6,6 +6,7 @@ import type { PendingHiddenRead } from "./hidden-read-sync"
 import { processingRuleInput } from "./processing-context"
 import { resolveRuleSourceKeys } from "./processing-rule-scope"
 import { sourceText } from "./service"
+import { sqliteBusyCode } from "./sqlite-write"
 import type { Store } from "./store"
 
 const PAGE_SIZE = 40
@@ -100,7 +101,10 @@ export async function scanRecentHiddenReads(options: {
   const enabled = () =>
     !signal.aborted && store.ownerId === owner && store.schedule.snapshot().config?.enabled === true
   if (!owner || !enabled()) return null
-  const since = store.hiddenRead.recentStart(owner, now)
+  const since = await store.waitForWrite(() =>
+    enabled() ? store.hiddenRead.recentStart(owner, now) : null,
+  )
+  if (since === null) return null
   const release = store.automation.effective().releaseVersion
   const rules = publishedBlockRules(store)
   const ruleSources = new Set(resolveRuleSourceKeys(store, rules))
@@ -182,10 +186,16 @@ export async function scanRecentHiddenReads(options: {
           else if (isBlockedByRule(store, source, entry, rules))
             matches.push({ entry, reason: "block" })
         }
-        queued += store.hiddenRead.queueRecent(owner, matches, options.now ?? Date.now())
+        // 只在本地入队时等锁。来源请求已完成，等待期间仍复核账号和总开关。
+        queued += await store.waitForWrite(() =>
+          signal.aborted || store.ownerId !== owner || !stillAuthorized()
+            ? 0
+            : store.hiddenRead.queueRecent(owner, matches, options.now ?? Date.now()),
+        )
       }
     }
-  } catch {
+  } catch (error) {
+    if (sqliteBusyCode(error)) throw error
     if (!signal.aborted) deferred = true
   }
   return queued || deferred ? { queued, ...(deferred && { deferred }) } : null
