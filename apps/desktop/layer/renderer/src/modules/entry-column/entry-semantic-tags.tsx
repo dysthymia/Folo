@@ -3,6 +3,7 @@ import type { SemanticEntity, SemanticTagId } from "@follow/information-core"
 import { buildSemanticTagGroups, semanticEntityId } from "@follow/information-core"
 import { stopPropagation } from "@follow/utils/dom"
 import { cn } from "@follow/utils/utils"
+import type { PropsWithChildren, SyntheticEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { useInView } from "react-intersection-observer"
 
@@ -16,6 +17,65 @@ import { ContentStoryBadge } from "./ContentStoryBadge"
 
 const tagClass =
   "min-w-0 max-w-full whitespace-normal break-words rounded bg-fill-secondary px-1.5 py-0.5 text-[10px] font-normal leading-3 text-text-secondary"
+
+const cancelArticleNavigation = (event: SyntheticEvent) => {
+  event.preventDefault()
+  event.stopPropagation()
+}
+
+// Radix 先处理按钮激活，外层再取消文章链接的默认动作，键盘开关和焦点回收仍由 Radix 管理。
+function EntryTagOverflow({
+  hiddenCount,
+  narrowHiddenCount,
+  children,
+}: PropsWithChildren<{ hiddenCount: number; narrowHiddenCount?: number }>) {
+  const { t } = useTranslation("app")
+  const label = (count: number) => t("semantic.tags.more_count", { count })
+  return (
+    <Popover>
+      <span
+        className="contents"
+        onClick={cancelArticleNavigation}
+        onDoubleClick={cancelArticleNavigation}
+        onAuxClick={cancelArticleNavigation}
+        onPointerDown={stopPropagation}
+        onMouseDown={stopPropagation}
+        onKeyDown={stopPropagation}
+        onKeyUp={stopPropagation}
+        // 触屏文章行在 touchend 导航，浮层通过 portal 冒泡的事件也要留在这里。
+        onTouchStart={stopPropagation}
+        onTouchEnd={stopPropagation}
+      >
+        <PopoverTrigger asChild>
+          <button
+            type="button"
+            title={t("semantic.tags.view_all")}
+            className={cn(
+              tagClass,
+              "transition-colors hover:bg-fill-tertiary",
+              narrowHiddenCount !== undefined && hiddenCount === 0 && "@[500px]:hidden",
+            )}
+          >
+            {narrowHiddenCount === undefined ? (
+              label(hiddenCount)
+            ) : (
+              <>
+                <span className="@[500px]:hidden">{label(narrowHiddenCount)}</span>
+                <span className="hidden @[500px]:inline">{label(hiddenCount)}</span>
+              </>
+            )}
+          </button>
+        </PopoverTrigger>
+        <PopoverContent
+          aria-label={t("semantic.tags.label")}
+          className="flex max-w-72 flex-wrap gap-1 p-2"
+        >
+          {children}
+        </PopoverContent>
+      </span>
+    </Popover>
+  )
+}
 
 // 产品名缺少所属项目时补全；已经包含父名称的完整名称不重复拼接。
 const entityLabel = (entity: SemanticEntity) =>
@@ -94,7 +154,6 @@ function LocalContentTagList({
   labels: ContentTag[]
   showAll?: boolean
 }) {
-  const { t } = useTranslation("app")
   // 紧凑行只占两个标签的位置，溢出的标签复用既有浮层。
   const visible = showAll ? labels : labels.slice(0, 2)
   const remaining = labels.length - visible.length
@@ -110,27 +169,7 @@ function LocalContentTagList({
     <>
       {visible.map(renderLabel)}
       {remaining > 0 && (
-        <Popover>
-          <PopoverTrigger asChild>
-            <button
-              type="button"
-              className={cn(tagClass, "transition-colors hover:bg-fill-tertiary")}
-              aria-label={t("semantic.tags.view_all")}
-              onClick={stopPropagation}
-              onPointerDown={stopPropagation}
-              onKeyDown={stopPropagation}
-            >
-              +{remaining}
-            </button>
-          </PopoverTrigger>
-          <PopoverContent
-            className="flex max-w-72 flex-wrap gap-1 p-2"
-            onClick={stopPropagation}
-            onPointerDown={stopPropagation}
-          >
-            {labels.map(renderLabel)}
-          </PopoverContent>
-        </Popover>
+        <EntryTagOverflow hiddenCount={remaining}>{labels.map(renderLabel)}</EntryTagOverflow>
       )}
     </>
   )
@@ -226,38 +265,12 @@ export function EntrySemanticTagList({
         renderLabel(label, label.entity ? index - Math.min(groups.length, 2) : index, !showAll),
       )}
       {showMore && (
-        <Popover>
-          <PopoverTrigger asChild>
-            <button
-              type="button"
-              className={cn(
-                tagClass,
-                "transition-colors hover:bg-fill-tertiary",
-                compact && hiddenCount === 0 && "@[500px]:hidden",
-              )}
-              aria-label={t("semantic.tags.view_all")}
-              onClick={(event) => event.stopPropagation()}
-              onPointerDown={(event) => event.stopPropagation()}
-              onKeyDown={(event) => event.stopPropagation()}
-            >
-              {compact ? (
-                <>
-                  <span className="@[500px]:hidden">+{labels.length - narrowCount}</span>
-                  <span className="hidden @[500px]:inline">+{hiddenCount}</span>
-                </>
-              ) : (
-                <>+{hiddenCount}</>
-              )}
-            </button>
-          </PopoverTrigger>
-          <PopoverContent
-            className="flex max-w-72 flex-wrap gap-1 p-2"
-            onClick={(event) => event.stopPropagation()}
-            onPointerDown={(event) => event.stopPropagation()}
-          >
-            {labels.map((label, index) => renderLabel(label, index, false))}
-          </PopoverContent>
-        </Popover>
+        <EntryTagOverflow
+          hiddenCount={hiddenCount}
+          narrowHiddenCount={compact ? labels.length - narrowCount : undefined}
+        >
+          {labels.map((label, index) => renderLabel(label, index, false))}
+        </EntryTagOverflow>
       )}
     </span>
   )

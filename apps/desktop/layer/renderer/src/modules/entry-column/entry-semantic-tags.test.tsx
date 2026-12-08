@@ -22,8 +22,9 @@ vi.mock("react-intersection-observer", () => ({
 }))
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
-    t: (key: string) =>
+    t: (key: string, options?: { count?: number }) =>
       ({
+        "semantic.tags.more_count": `更多标签 +${options?.count}`,
         "semantic.tag.topic:blockchain": "区块链",
         "semantic.tag.topic:ai": "AI",
         "semantic.tag.topic:product": "产品",
@@ -31,13 +32,6 @@ vi.mock("react-i18next", () => ({
       })[key] ?? key,
   }),
 }))
-// 折叠内容只在展开后挂载，避免测试把隐藏标签误认为列表可见。
-vi.mock("@follow/components/ui/popover/index.js", () => ({
-  Popover: ({ children }: React.PropsWithChildren) => <>{children}</>,
-  PopoverTrigger: ({ children }: React.PropsWithChildren) => <>{children}</>,
-  PopoverContent: () => null,
-}))
-
 const entity = (name: string, parentName: string | null = null): SemanticEntity => ({
   kind: parentName ? "product" : "organization",
   name,
@@ -94,6 +88,56 @@ describe("EntrySemanticTagList", () => {
     expect(useProcessingEntryResult).not.toHaveBeenCalled()
     expect(host.querySelector("button, [role=button], [aria-label]")).toBeNull()
     expect(useContentTags).toHaveBeenCalledWith("entry", true)
+  })
+
+  it("在文章链接内仅展开完整标签，触屏与中键不会打开文章", async () => {
+    const names = ["早报主题", "苹果", "OpenAI", "MiniMax", "DeepSeek", "Meta", "字节跳动"]
+    vi.mocked(isLocalFoloHost).mockReturnValue(true)
+    vi.mocked(useContentTags).mockReturnValue({
+      id: "entry",
+      sourceKey: "feed/source",
+      status: "ready",
+      labels: names.map((name) => ({ id: name, name })),
+    })
+    const navigate = vi.fn()
+    const host = await render(
+      <a
+        href="#article"
+        onClick={navigate}
+        onTouchEnd={navigate}
+        onDoubleClick={navigate}
+        onAuxClick={navigate}
+      >
+        <span>标题</span>
+        <EntrySemanticTags entryId="entry" />
+      </a>,
+    )
+    const trigger = host.querySelector("button")!
+    expect(trigger.textContent).toBe("更多标签 +5")
+    expect(host.textContent).not.toContain("DeepSeek")
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true })
+    await act(async () => trigger.dispatchEvent(click))
+    // 只拦冒泡时浏览器仍会跟随外层 href；必须在打开浮层的同一次点击内取消默认动作。
+    expect(click.defaultPrevented).toBe(true)
+    const panel = document.querySelector('[role="dialog"]')!
+    expect([...panel.querySelectorAll("span")].map((node) => node.textContent)).toEqual(names)
+    expect(panel.querySelector("a, button")).toBeNull()
+    for (const target of [trigger, panel.firstElementChild!]) {
+      for (const type of ["touchstart", "touchend", "dblclick", "auxclick"]) {
+        await act(async () =>
+          target.dispatchEvent(new Event(type, { bubbles: true, cancelable: true })),
+        )
+      }
+    }
+    await act(async () => panel.dispatchEvent(new MouseEvent("click", { bubbles: true })))
+    expect(navigate).not.toHaveBeenCalled()
+    await act(async () =>
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })),
+    )
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    await vi.waitFor(() => expect(document.activeElement).toBe(trigger))
+    await act(async () => host.querySelector("span")!.click())
+    expect(navigate).toHaveBeenCalledOnce()
   })
 
   it("本机在收到规则状态前保持安静，真实生成失败单独显示", async () => {
@@ -158,6 +202,17 @@ describe("EntrySemanticTagList", () => {
     expect(host.querySelector("button")).toBeNull()
   })
 
+  it("旧标签窄栏和宽栏各自显示实际折叠数", async () => {
+    const entities = ["苹果", "OpenAI", "MiniMax", "DeepSeek", "Meta", "字节跳动"].map((name) =>
+      entity(name),
+    )
+    const host = await render(
+      <EntrySemanticTagList compact tags={["topic:ai"]} entities={entities} />,
+    )
+    const counts = [...host.querySelectorAll("button span")].map((node) => node.textContent)
+    expect(counts).toEqual(["更多标签 +5", "更多标签 +4"])
+  })
+
   it("旧投影兼容且列表不增加逐实体请求，折叠主实体而展开保留全部", async () => {
     const result = {
       itemId: "entry",
@@ -175,7 +230,7 @@ describe("EntrySemanticTagList", () => {
     expect(host.textContent).toContain("AI-产品")
     expect(host.textContent).toContain("MagicBlock Validator")
     expect(host.textContent).not.toContain("Third")
-    expect(host.querySelector("button")?.textContent).toBe("+1")
+    expect(host.querySelector("button")?.textContent).toBe("更多标签 +1")
     expect(useProcessingEntryResult).toHaveBeenCalledWith("entry")
     const all = await render(<EntrySemanticTagList entities={result.semanticEntities} showAll />)
     expect(all.textContent).toContain("Third")
