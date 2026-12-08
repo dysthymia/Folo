@@ -1174,6 +1174,10 @@ export class ContentTagStore {
   }
 
   // 波次审阅结束后在一个事务中发布，任何查询都不会看到只发布一批的中间状态。
+  writeWorkerBatch<T>(operation: () => T) {
+    return sqliteWriteTransaction(this.db, operation)
+  }
+
   finishWave(
     results: readonly {
       job: ContentTagJob

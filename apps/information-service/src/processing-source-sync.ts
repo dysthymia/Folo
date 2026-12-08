@@ -2,6 +2,7 @@ import type { DatabaseSync } from "node:sqlite"
 
 import type { FoloReader, Source, SourceEntry } from "./folo"
 import { FoloReadError } from "./folo"
+import { sqliteBusyCode } from "./sqlite-write"
 import type { Store } from "./store"
 
 export type SourceCoverage =
@@ -497,18 +498,20 @@ export async function refreshSourceSnapshot(
 ): Promise<SourceInventoryRefresh> {
   signal?.throwIfAborted()
   const syncedAt = new Date().toISOString()
+  let reader: FoloReader
+  let sources: Source[]
   try {
-    const reader = await getReader()
+    reader = await getReader()
     const session = await reader.session()
     if (session.ownerId !== store.ownerId) throw new SourceSyncError("invalid_input")
-    const sources = await reader.sources()
-    signal?.throwIfAborted()
-    store.replaceSources(sources, syncedAt)
-    store.sourceSync.recordInventory(syncedAt, "fresh", null)
-    return { sources, reader, syncedAt, failure: null, snapshot: "fresh" }
+    sources = await reader.sources()
   } catch (error) {
+    if (sqliteBusyCode(error)) throw error
     signal?.throwIfAborted()
-    store.sourceSync.recordInventory(syncedAt, "previous", syncFailure(error))
+    await store.waitForWrite(() => {
+      signal?.throwIfAborted()
+      store.sourceSync.recordInventory(syncedAt, "previous", syncFailure(error))
+    })
     return {
       sources: store.sources(),
       reader: null,
@@ -517,6 +520,12 @@ export async function refreshSourceSnapshot(
       snapshot: "previous",
     }
   }
+  // 官方读取成功后只等本地提交。SQLite 忙不能把这次刷新记成上游失败。
+  await store.waitForWrite(() => {
+    signal?.throwIfAborted()
+    store.replaceSources(sources, syncedAt)
+  })
+  return { sources, reader, syncedAt, failure: null, snapshot: "fresh" }
 }
 
 export async function acquireSources(

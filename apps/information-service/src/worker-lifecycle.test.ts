@@ -58,6 +58,7 @@ describe("independent web and worker lifecycle", () => {
       expect(signal.aborted).toBe(false)
     })
     const failure = new Error("lane failed")
+    const onLaneError = vi.fn()
     const loop = runWorkerLoop({
       signal: new AbortController().signal,
       recover: () => {},
@@ -65,15 +66,17 @@ describe("independent web and worker lifecycle", () => {
       runProcessing: async () => {},
       shouldReload: () => false,
       idleMs: 0,
+      onLaneError,
       lanes: [
         running,
-        async () => {
+        async function failingLane() {
           throw failure
         },
       ],
     })
     const rejection = expect(loop).rejects.toBe(failure)
     await vi.waitFor(() => expect(running).toHaveBeenCalledOnce())
+    expect(onLaneError).toHaveBeenCalledExactlyOnceWith("failingLane", failure)
     finish()
     await rejection
   })

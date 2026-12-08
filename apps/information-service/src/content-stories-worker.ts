@@ -20,6 +20,7 @@ import {
 import type { FoloReader, Source, SourceEntry } from "./folo"
 import { inspectMaterialContext, missingMaterialContext } from "./material-context"
 import { sourceText } from "./service"
+import { sqliteBusyCode } from "./sqlite-write"
 
 export function contentStoryPrompt(job: ContentStoryPrepared, instructions = "") {
   // 综述应去掉重复表达，同时保留关键数字和不同来源提供的有效补充。
@@ -34,12 +35,7 @@ coherent=true时assessments只为正文实际采用的来源各返回一次itemI
 ${instructions.trim() ? `规则补充要求（不得改变上面的事实连贯性、来源核验、引用与JSON结构约束）：\n${instructions.trim()}\n` : ""}材料：${JSON.stringify(job.materials.map(({ item, spans }) => ({ itemId: item.entry.id, title: item.entry.title, url: item.entry.url, publishedAt: item.entry.publishedAt, imagesVerified: false, spans })))}`
 }
 
-async function hydrate(
-  item: ContentDedupeItem,
-  dedupe: ContentDedupeStore,
-  reader: FoloReader,
-  signal: AbortSignal,
-) {
+async function hydrate(item: ContentDedupeItem, reader: FoloReader, signal: AbortSignal) {
   const [kind, id] = item.entry.sourceKey.split("/")
   const source: Source = {
     key: item.entry.sourceKey,
@@ -66,7 +62,7 @@ async function hydrate(
   const inspection = inspectMaterialContext(material)
   if (Object.keys(inspection.verified).length)
     material.context = { ...material.context, ...inspection.verified }
-  dedupe.saveMaterial(item, contentDedupeNeedsFullText(material) ? null : material)
+  return contentDedupeNeedsFullText(material) ? null : material
 }
 
 export async function runContentStoryWorker(options: {
@@ -97,8 +93,10 @@ export async function runContentStoryWorker(options: {
   const { signal } = options
   if (signal.aborted) return null
   // 常驻执行器另有本地筛选定时循环，等待写作模型时也能继续整理候选。
-  if (options.plan !== false) stories.plan(dedupe)
-  const job = stories.claim(dedupe, undefined, options.maxConcurrent)
+  if (options.plan !== false) await stories.waitForWrite(() => stories.plan(dedupe))
+  const job = await stories.waitForWrite(() =>
+    stories.claim(dedupe, undefined, options.maxConcurrent),
+  )
   if (!job) return null
   let prepared: ContentStoryPrepared | null = null
   let modelCalls = 0
@@ -120,16 +118,19 @@ export async function runContentStoryWorker(options: {
         )
       )
         continue
+      let material: SourceEntry | null = null
       try {
         reader ??= await options.reader()
-        await hydrate(item, dedupe, reader, signal)
+        material = await hydrate(item, reader, signal)
       } catch {
-        dedupe.saveMaterial(item, null)
+        signal.throwIfAborted()
       }
+      await stories.waitForWrite(() => dedupe.saveMaterial(item, material))
     }
-    prepared = stories.prepare(job, dedupe)
+    prepared = await stories.waitForWrite(() => stories.prepare(job, dedupe))
     if (!prepared) {
-      if (stories.deferUnsent(job)) return { processed: 0, deferred: 1, modelCalls: 0 }
+      if (await stories.waitForWrite(() => stories.deferUnsent(job)))
+        return { processed: 0, deferred: 1, modelCalls: 0 }
       outcome = "local_settlement"
       return { processed: 1, modelCalls: 0 }
     }
@@ -167,8 +168,13 @@ export async function runContentStoryWorker(options: {
     }
     // 配置读取也是异步操作，最后一次核验紧邻真正模型发送。
     // 退避时先归还尚未发送的工作，不能占用同一材料签名。
-    if (options.canStart?.() === false || !stories.beginWrite(prepared)) {
-      stories.deferUnsent(prepared)
+    const preparedJob = prepared
+    if (
+      !(await stories.waitForWrite(
+        () => !signal.aborted && options.canStart?.() !== false && stories.beginWrite(preparedJob),
+      ))
+    ) {
+      await stories.waitForWrite(() => stories.deferUnsent(preparedJob))
       return { processed: 0, deferred: 1, modelCalls: 0 }
     }
     modelCalls++
@@ -237,7 +243,8 @@ export async function runContentStoryWorker(options: {
       }
     }
     // 结构、出处或来源资格校验拒绝的结果不能统计为处理成功。
-    const committed = stories.finish(prepared, result)
+    // 模型返回后的写锁重试只接触本地数据库，不重新提交写作请求。
+    const committed = await stories.waitForWrite(() => stories.finish(preparedJob, result))
     outcome = committed ? (result.coherent ? "published" : "no_story") : "rejected"
     if (committed && result.coherent && stories.articleRecord)
       cited = new Set(
@@ -246,13 +253,14 @@ export async function runContentStoryWorker(options: {
     if (committed && !result.coherent) failureReason = result.coherence
     if (!committed) failureReason = "结果、引用、实际来源范围或材料版本未通过写入核验"
     return committed ? { processed: 1, modelCalls } : { processed: 0, failed: 1, modelCalls }
-  } catch {
+  } catch (error) {
+    if (sqliteBusyCode(error)) throw error
     failureReason = "执行中断或模型响应不可用"
     if (!modelCalls) {
-      stories.deferUnsent(prepared ?? job)
+      await stories.waitForWrite(() => stories.deferUnsent(prepared ?? job))
       return { processed: 0, deferred: 1, modelCalls: 0 }
     }
-    stories.finish(prepared ?? job, null)
+    await stories.waitForWrite(() => stories.finish(prepared ?? job, null))
     outcome = "execution_failed"
     return { processed: 0, failed: 1, modelCalls }
   } finally {
