@@ -16,12 +16,14 @@ interface EntryItemProps {
   view: FeedViewType
   currentFeedTitle?: string
   isFirstItem?: boolean
+  recordSourceKey?: string
 }
 const EntryItemImpl = memo(function EntryItemImpl({
   entryId,
   view,
   currentFeedTitle,
   isFirstItem,
+  recordSourceKey,
 }: EntryItemProps) {
   const enableTranslation = useGeneralSettingKey("translation")
   const translationMode = useGeneralSettingKey("translationMode")
@@ -49,6 +51,7 @@ const EntryItemImpl = memo(function EntryItemImpl({
       entryId={entryId}
       view={view}
       isFirstItem={isFirstItem}
+      recordSourceKey={recordSourceKey}
     >
       <Item
         entryId={entryId}
@@ -60,12 +63,21 @@ const EntryItemImpl = memo(function EntryItemImpl({
   )
 })
 
-export const EntryItem: FC<EntryItemProps> = memo(({ entryId, view, currentFeedTitle }) => {
-  const hasEntry = useHasEntry(entryId)
+export const EntryItem: FC<EntryItemProps> = memo(
+  ({ entryId, view, currentFeedTitle, recordSourceKey }) => {
+    const hasEntry = useHasEntry(entryId)
 
-  if (!hasEntry) return null
-  return <EntryItemImpl entryId={entryId} view={view} currentFeedTitle={currentFeedTitle} />
-})
+    if (!hasEntry) return null
+    return (
+      <EntryItemImpl
+        entryId={entryId}
+        view={view}
+        currentFeedTitle={currentFeedTitle}
+        recordSourceKey={recordSourceKey}
+      />
+    )
+  },
+)
 
 export const EntryVirtualListItem = ({
   ref,
@@ -73,6 +85,7 @@ export const EntryVirtualListItem = ({
   view,
   className,
   currentFeedTitle,
+  recordSourceKey,
   ...props
 }: EntryItemProps &
   React.DetailedHTMLProps<React.HTMLAttributes<HTMLDivElement>, HTMLDivElement> & {
@@ -91,6 +104,7 @@ export const EntryVirtualListItem = ({
         view={view}
         currentFeedTitle={currentFeedTitle}
         isFirstItem={isFirstItem}
+        recordSourceKey={recordSourceKey}
       />
     </div>
   )

@@ -49,7 +49,7 @@ function OriginalReaderRow({
       </div>
     )
   // 全部列表使用原生单行模板，来源媒体类型不改变当前列表的阅读密度。
-  return <EntryItem entryId={item.id} view={view} />
+  return <EntryItem entryId={item.id} view={view} recordSourceKey={item.sourceKey} />
 }
 
 function StoryReaderRow({

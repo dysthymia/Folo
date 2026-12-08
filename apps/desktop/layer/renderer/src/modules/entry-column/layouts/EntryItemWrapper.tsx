@@ -61,10 +61,11 @@ export const EntryItemWrapper: FC<
     entryId: string
     view: FeedViewType
     isFirstItem?: boolean
+    recordSourceKey?: string
     itemClassName?: string
     style?: React.CSSProperties
   } & PropsWithChildren
-> = ({ entryId, view, children, itemClassName, style, isFirstItem }) => {
+> = ({ entryId, view, children, itemClassName, style, isFirstItem, recordSourceKey }) => {
   const reader = useNativeReader()
   const entry = useEntry(entryId, (state) => {
     const { feedId, inboxHandle } = state
@@ -232,6 +233,7 @@ export const EntryItemWrapper: FC<
     entryId,
     view,
     feedId: entry?.feedId || entry?.inboxId || "",
+    sourceKey: recordSourceKey,
   })
 
   const isWide = !showEntryDetailsColumn

@@ -121,7 +121,7 @@ describe("原生阅读行适配", () => {
       expect(mocks.select).toHaveBeenCalledWith(item)
     },
   )
-  it("原文采用当前列表view以保留全部列表单行密度，官方entryId保持不变", async () => {
+  it("原文沿用当前列表视图，并为处理记录保留官方条目 ID 和来源", async () => {
     await act(() =>
       root.render(
         <MemoryRouter>
@@ -131,6 +131,7 @@ describe("原生阅读行适配", () => {
     )
     expect(mocks.original).toHaveBeenCalledWith({
       entryId: "test-id",
+      recordSourceKey: "feed/official",
       view: FeedViewType.All,
     })
   })

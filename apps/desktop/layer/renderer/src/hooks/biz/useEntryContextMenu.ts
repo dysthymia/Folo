@@ -12,44 +12,58 @@ import { HIDE_ACTIONS_IN_ENTRY_CONTEXT_MENU, useEntryActions } from "~/hooks/biz
 import { useFeedActions } from "~/hooks/biz/useFeedActions"
 import { useContextMenu } from "~/hooks/common/useContextMenu"
 import { copyToClipboardWithFeedback } from "~/lib/clipboard"
+import { useOpenArticleRecords } from "~/modules/information/use-open-article-records"
 
 export function useEntryContextMenu({
   entryId,
   view,
   feedId,
+  sourceKey,
 }: {
   entryId: string
   view: FeedViewType
   feedId: string
+  sourceKey?: string
 }) {
   const { t } = useTranslation("common")
   const showContextMenu = useShowContextMenu()
+  const {
+    available: recordsAvailable,
+    label: recordsLabel,
+    open: openRecords,
+  } = useOpenArticleRecords(entryId, sourceKey)
 
   const actionConfigs = useEntryActions({ entryId, view })
   const feedItems = useFeedActions({ feedId, view, type: "entryList" })
 
   const [isContextMenuOpen, setIsContextMenuOpen] = useState(false)
 
-  const buildMenuItems = useCallback(() => {
-    return [
-      ...actionConfigs.filter((item) => {
-        if (item instanceof MenuItemSeparator) return true
+  const buildMenuItems = useCallback(
+    (trigger?: HTMLElement) => {
+      return [
+        ...actionConfigs.filter((item) => {
+          if (item instanceof MenuItemSeparator) return true
 
-        return !HIDE_ACTIONS_IN_ENTRY_CONTEXT_MENU.includes(item.id)
-      }),
-      MENU_ITEM_SEPARATOR,
-      ...feedItems.filter((item) => {
-        if (item instanceof MenuItemSeparator) return true
+          return !HIDE_ACTIONS_IN_ENTRY_CONTEXT_MENU.includes(item.id)
+        }),
+        ...(recordsAvailable
+          ? [new MenuItemText({ label: recordsLabel, click: () => openRecords(trigger) })]
+          : []),
+        MENU_ITEM_SEPARATOR,
+        ...feedItems.filter((item) => {
+          if (item instanceof MenuItemSeparator) return true
 
-        return item && !item.disabled
-      }),
-      MENU_ITEM_SEPARATOR,
-      new MenuItemText({
-        label: `${t("words.copy")}${t("space")}${t("words.entry")} ${t("words.id")}`,
-        click: () => copyToClipboardWithFeedback(entryId),
-      }),
-    ]
-  }, [actionConfigs, feedItems, t, entryId])
+          return item && !item.disabled
+        }),
+        MENU_ITEM_SEPARATOR,
+        new MenuItemText({
+          label: `${t("words.copy")}${t("space")}${t("words.entry")} ${t("words.id")}`,
+          click: () => copyToClipboardWithFeedback(entryId),
+        }),
+      ]
+    },
+    [actionConfigs, feedItems, t, entryId, recordsAvailable, recordsLabel, openRecords],
+  )
 
   const contextMenuProps = useContextMenu({
     onContextMenu: async (e) => {
@@ -66,7 +80,8 @@ export function useEntryContextMenu({
 
       e.preventDefault()
       setIsContextMenuOpen(true)
-      await showContextMenu(buildMenuItems(), e)
+      const trigger = e.currentTarget instanceof HTMLElement ? e.currentTarget : undefined
+      await showContextMenu(buildMenuItems(trigger), e)
       setIsContextMenuOpen(false)
     },
   })
