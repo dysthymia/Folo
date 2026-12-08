@@ -24,6 +24,7 @@ export type ReadingGroupRules = {
     entry: ContentTagEntry,
     entries: readonly ContentTagEntry[],
   ): boolean
+  canCollapseSameOriginal?(entry: ContentTagEntry, keeper: ContentTagEntry): boolean
 }
 
 // 运行授权、候选范围与历史阅读分开；标签不能扩大规则允许的操作。
@@ -35,6 +36,7 @@ export interface ContentAutomationPolicy {
   previousDedupeQueueVersion?(): string
   dedupeLegacyQueueVersion?(): string | undefined
   dedupeRoleVersion?(): string
+  sameOriginalRoleVersion?(): string
   operationEnabled?(operation: ContentOperation): boolean
   storyInstructions?(entries: readonly ContentTagEntry[], update: boolean): string
   storyInstructionVersion?(entries: readonly ContentTagEntry[]): string
@@ -56,6 +58,7 @@ export interface ContentAutomationPolicy {
     entry: ContentTagEntry,
     entries: readonly ContentTagEntry[],
   ): boolean
+  canCollapseSameOriginal?(entry: ContentTagEntry, keeper: ContentTagEntry): boolean
 }
 
 type ContextStore = Pick<
@@ -260,6 +263,18 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
     return this.categoryOnlyDedupe(snapshot)
       ? snapshot.categoryDedupeVersion
       : snapshot.readingPolicyVersion
+  }
+
+  sameOriginalRoleVersion() {
+    const snapshot = this.snapshot()
+    const fields = (["dedupe", "roundups"] as const).flatMap((operation) =>
+      this.actions(operation, true, snapshot).flatMap(({ rule }) =>
+        conditions(rule).map(({ field }) => field),
+      ),
+    )
+    return fields.some((field) => field === "list_id" || !sourceFields.has(field))
+      ? snapshot.readingPolicyVersion
+      : snapshot.configurationVersion
   }
   version() {
     return this.snapshot().readingPolicyVersion
@@ -543,8 +558,8 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
   // 一次同步列表读取只获取一次规则和开关；下一次读取重新核对账号、规则与暂停状态。
   readingSnapshot(): ReadingGroupRules {
     const snapshot = this.snapshot()
-    const lookups = new Map<ReadingGroupOperation, ReturnType<typeof this.readingContexts>>()
-    const lookup = (op: ReadingGroupOperation) => {
+    const lookups = new Map<ContentGroupOperation, ReturnType<typeof this.readingContexts>>()
+    const lookup = (op: ContentGroupOperation) => {
       let lookup = lookups.get(op)
       if (!lookup) {
         const fields = this.actions(op, true, snapshot)
@@ -562,6 +577,12 @@ export class RuleContentAutomationPolicy implements ContentAutomationPolicy {
       allowsPublishedGroup: (op, entries) =>
         this.group(op, entries, true, undefined, snapshot, lookup(op)),
       canHide: (op, entry, entries) => this.group(op, entries, false, entry, snapshot, lookup(op)),
+      // 两份订阅记录指向同一原帖时，汇总范围也允许在阅读列表折叠镜像。
+      // 这里仍需被折叠的来源命中触发条件，代表篇匹配同一规则的候选范围。
+      canCollapseSameOriginal: (entry, keeper) =>
+        (["dedupe", "roundups"] as const).some((op) =>
+          this.group(op, [entry, keeper], false, entry, snapshot, lookup(op)),
+        ),
     }
   }
   private storyRule(entries: readonly ContentTagEntry[]) {

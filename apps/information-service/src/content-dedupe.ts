@@ -8,6 +8,7 @@ import {
   contentDedupeCoverage,
   insufficientDedupeText,
 } from "./content-dedupe-evidence"
+import { verifiedXPostId, xPostIdentityFilter, xPostIdentityKey } from "./content-exact-x"
 import type { RoundupMaterial } from "./content-roundup-evidence"
 import { roundupSourceVersion } from "./content-roundup-evidence"
 import type { ContentTag, ContentTagEntry } from "./content-tags"
@@ -41,12 +42,13 @@ export const contentDedupeTitleKeySql = (column = "payload") =>
   )
 const titleKey = (title: string) => title.replaceAll(/[ :,;、]/gu, "")
 type Row = Record<string, SQLOutputValue>
+type DedupeEdge = { keep: number; reason: string | null; sameOriginal?: true }
 export type ContentDedupeItem = {
   seq: number
   owner: string
   version: string
   entry: ContentTagEntry &
-    Pick<SourceEntry, "updatedAt" | "mediaLength" | "attachmentsDuration"> & {
+    Pick<SourceEntry, "updatedAt" | "mediaLength" | "attachmentsDuration" | "collected"> & {
       roundupMaterial?: RoundupMaterial
     }
   material: SourceEntry | null
@@ -66,6 +68,7 @@ export type ContentDedupeRole = {
   relatedEntryIds: string[]
   storyId: null
   storyTitle: null
+  sameOriginal?: true
   relatedEntryPreviews?: Array<{
     itemId: string
     title: string | null
@@ -196,6 +199,91 @@ export class ContentDedupeStore {
       }
     }
     this.installEligibilityQueue()
+    this.installSameOriginalIndex()
+  }
+
+  private installSameOriginalIndex() {
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS content_dedupe_x_post ON content_tag_items
+        (owner_id,${xPostIdentityKey()},item_id) WHERE ${xPostIdentityFilter()};
+      CREATE TABLE IF NOT EXISTS content_dedupe_x_members (
+        owner_id TEXT NOT NULL, seq INTEGER NOT NULL, post_id TEXT NOT NULL,
+        PRIMARY KEY(owner_id,seq)
+      );
+      CREATE INDEX IF NOT EXISTS content_dedupe_x_group ON content_dedupe_x_members(owner_id,post_id);
+      CREATE TRIGGER IF NOT EXISTS content_dedupe_x_member_insert
+        AFTER INSERT ON content_dedupe_x_members BEGIN
+        UPDATE content_dedupe_role_revision SET revision=revision+1 WHERE id=1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS content_dedupe_x_member_update
+        AFTER UPDATE OF post_id ON content_dedupe_x_members WHEN OLD.post_id<>NEW.post_id BEGIN
+        UPDATE content_dedupe_role_revision SET revision=revision+1 WHERE id=1;
+      END;
+      -- 短标题镜像也可在标签生成前登记，长标题和已就绪标签已有增量触发器。
+      CREATE TRIGGER IF NOT EXISTS content_dedupe_x_short_insert
+        AFTER INSERT ON content_tag_items
+        WHEN NEW.status<>'ready' AND length(json_extract(NEW.payload,'$.title'))<8
+          AND ${xPostIdentityFilter("NEW.identity_key")}
+        BEGIN
+          INSERT INTO content_dedupe_queue VALUES(NEW.owner_id,NEW.source_key,NEW.item_id,1)
+          ON CONFLICT(owner_id,source_key,item_id) DO UPDATE SET generation=generation+1;
+        END;
+    `)
+    for (const change of ["UPDATE", "DELETE"]) {
+      this.db.exec(`
+        CREATE TRIGGER IF NOT EXISTS content_dedupe_x_tag_${change.toLowerCase()}
+        AFTER ${change} ON content_tag_items WHEN EXISTS (
+          SELECT 1 FROM content_dedupe_items i JOIN content_dedupe_x_members x
+            ON x.owner_id=i.owner_id AND x.seq=i.seq
+          WHERE i.owner_id=OLD.owner_id AND i.source_key=OLD.source_key AND i.item_id=OLD.item_id
+        ) BEGIN UPDATE content_dedupe_role_revision SET revision=revision+1 WHERE id=1; END;
+      `)
+    }
+    if (this.db.prepare("SELECT 1 FROM content_dedupe_meta WHERE key='exact-x-v1'").get()) return
+    // 历史记录只回填有多个条目 ID 的原帖，以前的已读记录也能显示来源折叠。
+    // 不把回填写入语义去重队列，避免启动后为历史文章新增模型调用。
+    sqliteWriteTransaction(this.db, () => {
+      const groups = this.db
+        .prepare(
+          `
+        SELECT owner_id,${xPostIdentityKey()} AS post_id FROM content_tag_items
+        WHERE ${xPostIdentityFilter()}
+        GROUP BY owner_id,post_id HAVING COUNT(DISTINCT item_id)>1
+      `,
+        )
+        .all()
+      for (const { owner_id, post_id } of groups)
+        this.indexSameOriginal(String(owner_id), String(post_id))
+      this.db.exec("INSERT INTO content_dedupe_meta VALUES('exact-x-v1')")
+    })
+  }
+
+  private indexSameOriginal(owner: string, postId: string) {
+    const copies = this.db
+      .prepare(
+        `
+      SELECT t.identity_key,t.source_key,t.item_id,i.seq FROM content_tag_items t
+      LEFT JOIN content_dedupe_items i USING(owner_id,source_key,item_id)
+      WHERE t.owner_id=? AND ${xPostIdentityFilter("t.identity_key")}
+        AND ${xPostIdentityKey("t.identity_key")}=?
+    `,
+      )
+      .all(owner, postId)
+      .filter((row) => verifiedXPostId(String(row.identity_key)) === postId)
+    if (new Set(copies.map((row) => row.item_id)).size < 2) return
+    // 绝大多数原帖没有镜像，发现候选时只读身份。需要建立成员序号时才读取完整记录。
+    const item = this.db.prepare(
+      "SELECT * FROM content_tag_items WHERE owner_id=? AND source_key=? AND item_id=?",
+    )
+    const save = this.db.prepare(`
+      INSERT INTO content_dedupe_x_members VALUES(?,?,?)
+      ON CONFLICT(owner_id,seq) DO UPDATE SET post_id=excluded.post_id
+      WHERE content_dedupe_x_members.post_id<>excluded.post_id
+    `)
+    for (const row of copies) {
+      const seq = row.seq ?? this.sync(item.get(owner, row.source_key!, row.item_id!)!).seq
+      save.run(owner, seq, postId)
+    }
   }
 
   private installEligibilityQueue() {
@@ -401,6 +489,7 @@ export class ContentDedupeStore {
       ORDER BY i.published_at DESC,i.source_key,i.item_id LIMIT 16`)
     return sqliteWriteTransaction(this.db, () => {
       let planned = 0
+      const indexed = new Set<string>()
       for (const queued of queue) {
         const tag = this.db
           .prepare(
@@ -408,6 +497,11 @@ export class ContentDedupeStore {
           )
           .get(owner, queued.source_key!, queued.item_id!)
         const entry = tag ? (JSON.parse(String(tag.payload)) as ContentDedupeItem["entry"]) : null
+        const postId = verifiedXPostId(entry?.url)
+        if (postId && !indexed.has(postId)) {
+          indexed.add(postId)
+          this.indexSameOriginal(owner, postId)
+        }
         if (tag && entry && contentTagEligible(entry, now)) {
           // 已有综述依赖ready材料库存；未完成标签且没有候选时不额外创建材料行。
           let target = tag.status === "ready" ? this.sync(tag) : null
@@ -500,15 +594,13 @@ export class ContentDedupeStore {
               (JSON.parse(String(value.row.payload)) as ContentTagEntry).title,
             ).filter((term) => terms.has(term)).length
           const candidates = [...found.values()]
-            .filter(
-              ({ row }) =>
-                !this.policy ||
-                this.policy.allowsPair(
-                  "dedupe",
-                  entry,
-                  JSON.parse(String(row.payload)) as ContentTagEntry,
-                ),
-            )
+            .filter(({ row }) => {
+              const peer = JSON.parse(String(row.payload)) as ContentTagEntry
+              return (
+                (!postId || verifiedXPostId(peer.url) !== postId) &&
+                (!this.policy || this.policy.allowsPair("dedupe", entry, peer))
+              )
+            })
             .sort((a, b) => score(b) - score(a))
             .slice(0, 12)
           for (const candidate of candidates) {
@@ -604,11 +696,13 @@ export class ContentDedupeStore {
       )
       const left = items[0] ? this.current(this.item(items[0])) : null
       const right = items[1] ? this.current(this.item(items[1])) : null
+      const postId = verifiedXPostId(left?.entry.url)
       const eligible =
         left &&
         right &&
         left.version === row.left_version &&
         right.version === row.right_version &&
+        (!postId || verifiedXPostId(right.entry.url) !== postId) &&
         contentTagEligible(left.entry, now) &&
         contentTagEligible(right.entry, now) &&
         (left.entry.read === false || right.entry.read === false) &&
@@ -819,13 +913,92 @@ export class ContentDedupeStore {
       }
   }
 
+  private canCollapseSameOriginal(
+    hidden: ContentDedupeItem,
+    keeper: ContentDedupeItem,
+    policy: ReadingGroupRules | undefined,
+  ) {
+    const postId = verifiedXPostId(hidden.entry.url)
+    return Boolean(
+      postId &&
+      postId === verifiedXPostId(keeper.entry.url) &&
+      hidden.entry.id !== keeper.entry.id &&
+      hidden.entry.read !== null &&
+      keeper.entry.read !== null &&
+      (hidden.entry.read || !keeper.entry.read) &&
+      !hidden.entry.collected &&
+      (!policy ||
+        (policy.canCollapseSameOriginal?.(hidden.entry, keeper.entry) ??
+          policy.canHide("dedupe", hidden.entry, [hidden.entry, keeper.entry]))),
+    )
+  }
+
+  private addSameOriginalEdges(
+    owner: string,
+    policy: ReadingGroupRules | undefined,
+    items: Map<number, ContentDedupeItem>,
+    restored: Set<number>,
+    edges: Map<number, DedupeEdge>,
+  ) {
+    const groups = new Map<string, ContentDedupeItem[]>()
+    const rows = this.db
+      .prepare(
+        `
+      SELECT x.post_id,i.seq,i.owner_id,i.source_key,i.item_id,i.version,i.restored,
+        json_remove(t.payload,'$.content','$.description') AS payload,
+        t.read_state,NULL AS material,i.material_status
+      FROM content_dedupe_x_members x JOIN content_dedupe_items i
+        ON i.owner_id=x.owner_id AND i.seq=x.seq
+      JOIN content_tag_items t
+        ON t.owner_id=i.owner_id AND t.source_key=i.source_key AND t.item_id=i.item_id
+      WHERE x.owner_id=? AND t.read_state IN (0,1)
+    `,
+      )
+      .all(owner)
+    const restoredIds = new Set([...restored].map((seq) => items.get(seq)?.entry.id))
+    for (const row of rows) {
+      const postId = String(row.post_id)
+      const item = this.item(row)
+      if (verifiedXPostId(item.entry.url) !== postId) continue
+      item.entry.read = row.read_state === 1
+      items.set(item.seq, item)
+      if (row.restored === 1) {
+        restored.add(item.seq)
+        restoredIds.add(item.entry.id)
+      }
+      const group = groups.get(postId) ?? []
+      group.push(item)
+      groups.set(postId, group)
+    }
+    // 当前未读优先成为代表，已读镜像和手动恢复状态不随折叠改写。
+    for (const group of groups.values()) {
+      group.sort(
+        (a, b) =>
+          Number(a.entry.read) - Number(b.entry.read) ||
+          Number(Boolean(b.entry.collected)) - Number(Boolean(a.entry.collected)) ||
+          a.entry.publishedAt.localeCompare(b.entry.publishedAt) ||
+          a.entry.id.localeCompare(b.entry.id),
+      )
+      const keepers: ContentDedupeItem[] = []
+      for (const item of group) {
+        // 恢复一条镜像只让它重新可见，不能由它接替代表再藏起另一条。
+        if (restoredIds.has(item.entry.id)) continue
+        const keep = keepers.find((candidate) =>
+          this.canCollapseSameOriginal(item, candidate, policy),
+        )
+        if (keep) edges.set(item.seq, { keep: keep.seq, reason: "同一 X 原帖", sameOriginal: true })
+        else keepers.push(item)
+      }
+    }
+  }
+
   /** 角色只读取当前有效的独立关系；人工恢复优先，包含链必须最终指向可见代表。 */
   private projection(policy: ReadingGroupRules | undefined) {
     const owner = this.ownerId()
     const items = new Map<number, ContentDedupeItem>()
     const restored = new Set<number>()
-    if (!owner)
-      return { items, restored, edges: new Map<number, { keep: number; reason: string | null }>() }
+    const edges = new Map<number, DedupeEdge>()
+    if (!owner) return { items, restored, edges }
     const rows = this.db
       .prepare(
         `SELECT i.seq,i.owner_id,i.source_key,i.item_id,i.version,i.restored,
@@ -844,7 +1017,7 @@ export class ContentDedupeStore {
       items.set(Number(row.seq), this.item(row))
       if (row.restored === 1) restored.add(Number(row.seq))
     }
-    const edges = new Map<number, { keep: number; reason: string | null }>()
+    this.addSameOriginalEdges(owner, policy, items, restored, edges)
     const pairs = this.db
       .prepare(
         "SELECT * FROM content_dedupe_pairs WHERE owner_id=? AND duplicate=1 AND comparison_policy=? AND status='decided' ORDER BY confidence DESC,updated_at,pair_key",
@@ -855,11 +1028,13 @@ export class ContentDedupeStore {
         right = items.get(Number(pair.right_seq))
       const keep = Number(pair.keep_seq),
         hide = Number(pair.hide_seq)
+      const postId = verifiedXPostId(left?.entry.url)
       if (
         !left ||
         !right ||
         left.version !== pair.left_version ||
         right.version !== pair.right_version ||
+        (postId && postId === verifiedXPostId(right.entry.url)) ||
         restored.has(hide) ||
         edges.has(hide) ||
         keep === hide ||
@@ -916,9 +1091,11 @@ export class ContentDedupeStore {
       const keeper = items.get(keep)!
       // 包含链不能把不同规则的局部授权串成跨范围的最终隐藏关系。
       if (
-        policy &&
-        (!policy.allowsPair("dedupe", hidden.entry, keeper.entry) ||
-          !policy.canHide("dedupe", hidden.entry, [hidden.entry, keeper.entry]))
+        edge.sameOriginal
+          ? !this.canCollapseSameOriginal(hidden, keeper, policy)
+          : policy &&
+            (!policy.allowsPair("dedupe", hidden.entry, keeper.entry) ||
+              !policy.canHide("dedupe", hidden.entry, [hidden.entry, keeper.entry]))
       )
         continue
       if (keeper.entry.id === hidden.entry.id || roles.get(hidden.entry.id)?.kind === "restored")
@@ -927,6 +1104,7 @@ export class ContentDedupeStore {
         ...base(hidden, "merged"),
         reason: reasons.filter(Boolean).join("\n"),
         relatedEntryIds: [keeper.entry.id],
+        ...(edge.sameOriginal && { sameOriginal: true }),
       })
       const role = roles.get(keeper.entry.id) ?? base(keeper, "keeper")
       // 恢复篇仍能成为保留方；重复组数量与隐藏身份保持一致。
@@ -955,9 +1133,14 @@ export class ContentDedupeStore {
   }
 
   private roleSnapshot() {
+    const owner = this.ownerId()
     const key = JSON.stringify([
-      this.ownerId(),
+      owner,
       this.policy?.dedupeRoleVersion?.() ?? this.policy?.version(),
+      owner &&
+      this.db.prepare("SELECT 1 FROM content_dedupe_x_members WHERE owner_id=? LIMIT 1").get(owner)
+        ? this.policy?.sameOriginalRoleVersion?.()
+        : null,
       this.db.prepare("SELECT revision FROM content_dedupe_role_revision WHERE id=1").get()
         ?.revision,
     ])
