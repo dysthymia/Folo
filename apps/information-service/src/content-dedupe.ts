@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from "node:crypto"
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite"
 
+import type { ArticleRecordSink } from "./article-record-capture"
+import { articleRef, recordArticle } from "./article-record-capture"
 import { AutomationError } from "./automation-store"
 import type { ContentAutomationPolicy, ReadingGroupRules } from "./content-automation-policy"
 import {
@@ -84,6 +86,7 @@ export class ContentDedupeStore {
     private readonly ownerId: () => string | null,
     private readonly sourceTitle: (key: string) => string = (key) => key,
     private readonly policy?: ContentAutomationPolicy,
+    readonly articleRecord?: ArticleRecordSink,
   ) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS content_dedupe_queue (
@@ -703,15 +706,29 @@ export class ContentDedupeStore {
   }
 
   // 仅退回尚未发送的候选；已发送但结果未知的请求始终不自动重试。
-  defer(pair: ContentDedupePair) {
-    this.db
+  defer(pair: ContentDedupePair, reason = "等待后续批次") {
+    const write = this.db
       .prepare(
         "UPDATE content_dedupe_pairs SET status='pending',attempt=NULL WHERE owner_id=? AND pair_key=? AND status='running' AND attempt=?",
       )
       .run(this.ownerId() ?? "", pair.key, pair.attempt)
+    if (write.changes)
+      recordArticle(this.articleRecord, pair.items[0].owner, () => ({
+        stage: "semantic_dedupe",
+        status: "pending",
+        batchId: pair.attempt,
+        refs: pair.items.map(({ entry, version }) => articleRef(entry, version)),
+        action: "归还尚未提交的候选对",
+        reason,
+        rule: CONTENT_DEDUPE_POLICY,
+      }))
   }
 
-  finish(pair: ContentDedupePair, evaluation: SemanticDuplicateEvaluation | null) {
+  finish(
+    pair: ContentDedupePair,
+    evaluation: SemanticDuplicateEvaluation | null,
+    stage: "exact_dedupe" | "semantic_dedupe" = "semantic_dedupe",
+  ) {
     if (this.ownerId() !== pair.items[0].owner) return
     const [left, right] = pair.items
     // 暂停或缩小规则只撤销当前应用权限，已付费的同版本正文判定仍应缓存供恢复后复用。
@@ -741,7 +758,7 @@ export class ContentDedupeStore {
         !pair.items.some((item) => insufficientDedupeText(item.material?.content ?? ""))) ||
         (currentLeft && currentRight && this.sameVerifiedPhotos(currentLeft, currentRight))),
     )
-    this.db
+    const updated = this.db
       .prepare(
         `UPDATE content_dedupe_pairs SET status=?,duplicate=?,keep_seq=?,hide_seq=?,confidence=?,reason=?,comparison_policy=?,roundup_protected=?,attempt=NULL
       WHERE pair_key=? AND status='running' AND attempt=?`,
@@ -765,6 +782,30 @@ export class ContentDedupeStore {
         pair.key,
         pair.attempt,
       )
+    // 只登记本次尝试实际更新的记录；已过期的任务不能把后来任务的结果算作自己的。
+    if (updated.changes)
+      recordArticle(this.articleRecord, left.owner, () => ({
+        stage,
+        status: !valid
+          ? "skipped"
+          : evaluation?.status === "decided"
+            ? "completed"
+            : evaluation?.status === "incomplete"
+              ? "skipped"
+              : "failed",
+        batchId: pair.attempt,
+        rule: CONTENT_DEDUPE_POLICY,
+        refs: pair.items.map(({ entry, version }) => articleRef(entry, version)),
+        parsed: {
+          pairKey: pair.key,
+          status: valid ? (evaluation?.status ?? "failed") : "obsolete",
+          duplicate,
+          keepEntryId: duplicate ? keep?.entry.id : null,
+          hideEntryId: duplicate ? hide?.entry.id : null,
+        },
+        action: duplicate ? "已记录重复关系及代表原文" : "保留双方原文",
+        reason: !valid ? "材料版本已过期" : (evaluation?.reason ?? "执行未取得有效比较结果"),
+      }))
   }
 
   recordRun(

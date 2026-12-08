@@ -11,7 +11,7 @@ import { AIConfigStore } from "./ai-config"
 import type { ProcessingInput } from "./automation-store"
 import { DECISIONS_CANONICAL_MODEL, defaultDecisionsSettings } from "./decisions-config"
 import type { SourceEntry } from "./folo"
-import { parseDecisionsResponse } from "./openrouter-decisions"
+import { parseDecisionsResponse, requestDecisions } from "./openrouter-decisions"
 import type { ProcessingDecision } from "./processing-decision"
 import {
   activeDedupeActions,
@@ -227,20 +227,24 @@ async function decisionsFixture() {
 function fixedDecisions(coverage: string, confidence = 0.99) {
   return vi.fn(
     async (input: Parameters<typeof import("./openrouter-decisions").requestDecisions>[0]) =>
-      parseDecisionsResponse(
-        {
-          model: DECISIONS_CANONICAL_MODEL,
-          provider: "OpenAI",
-          usage: { input_tokens: 100, output_tokens: 0, cost: 0.00001 },
-          answers: {
-            same_event: { type: "noul", noul: 0.99 },
-            material_complete: { type: "noul", noul: 0.99 },
-            conflicts: { type: "noul", noul: 0.01 },
-            coverage: { type: "choice", choice: coverage, confidence },
-          },
-        },
-        input.questions,
-      ),
+      requestDecisions({
+        ...input,
+        fetcher: async () =>
+          new Response(
+            JSON.stringify({
+              id: "fake-decisions-compare",
+              model: DECISIONS_CANONICAL_MODEL,
+              provider: "OpenAI",
+              usage: { input_tokens: 100, output_tokens: 0, cost: 0.00001 },
+              answers: {
+                same_event: { type: "noul", noul: 0.99 },
+                material_complete: { type: "noul", noul: 0.99 },
+                conflicts: { type: "noul", noul: 0.01 },
+                coverage: { type: "choice", choice: coverage, confidence },
+              },
+            }),
+          ),
+      }),
   )
 }
 
@@ -259,6 +263,15 @@ it("reapplies a saved low-confidence answer after lowering the threshold without
     relationCacheHits: 1,
   })
   expect(decisionsExecute).toHaveBeenCalledOnce()
+  const records = await Promise.all(
+    ["older", "newer"].map((id) => f.store.articleJournal.read("owner", source.key, id)),
+  )
+  const calls = records.map((rows) => rows.filter((row) => row.callId === "fake-decisions-compare"))
+  expect(calls.map((rows) => rows.length)).toEqual([1, 1])
+  expect(calls[0]![0]!.recordId).toEqual(calls[1]![0]!.recordId)
+  expect(JSON.parse(calls[0]![0]!.rawResponse!)).toMatchObject({
+    coverage: { choice: "equivalent" },
+  })
   expect(f.execute).not.toHaveBeenCalled()
   expect(f.store.dedupe.merges(fingerprintsOf(f.store))).toHaveLength(1)
 })

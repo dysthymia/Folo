@@ -6,7 +6,7 @@ const localGetPaths = [
   /^(?:reading-snapshot|research-pack\/[^/]+|research-packs(?:\/[^/]+)?)$/u,
   /^stories(?:\/[^/]+(?:\/revisions\/\d+|\/split-preview)?)?$/u,
   // 新标签GET只读取状态；会排队调用模型的POST不属于只读授权。
-  /^processing\/(?:model-catalog|model-settings|decisions-settings|decisions-audit|roles|entry-results|semantic-tags|content-tags|entries)$/u,
+  /^processing\/(?:model-catalog|model-settings|decisions-settings|decisions-audit|roles|entry-results|article-records|semantic-tags|content-tags|entries)$/u,
   /^processing\/entries\/\d+(?:\/(?:explanation|semantics|events|duplicates))?$/u,
   // 新去重只有角色和重复组可用只读票据，恢复路径始终要求正常登录。
   /^processing\/content-dedupe\/(?:roles|entries\/\d+\/duplicates)$/u,

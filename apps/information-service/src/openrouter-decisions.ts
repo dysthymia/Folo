@@ -126,12 +126,52 @@ export function serializeDecisionsRequest(input: {
   return body
 }
 
+// 只从通过业务校验的回包截取 answers 的原始 JSON。逐个 JSON token 跟踪位置，
+// 允许保留空白、转义和数字原貌；隐藏字段、歧义重复键及 HTTP 错误正文均不能进入回执。
+function publicAnswersText(wire: string, answers: Record<string, DecisionAnswer>) {
+  if (wire.length > 256 * 1024) return undefined
+  const tokens = wire.matchAll(/"(?:\\.|[^"\\])*"|[{}[\],:]|[^\s{}[\],:"]+/gu)
+  let depth = 0
+  let previous = ""
+  let start: number | undefined
+  let text: string | undefined
+  let count = 0
+  for (const token of tokens) {
+    const value = token[0]
+    if (
+      depth === 1 &&
+      value === ":" &&
+      previous.startsWith('"') &&
+      JSON.parse(previous) === "answers"
+    ) {
+      if (start !== undefined || text !== undefined) return undefined
+      start = token.index + 1
+    } else if (value === "{" || value === "[") depth++
+    else if (value === "}" || value === "]") {
+      depth--
+      if (depth === 1 && start !== undefined) {
+        text = wire.slice(start, token.index + 1).trimStart()
+        start = undefined
+      }
+    } else if (start !== undefined && value === ":") count++
+    previous = value
+  }
+  // Zod 仅返回定义过的答案字段。原始对象中多出的任何键（包括被 JSON.parse 覆盖的重名键）
+  // 都会增加冒号数，整段原文随即放弃，避免将额外推理、诊断或任意未声明字段持久化。
+  const keys = (value: unknown): number =>
+    value && typeof value === "object"
+      ? Object.values(value).reduce<number>((sum, child) => sum + 1 + keys(child), 0)
+      : 0
+  return text && count === keys(answers) ? text : undefined
+}
+
 export async function requestDecisions(input: {
   apiKey: string
   state: Record<string, unknown>
   questions: Record<string, DecisionQuestion>
   signal: AbortSignal
   fetcher?: (url: string, init: RequestInit) => Promise<Response>
+  publicAnswer?: (text: string) => void
 }) {
   const body = serializeDecisionsRequest(input)
   const signal = AbortSignal.any([input.signal, AbortSignal.timeout(30_000)])
@@ -148,10 +188,29 @@ export async function requestDecisions(input: {
     // Never expose transport errors, which may contain credentials or article text.
     throw new DecisionsError("network_error")
   }
-  const value: unknown = await response.json().catch(() => null)
+  // 有接收方且 HTTP 成功才读取原始回答文本，响应流始终只消费一次。
+  const wire = input.publicAnswer && response.ok ? await response.text().catch(() => "") : undefined
+  let value: unknown = null
+  if (wire === undefined) value = await response.json().catch(() => null)
+  else {
+    try {
+      value = JSON.parse(wire)
+    } catch {
+      /* 交给同一个业务协议校验产生错误分类。 */
+    }
+  }
   if (!response.ok) {
     const usage = z.object({ usage: decisionsUsageSchema }).safeParse(value)
     throw new DecisionsError("http_error", usage.success ? usage.data.usage : null, response.status)
   }
-  return parseDecisionsResponse(value, input.questions)
+  const result = parseDecisionsResponse(value, input.questions)
+  if (wire && input.publicAnswer) {
+    try {
+      const text = publicAnswersText(wire, result.answers)
+      if (text) input.publicAnswer(text)
+    } catch {
+      /* 旁路原文不可信，协议有效的业务答案仍可使用。 */
+    }
+  }
+  return result
 }

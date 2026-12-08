@@ -35,6 +35,7 @@ export async function reviewXShortOpinion(input: {
   aiConfig: AIConfigStore
   runtimeDir: string
   signal: AbortSignal
+  reviewExecute?: (step: string) => typeof runCodexJson
   purpose?: "entry" | "preview"
 }): Promise<string | null> {
   const config = await input.aiConfig.read()
@@ -50,7 +51,7 @@ export async function reviewXShortOpinion(input: {
     pastCondition: optionalId,
     evidenceId: z.enum(ids),
   })
-  const { result, toolCalls } = await runCodexJson({
+  const { result, toolCalls } = await (input.reviewExecute?.("X 短观点复核") ?? runCodexJson)({
     model: config.model,
     runtimeDir: input.runtimeDir,
     signal: input.signal,

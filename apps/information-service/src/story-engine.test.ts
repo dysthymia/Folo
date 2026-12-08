@@ -6,6 +6,7 @@ import type { RuleSet } from "@follow/information-core"
 import { afterEach, describe, expect, it } from "vitest"
 
 import { AIConfigStore } from "./ai-config"
+import type { ArticleRecordWrite } from "./article-records-journal"
 import type { ProcessingInput } from "./automation-store"
 import type { CodexJsonOptions } from "./codex"
 import type { PublishedDecision } from "./processing-decision"
@@ -317,6 +318,13 @@ function executeWith(outputs: unknown[], prompts: string[] = []) {
     prompts.push(options.prompt)
     const output = outputs.shift()
     if (!options.validate(output)) throw new Error("test_output_rejected_by_schema")
+    options.surfaceReceipt?.({
+      requestId: "fake-story-call",
+      rawResponse: JSON.stringify(output),
+      startedAt: Date.now(),
+      durationMs: 5,
+      usage: null,
+    })
     return {
       result: output,
       model: options.model,
@@ -545,6 +553,41 @@ describe("Story 模型聚合", () => {
       [1, decisions[0]!.decision.facts[0]!.quote],
       [2, decisions[1]!.decision.facts[0]!.quote],
     ])
+  })
+
+  it("独立旧综述每次真实调用仅保存一份回答，正式修订只关联实际来源", async () => {
+    const { db, stories, aiConfig, runtimeDir } = fixture()
+    const decisions = [published(db, 1), published(db, 2)]
+    const records: ArticleRecordWrite[] = []
+    const result = await runStoryAggregation({
+      decisions,
+      ruleSet: rules([aggregateAction()]),
+      stories,
+      aiConfig,
+      runtimeDir,
+      articleAudit: {
+        owner: "owner",
+        sink: (_owner, row) => records.push(row),
+        triggerId: "fixture-batch",
+      },
+      signal: new AbortController().signal,
+      execute: executeWith([modelOutput()]),
+    })
+    expect(result.created).toHaveLength(1)
+    expect(records.filter((row) => row.rawResponse)).toHaveLength(1)
+    expect(records[0]).toMatchObject({
+      stage: "story",
+      batchId: "fixture-batch",
+      callId: "fake-story-call",
+      rawResponse: JSON.stringify(modelOutput()),
+    })
+    expect(records[0]!.refs.map((ref) => ref.id).sort()).toEqual(
+      decisions.map(({ input }) => input.itemId).sort(),
+    )
+    expect(records.at(-1)).toMatchObject({
+      action: "已建立旧综述",
+      parsed: { storyId: result.created[0]!.storyId },
+    })
   })
 
   it("已有综述没有材料增量时不消费共享草稿，也不额外调用更新模型", async () => {

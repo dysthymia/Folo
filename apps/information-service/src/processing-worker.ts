@@ -476,6 +476,14 @@ export async function runProcessingWorker(options: ProcessingWorkerOptions, sign
             hiddenInputSeqs,
             sharedGroups: sharedAnalysis.storyGroups,
             stories: store.stories,
+            articleAudit:
+              store.ownerId && store.contentTags?.articleRecord
+                ? {
+                    owner: store.ownerId,
+                    sink: store.contentTags.articleRecord,
+                    triggerId: trigger.id,
+                  }
+                : undefined,
             aiConfig: options.aiConfig,
             runtimeDir: options.runtimeDir,
             signal,

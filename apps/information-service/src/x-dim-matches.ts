@@ -7,6 +7,7 @@ import {
 } from "@follow/information-core"
 
 import type { AIConfigStore } from "./ai-config"
+import type { runCodexJson } from "./codex"
 import type { ReadingEvidence } from "./content-reading-evidence"
 import type { SourceEntry } from "./folo"
 import { missingMaterialContext } from "./material-context"
@@ -140,6 +141,7 @@ export async function attachXDimMatches(input: {
   runtimeDir: string
   signal: AbortSignal
   purpose?: "entry" | "preview"
+  reviewExecute?: (step: string) => typeof runCodexJson
   review?: typeof reviewXDimMedia
   reviewOpinion?: typeof reviewXShortOpinion
   sharedReading?: (entry: SourceEntry) => { reading: ReadingEvidence } | null

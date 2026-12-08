@@ -1,13 +1,20 @@
 import { createHash } from "node:crypto"
 
 import type { RuleSet } from "@follow/information-core"
-import { compileInstructions, SEMANTIC_ENTITY_VERSION } from "@follow/information-core"
+import { compileInstructions, SEMANTIC_ENTITY_VERSION, xStatusId } from "@follow/information-core"
 import { z } from "zod"
 
 import type { AIChatExecution, AIConfigStore } from "./ai-config"
 import { AIConfigError, aiEndpointFingerprint } from "./ai-config"
 import type { ReasoningEffort } from "./ai-reasoning"
 import { aiReasoningEffort, reasoningFingerprint } from "./ai-reasoning"
+import {
+  articleDecisions,
+  articleModel,
+  articleRef,
+  processingArticleModel,
+  recordArticle,
+} from "./article-record-capture"
 import type { ProcessingInput } from "./automation-store"
 import type { CodexJsonOptions, CodexUsage } from "./codex"
 import { CodexRunError, runCodexJson } from "./codex"
@@ -467,6 +474,7 @@ export async function runEntryProcessing(
           result,
         )
       } else {
+        const targetInput = target.input
         const execution = await options.aiConfig.execution(
           target.snapshot.provider,
           target.snapshot.baseUrl,
@@ -488,7 +496,12 @@ export async function runEntryProcessing(
                 runtimeDir: options.runtimeDir,
                 signal: options.signal,
                 qianwen: execution,
-                execute: options.execute,
+                execute: processingArticleModel(
+                  options.store,
+                  () => [targetInput],
+                  "长文分块与综合",
+                  options.execute,
+                ),
               })
             : null
         if (response?.status === "pending") {
@@ -517,7 +530,14 @@ export async function runEntryProcessing(
               runtimeDir: options.runtimeDir,
               signal: options.signal,
               qianwen: execution,
-              execute: options.execute,
+              execute: options.sharedAnalysis
+                ? options.execute
+                : processingArticleModel(
+                    options.store,
+                    () => [targetInput],
+                    "单篇分析",
+                    options.execute,
+                  ),
               sharedAnalysis: options.sharedAnalysis,
               material: {
                 input: target.input,
@@ -930,7 +950,14 @@ async function runPreparedBatch(
     options.onProgress?.(result)
     return
   }
-  const execute = options.execute ?? runCodexJson
+  const execute = options.sharedAnalysis
+    ? (options.execute ?? runCodexJson)
+    : processingArticleModel(
+        options.store,
+        () => eligible.map((item) => item.input),
+        "多篇原文联合分析",
+        options.execute,
+      )
   const batchEnvelopeSchema = z
     // 信封保持严格，item 留给各自 entryId/evidence schema 校验，避免一项损坏拖累成功项。
     .object({ items: z.array(z.unknown()).max(eligible.length * 2) })
@@ -1095,7 +1122,14 @@ async function retryBatchItem(
       runtimeDir: options.runtimeDir,
       signal: options.signal,
       qianwen: execution,
-      execute: options.execute,
+      execute: options.sharedAnalysis
+        ? options.execute
+        : processingArticleModel(
+            options.store,
+            () => [item.input],
+            "单篇分析及补判",
+            options.execute,
+          ),
       sharedAnalysis: options.sharedAnalysis,
       material: {
         input: item.input,
@@ -1187,6 +1221,25 @@ function decisionForOutput(
   }
 }
 
+function captureDecisions(store: Store, input: ProcessingInput) {
+  const sink = store.contentTags?.articleRecord
+  const owner = sink && store.ownerId
+  return (rules: string[], run: typeof requestDecisions) =>
+    articleDecisions(
+      sink,
+      owner,
+      () => ({
+        stage: "filter",
+        refs: [articleRef(input.body, input.contentVersion)],
+        rule: rules.join("、"),
+        version: String(DECISIONS_VERSION),
+        batchId: String(input.seq),
+        inputSummary: "原文与规则判定问题",
+      }),
+      run,
+    )
+}
+
 async function runDecisionsItem(
   options: EntryProcessingOptions,
   item: PreparedBatchItem,
@@ -1208,6 +1261,7 @@ async function runDecisionsItem(
     budgetAllowed: count < settings.maxRequestsPerRun,
     signal: options.signal,
     execute: options.decisionsExecute,
+    captureExecute: captureDecisions(options.store, item.input),
     record: (audit) => {
       if (audit.attempted) {
         decisionsRequests.set(result, count + 1)
@@ -1463,6 +1517,7 @@ async function publishDecision(
       readConfig: async () => (await options.aiConfig.read()).decisions,
       store: options.store.processingState,
       execute: options.decisionsExecute,
+      captureExecute: captureDecisions(options.store, input),
       onDeferred: () => {
         deferred = true
       },
@@ -1638,7 +1693,12 @@ async function publishDecision(
                 runtimeDir: options.runtimeDir,
                 signal: options.signal,
                 qianwen: execution,
-                execute: options.execute,
+                execute: processingArticleModel(
+                  options.store,
+                  () => [input],
+                  "语义规则长文转换",
+                  options.execute,
+                ),
               })
               if (response.status !== "complete") {
                 addUsage(result.usage, response.usage)
@@ -1662,7 +1722,12 @@ async function publishDecision(
               runtimeDir: options.runtimeDir,
               signal: options.signal,
               qianwen: execution,
-              execute: options.execute,
+              execute: processingArticleModel(
+                options.store,
+                () => [input],
+                "语义规则单篇转换",
+                options.execute,
+              ),
             })
           },
         })
@@ -1684,6 +1749,13 @@ async function publishDecision(
   }
   // 每个实际条目在共享分析和阅读策略完成后单独计算虚化，授权已变化的旧规则不能发起复核。
   if (decision.xDimMatches) decision = { ...decision, xDimMatches: undefined }
+  // 固定执行时的账号和规则；异步复核期间来源变化也不会将回执挂到另一账号。
+  const filterOwner =
+    options.store.contentTags?.articleRecord && xStatusId(input.body.url)
+      ? options.store.ownerId
+      : null
+  let reviewedRules: Array<{ id: string; version: number }> = []
+  let filterRevoked = false
   if (release?.rules.some(isXDimRule)) {
     const active = options.store.automation.effective()
     const rules = release.rules.filter(
@@ -1694,7 +1766,19 @@ async function publishDecision(
             current.id === rule.id && current.version === rule.version && isXDimRule(current),
         ),
     )
+    reviewedRules = rules.map(({ id, version }) => ({ id, version }))
     decision = await attachXDimMatches({
+      reviewExecute: filterOwner
+        ? (step) =>
+            articleModel(options.store.contentTags.articleRecord, filterOwner, () => ({
+              stage: "filter",
+              rule: step,
+              version: String(input.releaseVersion),
+              batchId: String(input.seq),
+              refs: [articleRef(input.body, input.contentVersion)],
+              inputSummary: step,
+            }))
+        : undefined,
       config: { ...release, rules },
       decision,
       entry: input.body,
@@ -1709,8 +1793,10 @@ async function publishDecision(
       decision.xDimMatches &&
       (active.releaseVersion !== options.store.automation.effective().releaseVersion ||
         snapshot.metadataVersion !== options.store.subscriptionTags.snapshot().revision)
-    )
+    ) {
+      filterRevoked = true
       decision = { ...decision, xDimMatches: undefined }
+    }
   }
   const mode = options.store.processingState
     .overrides()
@@ -1721,6 +1807,40 @@ async function publishDecision(
   const published = options.store.semantics
     ? options.store.semantics.publish(input, decision)
     : options.store.automation.complete(input, decision)
+  const articleOwner = options.store.contentTags?.articleRecord && options.store.ownerId
+  if (articleOwner)
+    recordArticle(options.store.contentTags.articleRecord, articleOwner, () => ({
+      stage: "filter",
+      status: published.published ? "completed" : "skipped",
+      rule: "单篇阅读策略",
+      version: String(input.releaseVersion),
+      batchId: String(input.seq),
+      model: decision.model,
+      refs: [articleRef(input.body, input.contentVersion)],
+      action: published.published ? "已应用单篇处理结果" : "迟到结果未应用",
+      parsed: {
+        disposition: decision.status,
+        policy: decision.policy,
+        reused: decision.reused,
+        generation: input.generation,
+      },
+    }))
+  if (filterOwner && reviewedRules.length)
+    recordArticle(options.store.contentTags.articleRecord, filterOwner, () => ({
+      stage: "filter",
+      status: !published.published || filterRevoked ? "skipped" : "completed",
+      batchId: String(input.seq),
+      rule: reviewedRules.map(({ id }) => id).join("、"),
+      version: String(input.releaseVersion),
+      refs: [articleRef(input.body, input.contentVersion)],
+      parsed: { rules: reviewedRules, matches: decision.xDimMatches ?? [] },
+      action: !published.published
+        ? "发布资格改变，本次未应用"
+        : decision.xDimMatches?.length
+          ? "已记录虚化匹配"
+          : "原文正常展示",
+      reason: filterRevoked ? "复核期间规则或标签版本发生变化" : undefined,
+    }))
   if (published.published) {
     result.completed++
     if (decision.status === "needs_context") result.metrics!.contextPending++

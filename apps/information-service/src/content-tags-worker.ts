@@ -2,6 +2,7 @@ import { z } from "zod"
 
 import type { AIConfigStore } from "./ai-config"
 import { aiReasoningEffort } from "./ai-reasoning"
+import { articleModel, articleRef, recordArticle } from "./article-record-capture"
 import { CodexRunError, runCodexJson } from "./codex"
 import { ContentModelDeferred } from "./content-model-backoff"
 import { readingSelection } from "./content-reading-evidence"
@@ -27,7 +28,7 @@ import {
 } from "./content-roundup-evidence"
 import { contentRoundupGuidance } from "./content-roundup-guidance"
 import type { ContentTag, ContentTagJob, ContentTagStore } from "./content-tags"
-import { CONTENT_TAG_WAVE_BATCHES } from "./content-tags"
+import { CONTENT_TAG_VERSION, CONTENT_TAG_WAVE_BATCHES } from "./content-tags"
 import { sourceText } from "./service"
 
 const outputItem = z
@@ -400,7 +401,31 @@ export async function runContentTagWorker(options: {
       purpose: "preview" as const,
       qianwen,
     }
-    const execute = options.execute ?? runCodexJson
+    // 首轮和校准共享标签材料，但各留自己的调用回执及真实参与集合。
+    const executeBatch = (batch: ContentTagJob[], stage: "tags" | "calibration") =>
+      articleModel(
+        options.tags.articleRecord,
+        batch[0]!.owner,
+        () => ({
+          stage,
+          batchId: batch[0]!.attempt,
+          rule: stage === "tags" ? "content-tags" : "content-tag-reconciliation",
+          version: String(CONTENT_TAG_VERSION),
+          refs: batch.map((job, index) => ({
+            ...articleRef(job.entry, job.roundupMaterial?.version ?? job.fingerprint),
+            parsed: {
+              responseKey: stage === "tags" ? String(index) : eventKeys.get(job),
+              attempt: job.attempt,
+              retryAt: job.retryAt,
+            },
+          })),
+          inputSummary:
+            stage === "tags"
+              ? "按关联原文顺序从 0 编号；共用标签和事件初判"
+              : "本波需要校准的原文与标签候选",
+        }),
+        options.execute ?? runCodexJson,
+      )
     let successfulBatches = 0
     // 单批波次的候选已经完整召回，审阅阶段复用同一份历史语境。
     let singleBatchRoundups: ContentRoundupCandidate[] | undefined
@@ -421,7 +446,10 @@ export async function runContentTagWorker(options: {
             const roundupCandidates = options.tags.roundupCandidates(batch)
             if (batches.length === 1) singleBatchRoundups = roundupCandidates
             const eventRefs = eventReferences(batch, roundupCandidates, eventKeys)
-            const response = await execute({
+            const response = await executeBatch(
+              batch,
+              "tags",
+            )({
               ...execution,
               prompt: contentTagsPrompt(batch, candidates, roundupCandidates, eventKeys),
               schema: z.toJSONSchema(modelOutputSchema),
@@ -594,7 +622,11 @@ export async function runContentTagWorker(options: {
       })
       const submittedAt = Date.now()
       try {
-        const response = await execute({
+        const reviewJobs = [...reviewSet].map(({ job }) => job)
+        const response = await executeBatch(
+          reviewJobs,
+          "calibration",
+        )({
           ...execution,
           prompt: contentTagReconciliationPrompt(
             roundupItems,
@@ -624,6 +656,13 @@ export async function runContentTagWorker(options: {
           generated.some(({ key }) => !byKey.has(key)) ||
           reviewed.some(({ key, id }) => !allowedKeys.has(key) || (id && !knownIds.has(id)))
         ) {
+          recordArticle(options.tags.articleRecord, jobs[0]!.owner, () => ({
+            stage: "calibration",
+            status: "failed",
+            batchId: reviewJobs[0]!.attempt,
+            refs: reviewJobs.map(({ entry, fingerprint }) => articleRef(entry, fingerprint)),
+            reason: "校准结果引用未知、重复或缺少标签，保留首轮判定",
+          }))
           options.tags.recordRun(jobs[0]!.owner, reviewedCount, "reconciliation_failed", response)
         } else {
           // 只有独立历史候选是锚点，当前文章的错贴ID允许纠正为没有历史ID的新事件。
@@ -664,6 +703,16 @@ export async function runContentTagWorker(options: {
             classification.topic = topic
             classification.section = section
           }
+          recordArticle(options.tags.articleRecord, jobs[0]!.owner, () => ({
+            stage: "calibration",
+            status: "completed",
+            batchId: reviewJobs[0]!.attempt,
+            refs: [...reviewSet].map(({ job, labels, roundup }) => ({
+              ...articleRef(job.entry, job.fingerprint),
+              parsed: { labels, topic: roundup?.topic },
+            })),
+            action: "校准结果已纳入本波最终核验",
+          }))
           options.tags.recordRun(
             jobs[0]!.owner,
             reviewedCount,

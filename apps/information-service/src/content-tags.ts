@@ -3,6 +3,9 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite"
 
 import { z } from "zod"
 
+import type { ArticleRecordSink } from "./article-record-capture"
+import { articleRef, recordArticle } from "./article-record-capture"
+import type { ArticleRecordRef, ArticleRecordWrite } from "./article-records-journal"
 import type { ContentAutomationPolicy } from "./content-automation-policy"
 import { ContentOriginalReads } from "./content-original-reads"
 import type { ReadingEvidence } from "./content-reading-evidence"
@@ -213,6 +216,7 @@ export class ContentTagStore {
     private readonly policy?: ContentAutomationPolicy,
     private readonly cachedOriginal?: (sourceKey: string, id: string) => SourceEntry | null,
     confirmedBasis?: ConfirmedRoundupBasis,
+    readonly articleRecord?: ArticleRecordSink,
   ) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS content_tag_completed_labels (
@@ -359,7 +363,8 @@ export class ContentTagStore {
   prefetchUnread(entries: readonly SourceEntry[], now = Date.now(), maxItems = entries.length) {
     const owner = this.ownerId()
     if (!owner || !entries.length || maxItems <= 0) return { checked: 0, queued: 0 }
-    return sqliteWriteTransaction(this.db, () => {
+    const reused: ArticleRecordRef[] = []
+    const result = sqliteWriteTransaction(this.db, () => {
       // 选取与写入使用同一数据库快照，前台并发入队也不能使后台再越过库存上限。
       const inputs: IncomingTagEntry[] = entries
         .slice(0, Math.min(maxItems, this.prefetchCapacity()))
@@ -385,19 +390,43 @@ export class ContentTagStore {
           attachmentsDuration: entry.attachmentsDuration,
           updatedAt: entry.updatedAt,
         }))
-      const queued = this.saveEntries(owner, inputs, now)
+      const queued = this.saveEntries(owner, inputs, now, reused)
       return { checked: inputs.length, queued }
     })
+    this.recordTagReuse(owner, reused)
+    return result
   }
 
   enqueue(entries: readonly IndexedTagEntry[], now = Date.now()) {
     const owner = this.ownerId()
     if (!owner) return []
-    this.saveEntries(owner, entries, now)
+    const reused: ArticleRecordRef[] = []
+    this.saveEntries(owner, entries, now, reused)
+    this.recordTagReuse(owner, reused)
     return this.query(entries)
   }
 
-  private saveEntries(owner: string, entries: readonly IncomingTagEntry[], now: number) {
+  private recordTagReuse(owner: string, refs: ArticleRecordRef[]) {
+    // 复用只归入实际展示标签的来源版本，不给镜像条目复制一次模型调用。
+    if (this.db.isTransaction) return
+    for (let offset = 0; offset < refs.length; offset += 40) {
+      recordArticle(this.articleRecord, owner, () => ({
+        stage: "tags",
+        status: "completed",
+        rule: "content-tags",
+        version: String(CONTENT_TAG_VERSION),
+        action: "复用同一原文版本的已存标签",
+        refs: refs.slice(offset, offset + 40),
+      }))
+    }
+  }
+
+  private saveEntries(
+    owner: string,
+    entries: readonly IncomingTagEntry[],
+    now: number,
+    reused: ArticleRecordRef[],
+  ) {
     if (!entries.length) return 0
     return sqliteWriteTransaction(this.db, () => {
       let queued = 0
@@ -567,7 +596,10 @@ export class ContentTagStore {
           Date.parse(entry.publishedAt) < now - CONTENT_TAG_READ_WINDOW_MS
         )
           this.originalReads.requireCheck(owner, entry.sourceKey, entry.id)
-        this.setMembers(owner, entry, JSON.parse(labels) as ContentTag[])
+        const storedLabels = JSON.parse(labels) as ContentTag[]
+        this.setMembers(owner, entry, storedLabels)
+        if (this.articleRecord && status === "ready")
+          reused.push({ ...articleRef(entry, fingerprint), parsed: { labels: storedLabels } })
       }
       return queued
     })
@@ -908,9 +940,21 @@ export class ContentTagStore {
     // 兼容现行恢复任务的布尔参数和旧候选直接提供的事件分组凭据。
     groupOrRetry?: BoundEvent | boolean,
     retryBeforeStart = false,
+    afterCommit?: Array<() => void>,
   ) {
     const eventGroup = typeof groupOrRetry === "object" ? groupOrRetry : undefined
     const retryableBeforeStart = typeof groupOrRetry === "boolean" ? groupOrRetry : retryBeforeStart
+    const record = (make: () => ArticleRecordWrite) => {
+      if (!this.articleRecord || (this.db.isTransaction && !afterCommit)) return
+      const emit = () => recordArticle(this.articleRecord, job.owner, make)
+      if (afterCommit) afterCommit.push(emit)
+      else emit()
+    }
+    const info = () => ({
+      refs: [articleRef(job.entry, job.fingerprint)],
+      batchId: job.attempt,
+      version: String(CONTENT_TAG_VERSION),
+    })
     if (job.owner !== this.ownerId()) return
     const current = this.row(job.owner, job.entry.sourceKey, job.entry.id)
     if (
@@ -919,8 +963,16 @@ export class ContentTagStore {
       current.identity_key !== job.identity ||
       current.attempt !== job.attempt ||
       current.status !== "running"
-    )
+    ) {
+      record(() => ({
+        ...info(),
+        stage: "tags",
+        status: "skipped",
+        reason: "原文版本、处理尝试或任务状态已改变",
+      }))
       return
+    }
+    let eventRecord: (() => ArticleRecordWrite) | undefined
     this.db.exec("SAVEPOINT content_tag_finish")
     try {
       const entry = JSON.parse(String(current.payload)) as ContentTagEntry
@@ -1003,9 +1055,42 @@ export class ContentTagStore {
           topic && linked ? eventGroup?.basis : undefined,
           topic ? reading : undefined,
         )
+        eventRecord = () => ({
+          ...info(),
+          stage: "event",
+          status: state === "pending" ? "pending" : state === "none" ? "skipped" : "completed",
+          parsed: { state, topic, section: roundup.section, readingKind: reading?.kind },
+          action: state === "event" ? "已记录事件身份，等待汇总规则确认成员" : "保留原文",
+          reason:
+            state === "none"
+              ? "原文无具体事件"
+              : state === "pending"
+                ? !material
+                  ? "缺少当前版本的原文材料"
+                  : roundup.needsEvidence
+                    ? "模型要求补充证据"
+                    : !proof
+                      ? "事件证据无法在原文定位"
+                      : reading?.kind === "unassessed"
+                        ? "阅读贡献未能核实"
+                        : "同事件引用或成员资格未通过核验"
+                : undefined,
+        })
       }
+      const mirrors: ArticleRecordRef[] = []
       if (eligible) {
-        this.writeRelatedLabels(job.owner, job.identity, job.fingerprint, labels)
+        this.writeRelatedLabels(
+          job.owner,
+          job.identity,
+          job.fingerprint,
+          labels,
+          this.articleRecord
+            ? (sibling) => {
+                if (sibling.id !== job.entry.id || sibling.sourceKey !== job.entry.sourceKey)
+                  mirrors.push(articleRef(sibling, job.fingerprint))
+              }
+            : undefined,
+        )
         if (
           !labels.length &&
           retryableBeforeStart &&
@@ -1041,6 +1126,34 @@ export class ContentTagStore {
           )
       }
       this.db.exec("RELEASE content_tag_finish")
+      record(() => ({
+        ...info(),
+        stage: "tags",
+        status: eligible ? (labels.length ? "completed" : "failed") : "skipped",
+        action: eligible
+          ? labels.length
+            ? "已应用标签"
+            : "未应用标签"
+          : "规则范围变化，本次未展示",
+        parsed: { labels, recovery: job.retryAt !== undefined },
+        reason: !labels.length
+          ? retryableBeforeStart
+            ? "启动模型前资源不足，按现有策略安排补领"
+            : "没有可应用的有效标签"
+          : undefined,
+      }))
+      for (let offset = 0; offset < mirrors.length; offset += 40) {
+        const refs = mirrors.slice(offset, offset + 40)
+        record(() => ({
+          ...info(),
+          stage: "tags",
+          status: labels.length ? "completed" : "failed",
+          refs,
+          action: labels.length ? "复用同一原文版本的标签" : "沿用同一原文版本的处理失败状态",
+          parsed: { labels, origin: { id: job.entry.id, sourceKey: job.entry.sourceKey } },
+        }))
+      }
+      if (eventRecord) record(eventRecord)
     } catch (error) {
       this.db.exec("ROLLBACK TO content_tag_finish; RELEASE content_tag_finish")
       throw error
@@ -1071,10 +1184,14 @@ export class ContentTagStore {
     }[],
   ) {
     if (!results.length) return
+    // 任何一篇导致整波回滚时，均不能留下“已应用”的日志。
+    const outerTransaction = this.db.isTransaction
+    const afterCommit: Array<() => void> = []
     sqliteWriteTransaction(this.db, () => {
       for (const { job, labels, roundup, eventGroup, retryableBeforeStart } of results)
-        this.finish(job, labels, roundup, eventGroup, retryableBeforeStart)
+        this.finish(job, labels, roundup, eventGroup, retryableBeforeStart, afterCommit)
     })
+    if (!outerTransaction) for (const emit of afterCommit) emit()
   }
 
   // 人工命名校正只修改指定正文版本的标签，不改共享旧标签的其他文章，也不重新调用模型。
@@ -1150,6 +1267,7 @@ export class ContentTagStore {
     identity: string,
     fingerprint: string,
     labels: readonly ContentTag[],
+    applied?: (entry: ContentTagEntry) => void,
   ) {
     const status = labels.length ? "ready" : "failed"
     // 版本暂时从所有来源消失后再出现，也可按原身份指纹复用人工校正后的最新结果。
@@ -1185,6 +1303,7 @@ export class ContentTagStore {
           fingerprint,
         )
       this.setMembers(owner, entry, labels)
+      applied?.(entry)
     }
   }
 

@@ -7,6 +7,7 @@ import { join } from "pathe"
 import { z } from "zod"
 
 import type { AIConfigStore, AIProvider } from "./ai-config"
+import { processingArticleModel } from "./article-record-capture"
 import type { ProcessingInput } from "./automation-store"
 import type { CodexJsonOptions, CodexUsage } from "./codex"
 import { CodexRunError, runCodexJson } from "./codex"
@@ -157,7 +158,13 @@ export class SharedAnalysisSession {
     const { store } = this.options
     const materialIds = new Set(materials.map((item) => item.input.itemId))
     const executeEntry = () =>
-      execute({
+      processingArticleModel(
+        store,
+        () => materials.map(({ input }) => input),
+        "单篇共享分析",
+        execute,
+        this.options.triggerId,
+      )({
         ...request,
         telemetry: {
           ...request.telemetry,
@@ -178,6 +185,7 @@ export class SharedAnalysisSession {
       pendingInputs: materials.map(({ input }) => input),
     }).filter((plan) => dedupeDecisionsMode(decisions, plan.action.decisionModel) !== "apply")
     const references = new Map<string, SemanticDuplicateCandidate["entries"][number]>()
+    const referenceInputs: ProcessingInput[] = []
     const pairs: SemanticDuplicateCandidate[] = []
     // 候选正文只在共享目录出现一次；额外参考材料也有单独的字符与候选数预算。
     let referenceChars = 0
@@ -199,7 +207,17 @@ export class SharedAnalysisSession {
         const addedChars = additions.reduce((sum, item) => sum + (item.content?.length ?? 0), 0)
         if (referenceChars + addedChars > MAX_SHARED_REFERENCE_CHARS) continue
         referenceChars += addedChars
-        for (const item of additions) references.set(item.itemId, item)
+        for (const item of additions) {
+          references.set(item.itemId, item)
+          if (store.contentTags?.articleRecord) {
+            // 候选升级到全文时会复制 entry；从产生该候选的唯一参与者找回同版原文。
+            const participant = plan.participants.find(
+              ({ input }) =>
+                input.itemId === item.itemId && input.contentVersion === item.contentVersion,
+            )
+            if (participant) referenceInputs.push(participant.input)
+          }
+        }
         pairs.push(candidate)
       }
     }
@@ -297,7 +315,19 @@ sentences 必须拼成 body，facts.sentenceIndexes 从0开始，inference 必�
         this.dedupeCosts.usage.cachedInputTokens += usage.cachedInputTokens
       } else this.dedupeCosts.unknownUsageRequests++
     }
-    const response = await execute<SharedEnvelope<T>>({
+    // 只有本次提示真正带上的历史参考才属于这次调用。按原文版本和来源定位，避免把同 ID 的镜像错挂到该批。
+    const executeShared = processingArticleModel(
+      store,
+      () => [...materials.map(({ input }) => input), ...referenceInputs],
+      [
+        "单篇分析",
+        ...(pairs.length ? ["语义比较"] : []),
+        ...(storyPlans.length ? ["综述"] : []),
+      ].join("、"),
+      execute,
+      this.options.triggerId,
+    )
+    const response = await executeShared<SharedEnvelope<T>>({
       ...request,
       prompt,
       schema: envelopeSchema,

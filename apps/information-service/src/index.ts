@@ -543,7 +543,7 @@ try {
   process.exitCode = 1
 } finally {
   try {
-    store.close()
+    await store.close()
   } finally {
     releaseProjectionLock?.()
   }

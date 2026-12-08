@@ -3,6 +3,9 @@ import type { DatabaseSync } from "node:sqlite"
 
 import type { AutomationRule } from "@follow/information-core"
 
+import type { ArticleRecordSink } from "./article-record-capture"
+import { recordArticle } from "./article-record-capture"
+import type { ArticleRecordWrite } from "./article-records-journal"
 import type { RuleContentAutomationPolicy } from "./content-automation-policy"
 import type { ContentDedupeStore } from "./content-dedupe"
 import { contentIdentity } from "./content-identity"
@@ -233,6 +236,7 @@ export class ContentRoundupStore {
     private readonly ownerId: () => string | null,
     private readonly policy: RuleContentAutomationPolicy,
     private readonly dedupe: ContentDedupeStore,
+    readonly articleRecord?: ArticleRecordSink,
   ) {
     db.exec("SAVEPOINT install_content_roundup")
     try {
@@ -717,6 +721,35 @@ export class ContentRoundupStore {
     if (cache.enabled && !cache.pending.size) return coverage
     // 独立轮询先占写锁再复核版本，避免另一个进程在核对与确认之间插入新修订。
     const nested = this.db.isTransaction
+    // 只有成功提交的成员增删改才进入回执；普通读取与无变化轮询不生成日志。
+    const changes = new Map<string, ArticleRecordWrite[]>()
+    const track = (
+      label: string,
+      rule: string,
+      sourceKey: string,
+      id: string,
+      fingerprint: string,
+      action: string,
+    ) => {
+      if (!this.articleRecord || nested) return
+      const key = JSON.stringify([label, rule, action])
+      const chunks = changes.get(key) ?? []
+      let record = chunks.at(-1)
+      if (!record || record.refs.length >= 40) {
+        record = {
+          stage: "roundup",
+          status: "completed",
+          rule,
+          version: cache.policyVersion,
+          refs: [],
+          action,
+          parsed: { eventId: label, cardId: contentRoundupId(cache.owner, label, rule) },
+        }
+        chunks.push(record)
+        changes.set(key, chunks)
+      }
+      record.refs.push({ sourceKey, id, materialFingerprint: fingerprint })
+    }
     const commit = nested ? "RELEASE confirm_roundup" : "COMMIT"
     const rollback = nested ? "ROLLBACK TO confirm_roundup; RELEASE confirm_roundup" : "ROLLBACK"
     this.db.exec(nested ? "SAVEPOINT confirm_roundup" : "BEGIN IMMEDIATE")
@@ -778,9 +811,17 @@ export class ContentRoundupStore {
             const proof = wanted.get(label)?.get(key)
             if (!proof) {
               remove.run(cache.owner, label, row.rule_key!, row.source_key!, row.item_id!)
+              track(
+                label,
+                String(row.rule_key),
+                String(row.source_key),
+                String(row.item_id),
+                String(row.fingerprint),
+                "已解除汇总成员关系",
+              )
               continue
             }
-            if (proof.fingerprint !== row.fingerprint || proof.initialRead !== row.initial_read)
+            if (proof.fingerprint !== row.fingerprint || proof.initialRead !== row.initial_read) {
               update.run(
                 proof.fingerprint,
                 proof.initialRead,
@@ -790,10 +831,19 @@ export class ContentRoundupStore {
                 proof.sourceKey,
                 proof.id,
               )
+              track(
+                label,
+                proof.ruleKey,
+                proof.sourceKey,
+                proof.id,
+                proof.fingerprint,
+                "已更新成员凭据",
+              )
+            }
             wanted.get(label)!.delete(key)
           }
           for (const [label, additions] of wanted)
-            for (const proof of additions.values())
+            for (const proof of additions.values()) {
               insert.run(
                 cache.owner,
                 label,
@@ -803,6 +853,15 @@ export class ContentRoundupStore {
                 proof.fingerprint,
                 proof.initialRead,
               )
+              track(
+                label,
+                proof.ruleKey,
+                proof.sourceKey,
+                proof.id,
+                proof.fingerprint,
+                proof.linked ? "独立原文已关联汇总卡" : "原文已确认入组",
+              )
+            }
         }
       }
       // 在新的成员到达之前，将可逐字匹配的旧读态收据升级为事实集合。普通 GET 不产生写入。
@@ -832,6 +891,8 @@ export class ContentRoundupStore {
       }
       this.db.exec(commit)
       cache.pending.clear()
+      for (const chunks of changes.values())
+        for (const change of chunks) recordArticle(this.articleRecord, cache.owner, () => change)
       return coverage
     } catch (error) {
       this.db.exec(rollback)

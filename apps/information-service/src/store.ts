@@ -7,6 +7,8 @@ import { dirname } from "pathe"
 
 import type { AIProvider } from "./ai-config"
 import type { ReasoningEffort } from "./ai-reasoning"
+import { ArticleRecords } from "./article-records"
+import { ArticleRecordsJournal } from "./article-records-journal"
 import type { ProcessingInput } from "./automation-store"
 import { AutomationStore } from "./automation-store"
 import { RuleContentAutomationPolicy } from "./content-automation-policy"
@@ -120,6 +122,8 @@ function enableWriteAheadLogging(db: DatabaseSync) {
 export class Store {
   private eventSweepOwner: string | undefined
   private readonly db: DatabaseSync
+  readonly articleRecords: ArticleRecords
+  readonly articleJournal: ArticleRecordsJournal
   readonly automation: AutomationStore
   readonly subscriptionTags: SubscriptionTagStore
   readonly processingState: ProcessingStateStore
@@ -147,6 +151,12 @@ export class Store {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     // 网页和执行器可能同时升级大库索引，启动阶段等待另一个连接完成迁移。
     this.db = new DatabaseSync(path, { timeout: startupTimeoutMs })
+    // 日志延迟打开独立库。网页查阅与 worker 写入共用日志路径，业务事务仍只使用主库。
+    this.articleJournal = new ArticleRecordsJournal(
+      path === ":memory:" ? path : `${path}.article-records.sqlite`,
+    )
+    this.articleRecords = new ArticleRecords(this.db, path, this.articleJournal)
+    const articleRecord = this.articleJournal.record.bind(this.articleJournal)
     try {
       if (path !== ":memory:") {
         chmodSync(path, 0o600)
@@ -181,6 +191,7 @@ export class Store {
         (key, id) => this.entry(key, id),
         (owner, id, basis, entry, now) =>
           this.contentRoundups.hasRecentConfirmedPeer(owner, id, basis, entry, now),
+        articleRecord,
       )
       // 去重拥有自己的关系与人工恢复记录，只定点查询来源名称。
       this.contentDedupe = new ContentDedupeStore(
@@ -193,12 +204,14 @@ export class Store {
           return row?.title ? String(row.title) : key
         },
         this.contentAutomation,
+        articleRecord,
       )
       // 新综述只监听新标签与独立去重的变化，保留旧Story历史和暂停状态。
       this.contentStories = new ContentStoryStore(
         this.db,
         () => this.ownerId,
         this.contentAutomation,
+        articleRecord,
       )
       // 成功综述独立发布为私人文章，读态和原文恢复不回写官方条目。
       this.contentStoryPublications = new ContentStoryPublicationStore(
@@ -212,6 +225,7 @@ export class Store {
         () => this.ownerId,
         this.contentAutomation,
         this.contentDedupe,
+        articleRecord,
       )
       // 同一账号的队列、原文版本与派生 Story 共用事务数据库。
       this.processingState = new ProcessingStateStore(this.db, this.automation)
@@ -635,5 +649,6 @@ export class Store {
 
   close() {
     this.db.close()
+    return this.articleJournal.close()
   }
 }

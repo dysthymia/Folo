@@ -64,6 +64,7 @@ export async function classifyWithDecisions(input: {
   budgetAllowed: boolean
   signal: AbortSignal
   execute?: typeof requestDecisions
+  captureExecute?: (rules: string[], run: typeof requestDecisions) => typeof requestDecisions
   record: (audit: DecisionsAudit) => void
   ruleIds?: string[]
   fingerprint?: string
@@ -170,7 +171,9 @@ export async function classifyWithDecisions(input: {
   else {
     try {
       audit.attempted = true
-      const response = await (input.execute ?? requestDecisions)({
+      const baseExecute = input.execute ?? requestDecisions
+      const execute = input.captureExecute?.(input.ruleIds ?? [], baseExecute) ?? baseExecute
+      const response = await execute({
         apiKey: input.config.apiKey,
         state: {
           title: body.title,

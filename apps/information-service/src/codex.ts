@@ -93,6 +93,14 @@ export interface CodexUsage {
 }
 
 export interface CodexJsonOptions<T> {
+  // 仅供条目回执使用最终回答，不读取推理、网络报文、凭据或提示词。
+  surfaceReceipt?: (value: {
+    requestId: string
+    startedAt: number
+    durationMs: number
+    usage: CodexUsage | null
+    rawResponse?: string
+  }) => void
   prompt: string
   schema: object
   validate: (value: unknown) => value is T
@@ -261,6 +269,7 @@ const execute = ({
   toolCalls: number
   completionCleanup: boolean
   outputText: string | undefined
+  outputIsFinal: boolean
 }> =>
   new Promise((resolveRun, rejectRun) => {
     if (signal?.aborted) {
@@ -284,6 +293,7 @@ const execute = ({
     let reconnecting = false
     let usage: CodexUsage | null = null
     let outputText: string | undefined
+    let outputIsFinal = false
     let toolCalls = 0
     let closed = false
     let exitCode: number | null = null
@@ -304,7 +314,7 @@ const execute = ({
       else if (exitCode !== 0 && !completionCleanup)
         rejectRun(new CodexRunError("PROCESS_FAILED", usage))
       else if (!turnCompleted) rejectRun(new CodexRunError("INCOMPLETE_TURN", usage))
-      else resolveRun({ usage, toolCalls, completionCleanup, outputText })
+      else resolveRun({ usage, toolCalls, completionCleanup, outputText, outputIsFinal })
     }
 
     const kill = (killSignal: NodeJS.Signals) => {
@@ -399,8 +409,11 @@ const execute = ({
           event.type === "item.completed" &&
           event.item.type === "agent_message" &&
           typeof event.item.text === "string"
-        )
+        ) {
           outputText = event.item.text
+          // 老 CLI 只返回消息，新 CLI 显式声明阶段时排除 commentary 等中间文字。
+          outputIsFinal = event.item.phase === undefined || event.item.phase === "final_answer"
+        }
         // 只接受推理与文本消息，未知条目同样按工具活动中止，防止新增工具漏检。
         if (!["agent_message", "reasoning"].includes(event.item.type)) {
           toolCalls += 1
@@ -482,6 +495,7 @@ const runCodexJsonUnlocked = async <T>(
     imagePaths = [],
     purpose = "unknown",
     telemetry,
+    surfaceReceipt,
   }: CodexJsonOptions<T>,
   queuedAt: number,
   requestId: string,
@@ -525,6 +539,7 @@ const runCodexJsonUnlocked = async <T>(
   const taskDir = await mkdtemp(join(resolve(runtimeDir), "codex-"))
   const schemaPath = join(taskDir, "schema.json")
   const outputPath = join(taskDir, "result.json")
+  let finalAnswer: string | undefined
   let attempted = false
   let recordedUsage: CodexUsage | null = null
   let resultCode: string = "succeeded"
@@ -634,7 +649,8 @@ const runCodexJsonUnlocked = async <T>(
     try {
       const outputStat = await stat(outputPath)
       if (outputStat.size > MAX_OUTPUT_BYTES) throw new CodexRunError("OUTPUT_LIMIT")
-      output = JSON.parse(await readFile(outputPath, "utf8"))
+      finalAnswer = await readFile(outputPath, "utf8")
+      output = JSON.parse(finalAnswer)
       resultSource = "file"
     } catch (error) {
       if (error instanceof CodexRunError) throw error
@@ -643,6 +659,7 @@ const runCodexJsonUnlocked = async <T>(
       if (execution.outputText === undefined)
         throw new CodexRunError(missing ? "MISSING_OUTPUT" : "INVALID_OUTPUT")
       try {
+        if (execution.outputIsFinal) finalAnswer = execution.outputText
         output = JSON.parse(execution.outputText)
         resultSource = "jsonl"
       } catch {
@@ -676,6 +693,25 @@ const runCodexJsonUnlocked = async <T>(
     }
     throw error
   } finally {
+    if (surfaceReceipt && attempted) {
+      try {
+        // 进程报告失败但已交付最终文件时，也保留确实存在的回答；从不回收 stderr 或整个事件流。
+        if (finalAnswer === undefined && resultCode !== "succeeded") {
+          const file = await lstat(outputPath).catch(() => null)
+          if (file?.isFile() && file.size <= MAX_OUTPUT_BYTES)
+            finalAnswer = await readFile(outputPath, "utf8").catch(() => undefined)
+        }
+        surfaceReceipt({
+          requestId,
+          startedAt,
+          durationMs: Date.now() - startedAt,
+          usage: recordedUsage,
+          rawResponse: finalAnswer,
+        })
+      } catch {
+        /* 旁路接收方不能影响业务调用。 */
+      }
+    }
     // 失败的格式校验也可能已经计费；只记录模型与计数，不保存输入、输出或凭据。
     try {
       if (attempted)

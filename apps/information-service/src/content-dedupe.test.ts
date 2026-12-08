@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite"
 import type { ConditionSet } from "@follow/information-core"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
+import type { ArticleRecordWrite } from "./article-records-journal"
 import type { CodexJsonOptions } from "./codex"
 import type { ContentDedupePair } from "./content-dedupe"
 import { ContentDedupeStore, contentDedupeTitleKeySql } from "./content-dedupe"
@@ -134,6 +135,10 @@ it.each(["corrected", "repeated-conflict", "different"] as const)(
     connections.push(store)
     store.bindOwner("owner")
     enableContentDedupe(store)
+    const records: ArticleRecordWrite[] = []
+    Object.assign(store.contentDedupe, {
+      articleRecord: (_owner: string, record: ArticleRecordWrite) => records.push(record),
+    })
     const title = "Ink 稳定币市值一周增加 68.52%，锁仓金额一周增加 56.75%"
     const short = entry("a-short", { title, publishedAt: "2026-11-12T06:37:43Z" })
     const long = entry("z-long", { title, publishedAt: "2026-11-12T06:37:13Z" })
@@ -186,6 +191,13 @@ it.each(["corrected", "repeated-conflict", "different"] as const)(
               },
             ],
           }
+          request.surfaceReceipt?.({
+            requestId: `fake-${prompts.length}`,
+            startedAt: now,
+            durationMs: 1,
+            usage: null,
+            rawResponse: JSON.stringify(result),
+          })
           if (!request.validate(result)) throw new Error("测试结果不符合条目 ID 协议")
           return { result, model: request.model, durationMs: 1, usage: null, toolCalls: 0 }
         },
@@ -207,6 +219,22 @@ it.each(["corrected", "repeated-conflict", "different"] as const)(
     expect(roles).toEqual([])
     const expectedCalls = outcome === "different" ? 1 : 2
     expect(prompts).toHaveLength(expectedCalls)
+    const rawCalls = records.filter((record) => record.callId)
+    expect(rawCalls).toHaveLength(expectedCalls)
+    expect(rawCalls.map((record) => record.rule)).toEqual(
+      expectedCalls === 2 ? ["semantic-dedupe", "semantic-dedupe-review"] : ["semantic-dedupe"],
+    )
+    expect(
+      rawCalls.every(
+        (record) => record.refs.length === 2 && record.rawResponse?.includes("pairKey"),
+      ),
+    ).toBe(true)
+    expect(records.at(-1)).toMatchObject({
+      stage: "semantic_dedupe",
+      parsed: { duplicate: false },
+      action: "保留双方原文",
+    })
+    expect(records.some((record) => record.stage === "event")).toBe(false)
     expect(prompts[1]?.includes("前次结果的文章身份或引文归属冲突") ?? false).toBe(
       expectedCalls === 2,
     )
@@ -549,6 +577,10 @@ it("完整正文相同不调用模型，缺正文或提取失败不隐藏且不�
   connections.push(store)
   store.bindOwner("owner")
   enableContentDedupe(store)
+  const records: ArticleRecordWrite[] = []
+  Object.assign(store.contentDedupe, {
+    articleRecord: (_owner: string, record: ArticleRecordWrite) => records.push(record),
+  })
   for (const id of ["a", "b"]) {
     store.contentTags.enqueue([entry(id, { title: "OpenRouter 发布循环防护功能" })], now)
     store.contentTags.finish(store.contentTags.claim(now)[0]!, [
@@ -573,6 +605,9 @@ it("完整正文相同不调用模型，缺正文或提取失败不隐藏且不�
   }
   await runContentDedupeWorker(options)
   expect(evaluate).not.toHaveBeenCalled()
+  expect(records).toMatchObject([
+    { stage: "exact_dedupe", status: "completed", parsed: { duplicate: true } },
+  ])
   expect(store.contentDedupe.roles().some((role) => role.kind === "merged")).toBe(true)
   await runContentDedupeWorker(options)
   expect(reader.detail).toHaveBeenCalledTimes(2)
@@ -585,6 +620,9 @@ it("完整正文相同不调用模型，缺正文或提取失败不隐藏且不�
   await runContentDedupeWorker(options)
   expect(evaluate).not.toHaveBeenCalled()
   expect(store.contentDedupe.roles().some((role) => role.itemId === "missing")).toBe(false)
+  expect(
+    records.some((record) => record.status === "skipped" && record.reason?.includes("不足")),
+  ).toBe(true)
   const calls = reader.detail.mock.calls.length
   await runContentDedupeWorker(options)
   expect(reader.detail).toHaveBeenCalledTimes(calls)

@@ -10,6 +10,7 @@ import { z, ZodError } from "zod"
 
 import type { AIConfigStore } from "./ai-config"
 import { AIConfigError } from "./ai-config"
+import { articleRecordUrlKey } from "./article-records-journal"
 import { automationApi } from "./automation-api"
 import { AutomationError } from "./automation-store"
 import type { FoloChat } from "./chat"
@@ -242,6 +243,23 @@ export function createInformationServer(
             )
             return json(response, 200, { entries: store.contentStories.query(refs) })
           }
+          if (path === "/processing/article-records" && method === "GET") {
+            // 只接受单项检索，拒绝整库枚举、认证链接和跨来源混读。
+            const query = z
+              .object({
+                id: z.string().trim().min(1).max(300).optional(),
+                sourceKey: z.string().trim().min(1).max(300).optional(),
+                url: z
+                  .string()
+                  .max(4096)
+                  .refine((url) => !!articleRecordUrlKey(url))
+                  .optional(),
+              })
+              .strict()
+              .refine((v) => Boolean(v.id) !== Boolean(v.url))
+              .parse(Object.fromEntries(url.searchParams))
+            return json(response, 200, await store.articleRecords.search(store.ownerId, query))
+          }
           if (path === "/processing/content-tags" && method === "GET") {
             // 只读票据只能查状态，排队调用模型的POST仍要求正常登录认证。
             const refs = contentTagRefsSchema.parse(
@@ -352,6 +370,8 @@ export function createInformationServer(
             return json(response, error.code === "revision_conflict" ? 409 : 400, {
               error: error.code,
             })
+          if (error instanceof Error && error.message === "article_record_lookup_busy")
+            return json(response, 429, { error: "article_record_lookup_busy" })
           if (error instanceof SubscriptionTagError)
             return json(
               response,

@@ -8,6 +8,7 @@ import { join } from "pathe"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { AIConfigStore } from "./ai-config"
+import type { ArticleRecordWrite } from "./article-records-journal"
 import { legacyRevision, readingView } from "./content-roundup-attention"
 import type { ContentRoundupClassification } from "./content-roundup-classification"
 import type { ContentRoundup } from "./content-roundups"
@@ -122,8 +123,9 @@ function setup(rules = [rule("roundup")], path = ":memory:") {
   return { store, add, publish }
 }
 
-afterEach(() => {
-  for (const store of stores.splice(0)) store.close()
+afterEach(async () => {
+  // 删除临时库前等所有连接和已接收的旁路记录排空。
+  await Promise.all(stores.splice(0).map((store) => store.close()))
   for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true })
   vi.useRealTimers()
 })
@@ -167,11 +169,21 @@ describe("轻量主题汇总", () => {
         },
       )
     }
+    const records: ArticleRecordWrite[] = []
+    Object.assign(store.contentRoundups, {
+      articleRecord: (_owner: string, record: ArticleRecordWrite) => records.push(record),
+    })
     append("notice", "report", "港口从今天起调整渡轮班次")
     append("press", "report", "运营方已经公布新的轮渡时刻表")
     store.contentRoundups.confirmMembers()
     const initial = store.contentRoundups.publishedItems()[0]!
     expect(initial.read).toBe(false)
+    expect(records).toMatchObject([
+      { stage: "roundup", parsed: { cardId: initial.id }, action: "原文已确认入组" },
+    ])
+    expect(records[0]!.refs.map(({ id }) => id).sort()).toEqual(["notice", "press"])
+    store.contentRoundups.confirmMembers()
+    expect(records).toHaveLength(1)
     store.contentRoundups.readerState(initial.id, {
       read: true,
       collected: true,
@@ -191,6 +203,12 @@ describe("轻量主题汇总", () => {
     vi.setSystemTime(start + 120000)
     append("104", "analysis", "替代航线运能少了35%，早高峰会受影响")
     store.contentRoundups.confirmMembers()
+    expect(
+      records.some(
+        (record) =>
+          record.action === "独立原文已关联汇总卡" && record.refs.some((ref) => ref.id === "104"),
+      ),
+    ).toBe(true)
     const original = store.entry("feed/b", "104")!
     expect(store.contentTags.sharedReading(original)?.reading.kind).toBe("analysis")
     expect(

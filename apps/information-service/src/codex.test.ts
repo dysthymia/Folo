@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises"
 
 import { join } from "pathe"
 
+import type { CodexJsonOptions } from "./codex.js"
 import { classifyCodexSpawnError, CodexRunError, runCodexJson } from "./codex.js"
 
 test("仅未启动的资源错误可安全补领，权限错误和已启动的进程不能重发", () => {
@@ -70,6 +71,46 @@ ${body}
 
 const hasCode = (code: string) => (error: unknown) =>
   error instanceof CodexRunError && error.code === code
+
+test("格式失败也只封存最终表面文本，调用号可对账且用量账本无正文", async () => {
+  const f = await fixture(`
+    emit({type:"item.completed",item:{type:"reasoning",text:"PRIVATE_TEST_REASONING"}});
+    fs.writeFileSync(output,"{malformed final answer");
+    emit({type:"turn.completed",usage:{input_tokens:9,output_tokens:3,cached_input_tokens:1}});
+  `)
+  let receipt: Parameters<NonNullable<CodexJsonOptions<unknown>["surfaceReceipt"]>>[0] | undefined
+  await assert.rejects(
+    f.run({
+      surfaceReceipt: (value) => {
+        receipt = value
+      },
+    }),
+    hasCode("INVALID_OUTPUT"),
+  )
+  assert.ok(receipt)
+  assert.equal(receipt.rawResponse, "{malformed final answer")
+  assert.doesNotMatch(JSON.stringify(receipt), /PRIVATE_TEST_REASONING|仅总结这段中文文章/)
+  const ledger = await readFile(join(f.runtimeDir, "codex-usage.jsonl"), "utf8")
+  assert.doesNotMatch(ledger, /malformed final answer|PRIVATE_TEST_REASONING/)
+  assert.equal(JSON.parse(ledger).requestId, receipt.requestId)
+  assert.equal(receipt.usage?.outputTokens, 3)
+})
+
+test("不收集 JSONL 标记为 commentary 的中间消息或未完成回合的事件流", async () => {
+  const f = await fixture(
+    `emit({type:"item.completed",item:{type:"agent_message",phase:"commentary",text:"PRIVATE_TEST_PROGRESS"}}); emit({type:"turn.completed"});`,
+  )
+  let saved: string | undefined
+  await assert.rejects(
+    f.run({
+      surfaceReceipt: (record) => {
+        saved = record.rawResponse
+      },
+    }),
+    hasCode("INVALID_OUTPUT"),
+  )
+  assert.equal(saved, undefined)
+})
 
 test("默认十分钟期限进入实际调用账本，显式短期限仍可覆盖", async () => {
   // 假 CLI 立即完成，通过账本验证实际执行参数，无需等待十分钟或调用真实模型。

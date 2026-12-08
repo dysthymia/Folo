@@ -597,6 +597,7 @@ export async function reviewXDimMedia({
   runtimeDir,
   signal: callerSignal,
   purpose = "entry",
+  reviewExecute,
 }: {
   entry: SourceEntry
   text: string
@@ -604,6 +605,7 @@ export async function reviewXDimMedia({
   runtimeDir: string
   signal: AbortSignal
   purpose?: "entry" | "preview"
+  reviewExecute?: (step: string) => typeof runCodexJson
 }): Promise<XDimMediaReview | null> {
   const signal = AbortSignal.any([callerSignal, AbortSignal.timeout(150_000)])
   try {
@@ -617,7 +619,7 @@ export async function reviewXDimMedia({
     // 单独序列化媒体下载、转码和两步复核，避免与模型调用自身的队列自锁。
     return await runSerialized(join(runtimeDir, "x-dim-media"), signal, async () => {
       const modelOptions = { model: config.model, runtimeDir, signal, purpose }
-      const first = await runCodexJson({
+      const first = await (reviewExecute?.("X 图文初筛") ?? runCodexJson)({
         ...modelOptions,
         reasoningEffort: "low",
         timeoutMs: 30_000,
@@ -637,7 +639,7 @@ export async function reviewXDimMedia({
         const evidence: MediaEvidence[] = []
         for (const asset of discovered.assets)
           evidence.push(await prepareAsset(asset, dir, evidence.length + 1, signal))
-        const second = await runCodexJson({
+        const second = await (reviewExecute?.("X 媒体复核") ?? runCodexJson)({
           ...modelOptions,
           reasoningEffort: "low",
           timeoutMs: 55_000,

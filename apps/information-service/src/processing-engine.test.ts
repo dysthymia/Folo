@@ -741,7 +741,7 @@ describe("单篇处理 engine", () => {
         pending: 2,
         metrics: { modelCalls: 2, publishedBatches: 1 },
       })
-      store.close()
+      await store.close()
       store = new Store(path)
       store.processingState.recover()
       expect(store.processingState.published()).toHaveLength(8)
@@ -769,7 +769,7 @@ describe("单篇处理 engine", () => {
       ).toBe(true)
       expect(progress[0]?.metrics?.modelCalls).toBe(1)
     } finally {
-      store.close()
+      await store.close()
       await rm(directory, { recursive: true, force: true })
     }
   })

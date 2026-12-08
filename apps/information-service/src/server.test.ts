@@ -608,6 +608,46 @@ describe("information HTTP server", () => {
     expect(await aiConfig.execution()).toEqual({ apiKey: "private-test-key" })
   })
 
+  it("文章 AI 记录仅允许已授权的单篇读取，拒绝枚举、含凭据链接和记录写入", async () => {
+    const path = "/information/v1/processing/article-records"
+    const headers = { ...(await localHeaders()), "X-Folo-Read": "1" }
+    const result = await request(`${path}?id=entry-1&sourceKey=feed%2F1`, {
+      method: "POST",
+      headers,
+    })
+    expect(result.status).toBe(200)
+    expect(JSON.parse(result.body)).toMatchObject({
+      selected: { id: "entry-1", sourceKey: "feed/1" },
+      journalUnavailable: false,
+    })
+    expect(result.body).not.toContain("private-raw-content")
+    for (const query of [
+      "",
+      "?id=entry-1&url=https%3A%2F%2Fexample.org%2Fone",
+      "?url=https%3A%2F%2Fexample.org%2Fa%3Ftoken%3Dfixture-private",
+    ]) {
+      expect((await request(path + query, { method: "POST", headers })).status).toBe(400)
+    }
+    expect(
+      (
+        await request(`${path}?id=entry-1`, {
+          method: "POST",
+          headers: { ...headers, Origin: "http://outside.example" },
+        })
+      ).status,
+    ).toBe(403)
+    expect(
+      (
+        await request(path, {
+          method: "POST",
+          headers: await localHeaders(),
+          body: { id: "entry-1" },
+        })
+      ).status,
+    ).toBe(403)
+    expect(store.entry("feed/1", "entry-1")?.read).toBe(false)
+  })
+
   async function localHeaders() {
     const headers = { Host: "local.folo.is", Origin: "http://local.folo.is" }
     const result = await request("/information/api/local-read-session", {

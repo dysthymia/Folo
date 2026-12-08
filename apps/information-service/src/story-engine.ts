@@ -9,6 +9,8 @@ import { z } from "zod"
 import type { AIConfigStore } from "./ai-config"
 import { aiEndpointFingerprint } from "./ai-config"
 import { aiReasoningEffort, reasoningFingerprint } from "./ai-reasoning"
+import type { ArticleRecordSink } from "./article-record-capture"
+import { articleModel, articleRef, recordArticle } from "./article-record-capture"
 import type { ProcessingInput } from "./automation-store"
 import type { CodexUsage } from "./codex"
 import { runCodexJson } from "./codex"
@@ -155,6 +157,7 @@ export function sharedStoryRuleFingerprint(
 }
 
 export type StoryAggregationOptions = {
+  articleAudit?: { owner: string; sink: ArticleRecordSink; triggerId?: string }
   /** 旧材料可作同事件上下文，只有含本次目标的批次才允许推进。 */
   targets?: readonly { sourceKey: string; itemId: string }[]
   /** 显式修复只复用指定已缓存结果，不抓取、不重算单篇，也不改变已读状态。 */
@@ -339,6 +342,7 @@ export async function runStoryAggregation(
           : undefined
       if (sharedOutput) {
         publishGroups({
+          articleAudit: options.articleAudit,
           result,
           output: sharedOutput,
           ruleId: rule.id,
@@ -399,7 +403,40 @@ export async function runStoryAggregation(
       if (output) result.cacheHits++
       else {
         try {
-          const run = options.execute ?? runCodexJson
+          const audit = options.articleAudit
+          const run = !audit
+            ? (options.execute ?? runCodexJson)
+            : articleModel(
+                audit.sink,
+                audit.owner,
+                () => {
+                  const originals = new Map(batch.map(({ input }) => [input.seq, input]))
+                  // 旧修订只带入已引用的证据；当前原文与修订版本不符就不能冒充本批的历史依据。
+                  const spans = existing.flatMap((item) => item.revision.sourceSpans)
+                  for (const { input } of priorMaterials) {
+                    if (
+                      spans.some(
+                        (span) =>
+                          span.inputSeq === input.seq &&
+                          span.contentVersion === input.contentVersion,
+                      )
+                    )
+                      originals.set(input.seq, input)
+                  }
+                  return {
+                    stage: "story",
+                    rule: rule.id,
+                    version: String(rule.version),
+                    batchId: audit.triggerId ?? cacheKey,
+                    inputSummary: "旧综述生成或更新；输入为已核实事实与既有修订证据",
+                    refs: [...originals.values()].map((input) => ({
+                      ...articleRef(input.body, input.contentVersion),
+                      parsed: { inputSeq: input.seq },
+                    })),
+                  }
+                },
+                options.execute ?? runCodexJson,
+              )
           const response = await run<StoryModelOutput>({
             purpose: "story",
             prompt,
@@ -428,6 +465,7 @@ export async function runStoryAggregation(
         }
       }
       publishGroups({
+        articleAudit: options.articleAudit,
         result,
         output,
         ruleId: rule.id,
@@ -746,6 +784,7 @@ function chunkCandidates(candidates: Candidate[]) {
 }
 
 function publishGroups(input: {
+  articleAudit?: StoryAggregationOptions["articleAudit"]
   targets?: readonly { sourceKey: string; itemId: string }[]
   result: StoryAggregationResult
   output: StoryModelOutput
@@ -763,6 +802,29 @@ function publishGroups(input: {
   )
   const used = new Set<number>()
   const covered = new Set<number>()
+  const trace = (
+    seqs: number[],
+    status: "completed" | "pending" | "failed",
+    action: string,
+    storyId?: string,
+    revision?: number,
+  ) => {
+    const audit = input.articleAudit
+    if (!audit || !seqs.length) return
+    recordArticle(audit.sink, audit.owner, () => ({
+      stage: "story",
+      status,
+      rule: input.ruleId,
+      version: String(input.ruleVersion),
+      batchId: audit.triggerId,
+      refs: [...new Set(seqs)].flatMap((seq) => {
+        const candidate = candidateBySeq.get(seq)
+        return candidate ? [articleRef(candidate.input.body, candidate.input.contentVersion)] : []
+      }),
+      action,
+      parsed: { storyId, revision },
+    }))
+  }
   for (const group of input.output.groups) {
     try {
       const newMembers = groupInputSeqs(group)
@@ -814,6 +876,7 @@ function publishGroups(input: {
             existing.story.currentRevision,
             draft,
           )
+          trace(newMembers, "completed", "已更新旧综述修订", existing.story.id, revision.revision)
           input.result.updated.push({
             storyId: existing.story.id,
             ruleId: input.ruleId,
@@ -822,6 +885,7 @@ function publishGroups(input: {
         }
       } else {
         const revision = input.stories.create(draft)
+        trace(newMembers, "completed", "已建立旧综述", revision.storyId, revision.revision)
         input.result.created.push({
           storyId: revision.storyId,
           ruleId: input.ruleId,
@@ -830,6 +894,7 @@ function publishGroups(input: {
       }
       for (const member of members) covered.add(member)
     } catch {
+      trace(groupInputSeqs(group), "failed", "综述引用或分组未通过核验")
       input.result.failures.push({
         ruleId: input.ruleId,
         reason: "invalid_model_output",
@@ -840,6 +905,7 @@ function publishGroups(input: {
   const ungrouped = input.candidates
     .map((candidate) => candidate.input.seq)
     .filter((inputSeq) => !covered.has(inputSeq))
+  if (ungrouped.length) trace(ungrouped, "pending", "本次没有已确认的旧综述分组")
   if (ungrouped.length)
     input.result.pending.push({
       ruleId: input.ruleId,

@@ -1085,6 +1085,12 @@ export async function evaluateSemanticDuplicateCandidates(input: {
   signal: AbortSignal
   qianwen?: AIChatExecution
   execute?: typeof runCodexJson
+  // 去除材料不足的候选后才绑定调用回执，未发出的原文不会进入批日志。
+  captureExecute?: (
+    sent: SemanticDuplicateCandidate[],
+    execute: typeof runCodexJson,
+    review: boolean,
+  ) => typeof runCodexJson
   triggerId?: string
   /** 新标签执行器要求批次逐对回包，避免模型只完成第一对仍通过输出约束。 */
   requireAllResults?: boolean
@@ -1108,7 +1114,8 @@ export async function evaluateSemanticDuplicateCandidates(input: {
       provider: input.aiConfig.provider,
       usage: null,
     }
-  const execute = input.execute ?? runCodexJson
+  const baseExecute = input.execute ?? runCodexJson
+  const execute = input.captureExecute?.(candidates, baseExecute, !!input.review) ?? baseExecute
   const outputSchema =
     input.factIdentity === "entry-id"
       ? input.requireAllResults

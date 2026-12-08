@@ -7,6 +7,7 @@ import { join } from "pathe"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { AIConfigStore } from "./ai-config"
+import type { ArticleRecordWrite } from "./article-records-journal"
 import type { CodexJsonOptions, runCodexJson } from "./codex"
 import { CodexRunError } from "./codex"
 import { defaultDecisionsSettings } from "./decisions-config"
@@ -318,6 +319,10 @@ describe("共享材料与规则分析", () => {
   it("大量已读参考只选择有限比较，参考正文仍保持完整", async () => {
     // 单个未读目标也可能拖入大量历史参考，预算必须约束真实请求而不只是目标篇数。
     const options = fixture(false)
+    const records: ArticleRecordWrite[] = []
+    Object.assign(options.store.contentTags, {
+      articleRecord: (_owner: string, record: ArticleRecordWrite) => records.push(record),
+    })
     for (let index = 0; index < 10; index++)
       save(
         options,
@@ -339,6 +344,11 @@ describe("共享材料与规则分析", () => {
     ) as Array<{ itemId: string; content: string }>
     for (const reference of references)
       expect(reference.content).toBe(options.store.entry("feed/1", reference.itemId)?.content)
+    const callRecords = records.filter((record) => record.rule === "单篇分析、语义比较")
+    expect(callRecords).toHaveLength(1)
+    expect(callRecords[0]!.refs.map(({ id }) => id).sort()).toEqual(
+      ["unread", ...references.map(({ itemId }) => itemId)].sort(),
+    )
     expect(options.sharedAnalysis.dedupeEvaluations).toHaveLength(4)
   })
 

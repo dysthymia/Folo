@@ -47,6 +47,43 @@ describe("OpenRouter dedicated Decisions protocol", () => {
     expect(result.answers.importance).toMatchObject({ score: 1.99 })
     expect(result.usage.cost).toBe(0.00004)
   })
+  it("原始记录只保留公开 answers 的实际字节，拒绝未知字段、重复键及 HTTP 错误", async () => {
+    const answers =
+      '{ "tag" : {"noul":9.800e-1,"type":"noul"}, "evidence":{"type":"choice","choice":"E1"}, "importance":{"type":"score","score":1.99} }'
+    const envelope = (part: string) =>
+      JSON.stringify({
+        ...fixture(),
+        answers: "PLACE",
+        reasoning: "private-thought",
+        headers: { Authorization: "private-header" },
+      }).replace('"PLACE"', part)
+    const capture = vi.fn()
+    const fetcher = vi.fn(async () => new Response(envelope(answers)))
+    const request = {
+      apiKey: "private-key",
+      questions,
+      state: { prompt: "private-prompt" },
+      signal: new AbortController().signal,
+      publicAnswer: capture,
+      fetcher,
+    }
+    await requestDecisions(request)
+    expect(capture.mock.calls).toEqual([[answers]])
+    for (const raw of [
+      envelope(answers.replace('"noul":9.800e-1', '"noul":9.800e-1,"private":"private-thought"')),
+      envelope(answers.replace('"noul":9.800e-1', '"noul":"private-thought","noul":9.800e-1')),
+      envelope(answers).replace('"answers":', '"answers":{"ignored":"private-thought"},"answers":'),
+    ]) {
+      fetcher.mockResolvedValueOnce(new Response(raw))
+      expect((await requestDecisions(request)).answers.tag).toMatchObject({ noul: 0.98 })
+    }
+    fetcher.mockResolvedValueOnce(new Response('{"error":"private-error"}', { status: 503 }))
+    await expect(requestDecisions(request)).rejects.toThrow("http_error")
+    fetcher.mockResolvedValueOnce(new Response('{"error":"private-error"}'))
+    await expect(requestDecisions(request)).rejects.toThrow("invalid_response")
+    expect(fetcher).toHaveBeenCalledTimes(6)
+    expect(capture.mock.calls).toEqual([[answers]])
+  })
   it.each([
     (value: ReturnType<typeof fixture>) => {
       delete (value.answers as Partial<typeof value.answers>).tag

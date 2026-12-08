@@ -33,6 +33,7 @@ export async function attachRuleDecisions(input: {
   readConfig: () => Promise<DecisionsConfig | undefined>
   store: Pick<ProcessingStateStore, "cache" | "saveCache" | "recordDecisions">
   execute?: typeof requestDecisions
+  captureExecute?: Parameters<typeof classifyWithDecisions>[0]["captureExecute"]
   budgetAllowed: () => boolean
   record: (audit: DecisionsAudit) => void
   // 未发起的预算延期留给下一批，不能发布为已经完成的未知分类。
@@ -117,6 +118,7 @@ export async function attachRuleDecisions(input: {
           config: current ? { ...current, classificationEnabled: true } : undefined,
           signal: input.signal,
           execute: input.execute,
+          captureExecute: input.captureExecute,
           budgetAllowed: input.budgetAllowed(),
           ruleIds: selected.map((rule) => rule.id),
           fingerprint,

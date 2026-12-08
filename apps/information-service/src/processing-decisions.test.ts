@@ -11,8 +11,7 @@ import { AIConfigStore } from "./ai-config"
 import type { CodexJsonOptions } from "./codex"
 import { DECISIONS_CANONICAL_MODEL, defaultDecisionsSettings } from "./decisions-config"
 import type { SourceEntry } from "./folo"
-import type { requestDecisions } from "./openrouter-decisions"
-import { DecisionsError, parseDecisionsResponse } from "./openrouter-decisions"
+import { DecisionsError, requestDecisions } from "./openrouter-decisions"
 import { decisionsOnlyEligible } from "./processing-decisions"
 import { runEntryProcessing } from "./processing-engine"
 import { processListLoaded } from "./processing-list-load"
@@ -87,16 +86,20 @@ function executor(
     )
     if (options.malformed) delete answers.tag_0
     Object.assign(answers, options.answers)
-    return parseDecisionsResponse(
-      {
-        id: "offline",
-        model: options.model ?? DECISIONS_CANONICAL_MODEL,
-        provider: options.provider ?? "OpenAI",
-        answers,
-        usage: { input_tokens: 100, output_tokens: 5, cost: 0.00001 },
-      },
-      request.questions,
-    )
+    return requestDecisions({
+      ...request,
+      fetcher: async () =>
+        new Response(
+          JSON.stringify({
+            id: "offline",
+            model: options.model ?? DECISIONS_CANONICAL_MODEL,
+            provider: options.provider ?? "OpenAI",
+            answers,
+            usage: { input_tokens: 100, output_tokens: 5, cost: 0.00001 },
+            reasoning: "never-save-private-thought",
+          }),
+        ),
+    })
   })
 }
 async function fixture(
@@ -279,6 +282,15 @@ it("publishes via existing tag rules, preserves read state and honors manual cor
       facts: [],
       policy: { aggregation: "deny", rewrite: "deny" },
     })
+    const rows = await f.store.articleJournal.read("owner", "feed/1", "e0")
+    const raw = rows.find((row) => row.callId === "offline")
+    expect(raw).toMatchObject({
+      stage: "filter",
+      rawResponseState: "stored",
+      ref: { id: "e0", sourceKey: "feed/1" },
+    })
+    expect(JSON.parse(raw!.rawResponse!)).toEqual(raw!.parsed)
+    expect(JSON.stringify(rows)).not.toContain("never-save-private-thought")
     expect(published.decision.semanticProfile?.entities).toBeUndefined()
     expect(f.store.entry("feed/1", "e0")?.read).toBe(false)
     expect(f.execute).not.toHaveBeenCalled()
@@ -339,6 +351,18 @@ it.each([
     try {
       await runEntryProcessing({ ...f.options, decisionsExecute: executor(response) })
       const decision = f.store.processingState.published()[0]!.decision
+      if ("malformed" in response && response.malformed) {
+        const rows = await f.store.articleJournal.read("owner", "feed/1", "e0")
+        expect(rows).toContainEqual(
+          expect.objectContaining({
+            stage: "filter",
+            status: "failed",
+            rawResponseState: "missing",
+            reason: "invalid_response",
+          }),
+        )
+        expect(rows.every((row) => !row.rawResponse)).toBe(true)
+      }
       expect(decision.status).not.toBe("hide")
       expect(decision.semanticProfile?.assessments[0]?.state).toBe("unknown")
       expect(f.execute).not.toHaveBeenCalled()

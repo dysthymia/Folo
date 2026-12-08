@@ -151,6 +151,10 @@ export async function observeDecisionsDedupe(input: {
   triggerId?: string
   signal: AbortSignal
   execute?: typeof requestDecisions
+  captureExecute?: (
+    candidate: SemanticDuplicateCandidate,
+    run: typeof requestDecisions,
+  ) => typeof requestDecisions
   budget?: { attempts: number }
   mode?: "observe" | "apply"
 }) {
@@ -283,7 +287,9 @@ export async function observeDecisionsDedupe(input: {
     report.requested.push(audit)
     budget.attempts++
     try {
-      const response = await (input.execute ?? requestDecisions)({
+      const baseExecute = input.execute ?? requestDecisions
+      const execute = input.captureExecute?.(candidate, baseExecute) ?? baseExecute
+      const response = await execute({
         apiKey: config.apiKey,
         state,
         questions: dedupeDecisionQuestions,

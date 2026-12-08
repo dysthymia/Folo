@@ -3,6 +3,8 @@ import type { DatabaseSync, SQLOutputValue } from "node:sqlite"
 
 import { z } from "zod"
 
+import type { ArticleRecordSink } from "./article-record-capture"
+import { articleRef, recordArticle } from "./article-record-capture"
 import type { ContentAutomationPolicy } from "./content-automation-policy"
 import type { ContentDedupeItem, ContentDedupeStore } from "./content-dedupe"
 import { contentDedupeEvidence } from "./content-dedupe-evidence"
@@ -374,6 +376,7 @@ export class ContentStoryStore {
     private readonly db: DatabaseSync,
     private readonly ownerId: () => string | null,
     private readonly policy?: ContentAutomationPolicy,
+    readonly articleRecord?: ArticleRecordSink,
   ) {
     db.exec(`
       CREATE TABLE IF NOT EXISTS content_story_dirty (
@@ -1087,6 +1090,24 @@ export class ContentStoryStore {
         now,
         false,
       )
+      recordArticle(this.articleRecord, job.owner, () => ({
+        stage: "story",
+        batchId: job.attempt,
+        rule: job.labelId,
+        version: instructionVersion,
+        status: status === "failed" ? "failed" : "skipped",
+        action: "本次无需生成综述",
+        refs: items.map(({ entry, version }) => articleRef(entry, version)),
+        parsed: { storyId: job.id, signature },
+        reason:
+          materials.length < 2
+            ? "可用完整来源不足两篇"
+            : !eligibleMaterials
+              ? "完整来源不满足规则"
+              : cached
+                ? "复用已有快照"
+                : "来源仅缩减，复用已发布修订",
+      }))
       return null
     }
     this.db

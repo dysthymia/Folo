@@ -1,6 +1,7 @@
 import { xStatusId } from "@follow/information-core"
 
 import type { AIConfigStore } from "./ai-config"
+import { articleModel, articleRef } from "./article-record-capture"
 import type { runCodexJson } from "./codex"
 import type { ContentDedupeItem, ContentDedupePair } from "./content-dedupe"
 import {
@@ -20,7 +21,10 @@ import type {
   SemanticDuplicateEntry,
   SemanticDuplicateEvaluation,
 } from "./semantic-dedupe"
-import { evaluateSemanticDuplicateCandidates } from "./semantic-dedupe"
+import {
+  evaluateSemanticDuplicateCandidates,
+  SEMANTIC_DUPLICATE_PROMPT_VERSION,
+} from "./semantic-dedupe"
 import { sourceText } from "./service"
 import type { Store } from "./store"
 import { xDedupePhotoHash, xDedupePhotos } from "./x-dim-media"
@@ -187,7 +191,7 @@ export async function runContentDedupeWorker(options: {
     // 抓取正文期间规则也可能变化，模型发送前重新核对，范围外任务保留待后续重评。
     const permittedPairs = pairs.filter((pair) => {
       if (store.contentDedupe.permitted(pair)) return true
-      store.contentDedupe.defer(pair)
+      store.contentDedupe.defer(pair, "当前规则不再允许比较")
       return false
     })
     const candidates = permittedPairs.map(candidate)
@@ -231,7 +235,7 @@ export async function runContentDedupeWorker(options: {
       const verifiedPhotos =
         !left.contentComplete && !right.contentComplete && (await verifyPhotos(pair))
       if (verifiedPhotos === "defer") {
-        store.contentDedupe.defer(pair)
+        store.contentDedupe.defer(pair, "图片核验预算或规则限制，稍后再比较")
         continue
       }
       if (
@@ -277,6 +281,7 @@ export async function runContentDedupeWorker(options: {
               ? "同一发布者的完整图文及引文一致，每张原图的完整文件摘要相同。"
               : "候选文章的完整正文一致。",
           }),
+          "exact_dedupe",
         )
         continue
       }
@@ -319,7 +324,7 @@ export async function runContentDedupeWorker(options: {
         .reduce((sum, entry) => sum + (entry.content?.length ?? 0), 0)
       // 未发送的候选留给后续批次，单次全文总量有上限，不能截断正文后继续判重。
       if (characters + extra > 120_000 && paid.length) {
-        store.contentDedupe.defer(pair)
+        store.contentDedupe.defer(pair, "全文超出本批字符预算")
         continue
       }
       characters += extra
@@ -334,7 +339,7 @@ export async function runContentDedupeWorker(options: {
       const execution = await options.aiConfig.execution(config)
       const allowed = paidPairs.map((pair) => store.contentDedupe.permitted(pair))
       for (const [index, pair] of paidPairs.entries())
-        if (!allowed[index]) store.contentDedupe.defer(pair)
+        if (!allowed[index]) store.contentDedupe.defer(pair, "发送前规则范围已变化")
       const currentPaid = paid.filter((_, index) => allowed[index])
       if (!currentPaid.length) return { processed: pairs.length, modelPairs: 0 }
       modelPairs = currentPaid.length
@@ -349,6 +354,32 @@ export async function runContentDedupeWorker(options: {
         signal,
         qianwen: execution,
         execute: options.execute,
+        captureExecute(
+          sent: SemanticDuplicateCandidate[],
+          execute: typeof runCodexJson,
+          review: boolean,
+        ) {
+          const keys = new Set(sent.map((item) => item.pairKey))
+          const batch = paidPairs.filter((pair) => keys.has(pair.key))
+          return articleModel(
+            store.contentDedupe.articleRecord,
+            batch[0]!.items[0].owner,
+            () => ({
+              stage: "semantic_dedupe",
+              batchId: batch[0]!.attempt,
+              rule: review ? "semantic-dedupe-review" : "semantic-dedupe",
+              version: String(SEMANTIC_DUPLICATE_PROMPT_VERSION),
+              inputSummary:
+                (review ? "冲突复核 " : "首次比较 ") + batch.map((pair) => pair.key).join("、"),
+              refs: [
+                ...new Map(
+                  batch.flatMap(({ items }) => items.map((item) => [item.seq, item] as const)),
+                ).values(),
+              ].map(({ entry, version }) => articleRef(entry, version)),
+            }),
+            execute,
+          )
+        },
       }
       const response = await evaluate({ ...evaluationOptions, candidates: currentPaid })
       const review: Array<{
@@ -399,7 +430,7 @@ export async function runContentDedupeWorker(options: {
     return { processed: pairs.length, modelPairs }
   } catch (error) {
     if (error instanceof ContentModelDeferred) {
-      for (const pair of pairs) store.contentDedupe.defer(pair)
+      for (const pair of pairs) store.contentDedupe.defer(pair, "共享模型退避中")
       return { processed: 0, deferred: pairs.length }
     }
     for (const pair of pairs) store.contentDedupe.finish(pair, null)

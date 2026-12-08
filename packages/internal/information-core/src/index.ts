@@ -1,4 +1,5 @@
 export * from "./action-migration"
+export * from "./article-record-url"
 export * from "./attention"
 export * from "./information-source"
 export * from "./local-action-upgrade"

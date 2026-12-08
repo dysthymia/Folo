@@ -6,6 +6,8 @@ import { join } from "pathe"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { AIConfigStore } from "./ai-config"
+import type { ArticleRecordSink } from "./article-record-capture"
+import type { ArticleRecordWrite } from "./article-records-journal"
 import type { CodexJsonOptions } from "./codex"
 import { CodexRunError, runCodexJson } from "./codex"
 import { ContentModelDeferred } from "./content-model-backoff"
@@ -35,11 +37,11 @@ const entry = (id: string): ContentTagEntry => ({
   publishedAt: "2020-01-01T00:00:00Z",
   read: false,
 })
-const setup = (count: number) => {
+const setup = (count: number, audit?: ArticleRecordSink) => {
   const db = new DatabaseSync(":memory:")
   connections.push(db)
   let owner = "owner"
-  const tags = new ContentTagStore(db, () => owner)
+  const tags = new ContentTagStore(db, () => owner, undefined, undefined, undefined, audit)
   const entries = Array.from({ length: count }, (_, index) => entry(String(index).padStart(2, "0")))
   tags.enqueue(entries)
   const aiConfig = new AIConfigStore("/tmp/folo-wave-test-no-config.json")
@@ -149,7 +151,8 @@ describe("五批标签波次", () => {
   })
 
   it("逐篇校准主次位置，复用指标主标签并只给独立报告保留细标签", async () => {
-    const { tags, entries, aiConfig } = setup(1)
+    const records: ArticleRecordWrite[] = []
+    const { tags, entries, aiConfig } = setup(1, (_owner, record) => records.push(record))
     const oldName = "美国现货比特币ETF 11月净流出53.9亿美元"
     tags.finish(tags.claim()[0]!, [{ id: null, name: oldName }])
     const old = tags.query(entries)[0]!.labels[0]!
@@ -167,6 +170,13 @@ describe("五批标签波次", () => {
       runtimeDir: "/tmp/wave",
       signal: new AbortController().signal,
       execute: async <T>(options: CodexJsonOptions<T>) => {
+        options.surfaceReceipt?.({
+          requestId: `fixture-${calls + 1}`,
+          rawResponse: "本地模拟回执",
+          startedAt: Date.now(),
+          durationMs: 1,
+          usage: null,
+        })
         // 初次返回两个相同的细名；校准需要分别处理两个位置，并保留原历史锚点。
         if (++calls === 1) {
           const fine = { id: null, name: old.name }
@@ -187,6 +197,16 @@ describe("五批标签波次", () => {
     })
     // 第一篇两个位置被归一，第二篇保留独立报告；历史金额快讯仍指向原来的 ID。
     expect(calls).toBe(2)
+    const callsRecorded = records.filter((record) => record.callId)
+    expect(callsRecorded.map(({ stage }) => stage)).toEqual(["tags", "calibration"])
+    for (const batch of callsRecorded) {
+      expect(batch.rawResponse).toBe("本地模拟回执")
+      expect(batch.refs.map((ref) => ref.id).sort()).toEqual(["flow-a", "flow-b"])
+      expect(batch.refs.every((ref) => ref.materialFingerprint)).toBe(true)
+    }
+    expect(records.some((record) => record.stage === "event" && record.status === "pending")).toBe(
+      true,
+    )
     const [brief, report] = tags.query(next)
     expect(brief!.labels).toEqual([{ id: expect.any(String), name: topic.name }])
     expect(report!.labels).toEqual([
@@ -1335,8 +1355,46 @@ describe("五批标签波次", () => {
     expect(tags.claim()).toHaveLength(0)
   })
 
+  it("同链接镜像只关联实际标签复用，本批仅原件有模型回执", async () => {
+    const records: ArticleRecordWrite[] = []
+    const { tags, entries, aiConfig } = setup(1, (_owner, row) => records.push(row))
+    const original = entries[0]!
+    const mirror = { ...original, sourceKey: "list/test", id: "mirror" }
+    tags.enqueue([mirror])
+    await runContentTagWorker({
+      tags,
+      aiConfig,
+      runtimeDir: "/unused",
+      signal: new AbortController().signal,
+      execute: async <T>(request: CodexJsonOptions<T>) => {
+        request.surfaceReceipt?.({
+          requestId: "fake",
+          startedAt: Date.now(),
+          durationMs: 1,
+          usage: null,
+          rawResponse: "fixture",
+        })
+        return response<T>(output(1, "缓存标签"))
+      },
+    })
+    const call = records.find((record) => record.callId)
+    expect(call?.refs).toHaveLength(1)
+    const inherited = records.find((record) => record.action === "复用同一原文版本的标签")
+    expect(inherited?.refs).toHaveLength(1)
+    expect(inherited?.refs[0]!.id).not.toBe(call!.refs[0]!.id)
+    expect(inherited?.rawResponse).toBeUndefined()
+    const late = { ...original, id: "later" }
+    tags.enqueue([late])
+    expect(records.at(-1)).toMatchObject({
+      action: "复用同一原文版本的已存标签",
+      refs: [{ id: "later" }],
+    })
+    expect(tags.claim()).toEqual([])
+  })
+
   it("整波发布保留账号、正文版本和尝试保护，事务失败回滚所有标签及索引", () => {
-    const { tags, entries, db, changeOwner } = setup(3)
+    const records: ArticleRecordWrite[] = []
+    const { tags, entries, db, changeOwner } = setup(3, (_owner, record) => records.push(record))
     const jobs = tags.claim()
     const results = jobs.map((job) => ({ job, labels: [{ id: null, name: "奥特曼访谈" }] }))
     const original = tags.finish.bind(tags)
@@ -1347,6 +1405,7 @@ describe("五批标签波次", () => {
         throw new Error("write_failed")
       })
     expect(() => tags.finishWave(results)).toThrow("write_failed")
+    expect(records).toEqual([])
     expect(tags.query(entries).every((item) => item.status === "running")).toBe(true)
     expect(db.prepare("SELECT COUNT(*) AS n FROM content_tag_members").get()?.n).toBe(0)
     finish.mockRestore()
@@ -1356,6 +1415,7 @@ describe("五批标签波次", () => {
     )
     tags.finishWave(results)
     expect(tags.query(entries).map((item) => item.status)).toEqual(["pending", "running", "ready"])
+    expect(records.map(({ status }) => status).sort()).toEqual(["completed", "skipped", "skipped"])
     changeOwner()
     tags.finishWave(results)
     expect(tags.query(entries).every((item) => item.status === "missing")).toBe(true)

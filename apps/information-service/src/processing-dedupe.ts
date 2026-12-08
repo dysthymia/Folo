@@ -6,6 +6,7 @@ import { compileInstructions, matchConditions, ruleInputFor } from "@follow/info
 import { z } from "zod"
 
 import type { AIConfigStore } from "./ai-config"
+import { articleDecisions, articleModel, articleRef, recordArticle } from "./article-record-capture"
 import type { AutomationStore, ProcessingInput } from "./automation-store"
 import type { CodexUsage, runCodexJson } from "./codex"
 import { CodexRunError } from "./codex"
@@ -765,6 +766,8 @@ export type SemanticDedupeRunResult = {
 }
 
 export type SemanticDedupeStore = {
+  ownerId?: string | null
+  contentTags?: Pick<Store["contentTags"], "articleRecord">
   entry?: ProcessingReadStateLookup
   sourceSync?: Store["sourceSync"]
   subscriptionTags?: Store["subscriptionTags"]
@@ -1085,6 +1088,42 @@ export async function runSemanticDedupe(
   const plans = prepareSemanticDedupe({ ...options, recheckUncertainDecisions: generationFallback })
   const taskRelations = new Map<string, CachedDedupeRelation>()
   const observationBudget = { attempts: 0 }
+  const sink = options.store.contentTags?.articleRecord
+  const owner = sink && options.store.ownerId
+  // 通过原代际守卫接受的关系才可称作已应用。规则重算、共享结果和独立调用都走同一入口。
+  const save = (batch: Parameters<ProcessingDedupeStore["saveBatch"]>[0]) => {
+    const saved = options.store.dedupe.saveBatch(batch)
+    if (owner)
+      for (const item of batch.decisions)
+        recordArticle(sink, owner, () => {
+          const applied = saved.has(item.candidate.pairKey)
+          const state = semanticDuplicateEvaluationStatus(item.evaluation)
+          return {
+            stage: batch.model === "exact-content-v1" ? "exact_dedupe" : "semantic_dedupe",
+            status:
+              !applied || state === "incomplete" || state === "uncertain"
+                ? "skipped"
+                : state === "decided"
+                  ? "completed"
+                  : "failed",
+            rule: batch.ruleId,
+            version: batch.configFingerprint,
+            batchId: options.triggerId,
+            model: batch.model,
+            refs: [item.keep, item.hide].map((input) =>
+              articleRef(input.body, input.contentVersion),
+            ),
+            action: !applied
+              ? "来源版本或代次已变，本次未应用"
+              : item.evaluation.duplicate
+                ? "已记录重复关系"
+                : "保留双方原文",
+            parsed: { pairKey: item.candidate.pairKey, applied, evaluation: item.evaluation },
+            reason: item.evaluation.reason ?? undefined,
+          }
+        })
+    return saved
+  }
   for (const plan of plans) {
     const { action, participants, targetItemIds } = plan
     if (options.signal.aborted) break
@@ -1148,7 +1187,7 @@ export async function runSemanticDedupe(
             !hasCompleteDedupeCoverage(candidate, keeper.entry.itemId, hidden.entry.itemId))
         )
           continue
-        const saved = options.store.dedupe.saveBatch({
+        const saved = save({
           configFingerprint: action.fingerprint,
           ruleId: action.ruleId,
           provider: audit.provider ?? "OpenAI",
@@ -1180,7 +1219,7 @@ export async function runSemanticDedupe(
     )
     // 严格同一原文先本地判定；仅记录关系，所有来源和正文仍保存在原表中。
     const exact = plan.exact
-    const exactSaved = options.store.dedupe.saveBatch({
+    const exactSaved = save({
       configFingerprint: action.fingerprint,
       ruleId: action.ruleId,
       provider: "local",
@@ -1219,6 +1258,27 @@ export async function runSemanticDedupe(
     const entryByItemId = new Map(
       entries.map((participant) => [participant.entry.itemId, participant]),
     )
+    const captureExecute = (sent: SemanticDuplicateCandidate[], execute: typeof runCodexJson) =>
+      owner
+        ? articleModel(
+            sink,
+            owner,
+            () => ({
+              stage: "semantic_dedupe",
+              rule: action.ruleId,
+              batchId: options.triggerId,
+              version: String(SEMANTIC_DUPLICATE_PROMPT_VERSION),
+              inputSummary: sent.map((pair) => pair.pairKey).join("、"),
+              refs: [
+                ...new Set(sent.flatMap((pair) => pair.entries.map((entry) => entry.itemId))),
+              ].flatMap((id) => {
+                const input = entryByItemId.get(id)?.input
+                return input ? [articleRef(input.body, input.contentVersion)] : []
+              }),
+            }),
+            execute,
+          )
+        : execute
     const isCurrent = (candidate: SemanticDuplicateCandidate) =>
       activeDedupeActions(options.store.automation.effective().config).some(
         (current) =>
@@ -1272,6 +1332,23 @@ export async function runSemanticDedupe(
         triggerId: options.triggerId,
         signal: options.signal,
         execute: options.decisionsExecute,
+        captureExecute: (candidate, run) =>
+          articleDecisions(
+            sink,
+            owner,
+            () => ({
+              stage: "semantic_dedupe",
+              batchId: options.triggerId,
+              rule: action.ruleId,
+              version: String(DECISIONS_DEDUPE_VERSION),
+              inputSummary: candidate.pairKey,
+              refs: candidate.entries.flatMap(({ itemId }) => {
+                const input = entryByItemId.get(itemId)?.input
+                return input ? [articleRef(input.body, input.contentVersion)] : []
+              }),
+            }),
+            run,
+          ),
         budget: observationBudget,
         mode,
         reference: (pairKey) => references.find((item) => item.pairKey === pairKey) ?? null,
@@ -1400,6 +1477,7 @@ export async function runSemanticDedupe(
               candidates: missing,
               triggerId: options.triggerId,
               execute: options.execute,
+              captureExecute,
               qianwen: await options.aiConfig.execution(config),
               runtimeDir: options.runtimeDir,
               signal: options.signal,
@@ -1472,6 +1550,7 @@ export async function runSemanticDedupe(
               candidates: uncertain,
               triggerId: options.triggerId,
               execute: options.execute,
+              captureExecute,
               qianwen,
               runtimeDir: options.runtimeDir,
               signal: options.signal,
@@ -1631,7 +1710,7 @@ export async function runSemanticDedupe(
       }
       const saved = new Set<string>()
       for (const group of groups.values()) {
-        for (const pairKey of options.store.dedupe.saveBatch({
+        for (const pairKey of save({
           configFingerprint: action.fingerprint,
           decisions: group,
           model: group[0]!.model,
