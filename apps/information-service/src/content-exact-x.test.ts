@@ -109,7 +109,7 @@ function roles(store: Store) {
   ).roles
 }
 
-it("同一原帖在互联网汇总范围内直接折叠，历史已读和两条来源仍可查到", () => {
+it("同一原帖在互联网汇总范围内直接折叠，历史已读和两条来源仍可查到", async () => {
   const directory = mkdtempSync(join(tmpdir(), "folo-exact-original-"))
   const path = join(directory, "fixture.sqlite")
   let store = fixture(path)
@@ -118,7 +118,7 @@ it("同一原帖在互联网汇总范围内直接折叠，历史已读和两条�
     for (const job of store.contentTags.claim(indexedAt))
       store.contentTags.finish(job, [{ id: null, name: "Gemini Agent 手册" }])
     store.contentDedupe.plan(longAfter)
-    store.close()
+    await store.close()
     // 模拟从已存在标签和去重条目的数据库升级，仅回填本地折叠索引。
     const db = new DatabaseSync(path)
     try {
@@ -139,6 +139,27 @@ it("同一原帖在互联网汇总范围内直接折叠，历史已读和两条�
     const hidden = roles(store).find(({ kind }) => kind === "merged")!
     expect(keeper.itemId).toBe(first.id)
     expect(hidden).toMatchObject({ itemId: second.id, sameOriginal: true })
+    // 逐篇查到的是和阅读列表相同的本地折叠，首次查阅与恢复都不凭空补写模型回执。
+    const exactRecords = async (entry: ContentTagEntry) =>
+      (
+        await store.articleRecords.search("owner", { id: entry.id, sourceKey: entry.sourceKey })
+      ).records.filter((record) => record.stage === "exact_dedupe")
+    for (const [entry, role] of [
+      [first, "keeper"],
+      [second, "merged"],
+    ] as const) {
+      expect(await exactRecords(entry)).toMatchObject([
+        {
+          rule: "same-x-original",
+          timestamp: null,
+          parsed: {
+            role,
+            representative: { id: first.id, sourceKey: first.sourceKey },
+            foldedSources: [{ id: second.id, sourceKey: second.sourceKey }],
+          },
+        },
+      ])
+    }
     const group = store.contentDedupe.group(keeper.inputSeq, { offset: 0, limit: 5 })
     expect(group.representative.sourceTitle).toBe("来源 first")
     expect(group.members).toMatchObject([
@@ -158,6 +179,8 @@ it("同一原帖在互联网汇总范围内直接折叠，历史已读和两条�
     ).toBe(false)
     store.contentDedupe.restore(hidden.inputSeq, group.fingerprint)
     expect(roles(store)).toMatchObject([{ itemId: second.id, kind: "restored" }])
+    expect(await exactRecords(first)).toEqual([])
+    expect(await exactRecords(second)).toEqual([])
     const verify = new DatabaseSync(path, { readOnly: true })
     try {
       expect(verify.prepare("SELECT DISTINCT read_state FROM content_tag_items").all()).toEqual([
@@ -174,7 +197,7 @@ it("同一原帖在互联网汇总范围内直接折叠，历史已读和两条�
       verify.close()
     }
   } finally {
-    store.close()
+    await store.close()
     rmSync(directory, { recursive: true, force: true })
   }
 })

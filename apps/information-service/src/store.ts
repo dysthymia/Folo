@@ -156,7 +156,6 @@ export class Store {
     this.articleJournal = new ArticleRecordsJournal(
       path === ":memory:" ? path : `${path}.article-records.sqlite`,
     )
-    this.articleRecords = new ArticleRecords(this.db, path, this.articleJournal)
     const articleRecord = this.articleJournal.record.bind(this.articleJournal)
     try {
       if (path !== ":memory:") {
@@ -206,6 +205,12 @@ export class Store {
         },
         this.contentAutomation,
         articleRecord,
+      )
+      this.articleRecords = new ArticleRecords(
+        this.db,
+        path,
+        this.articleJournal,
+        this.contentDedupe,
       )
       // 新综述只监听新标签与独立去重的变化，保留旧Story历史和暂停状态。
       this.contentStories = new ContentStoryStore(

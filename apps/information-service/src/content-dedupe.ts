@@ -1196,6 +1196,49 @@ export class ContentDedupeStore {
     return this.roleSnapshot().roles
   }
 
+  currentSameOriginalGroup(owner: string, sourceKey: string, id: string) {
+    // 单篇先按来源和条目命中镜像索引。只有真实镜像才需要读取当前规则与手工恢复后的列表角色。
+    const member = this.db
+      .prepare(
+        `SELECT x.seq,x.post_id FROM content_dedupe_items i JOIN content_dedupe_x_members x
+         ON x.owner_id=i.owner_id AND x.seq=i.seq WHERE i.owner_id=? AND i.source_key=? AND i.item_id=?`,
+      )
+      .get(owner, sourceKey, id)
+    if (!member || owner !== this.ownerId()) return null
+    const roles = this.roles()
+    const selected = roles.find((role) => role.inputSeq === member.seq)
+    if (!selected || (selected.kind !== "keeper" && !selected.sameOriginal)) return null
+    const keepId = selected.kind === "keeper" ? id : selected.relatedEntryIds[0]
+    const keeper = roles.find((role) => role.itemId === keepId && role.kind === "keeper")
+    if (!keeper) return null
+
+    // 只列实际折叠到该代表的同帖来源；同一代表的其他语义重复项由各自的比较记录说明。
+    const folded = new Set(
+      roles
+        .filter((role) => role.sameOriginal && role.relatedEntryIds[0] === keepId)
+        .map((role) => role.inputSeq),
+    )
+    const rows = this.db
+      .prepare(
+        `SELECT i.seq,i.source_key,i.item_id FROM content_dedupe_x_members x JOIN content_dedupe_items i
+         ON i.owner_id=x.owner_id AND i.seq=x.seq WHERE x.owner_id=? AND x.post_id=? ORDER BY i.seq`,
+      )
+      .all(owner, member.post_id!)
+      .filter((row) => folded.has(Number(row.seq)))
+    if (!rows.length) return null
+    const representative = this.db
+      .prepare("SELECT source_key,item_id FROM content_dedupe_items WHERE owner_id=? AND seq=?")
+      .get(owner, keeper.inputSeq)!
+    const ref = (row: Row) => ({ id: String(row.item_id), sourceKey: String(row.source_key) })
+    return {
+      postId: String(member.post_id),
+      role: selected.kind,
+      representative: ref(representative),
+      foldedCount: rows.length,
+      foldedSources: rows.slice(0, 40).map(ref),
+    }
+  }
+
   roleUpdates(knownVersion: string) {
     const { version, roles } = this.roleSnapshot()
     return knownVersion === version ? { version, unchanged: true as const } : { version, roles }

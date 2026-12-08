@@ -15,6 +15,7 @@ import {
 } from "./article-records-journal"
 import type { ArchiveEntry, ArticleRecordLookup } from "./article-records-lookup"
 import { ArticleArchiveLookup } from "./article-records-lookup"
+import type { ContentDedupeStore } from "./content-dedupe"
 
 type View = Pick<
   ArticleRecordWrite,
@@ -100,6 +101,7 @@ export class ArticleRecords {
     private readonly db: DatabaseSync,
     path: string,
     private readonly journal: ArticleRecordsJournal,
+    private readonly dedupe: ContentDedupeStore,
   ) {
     this.archive = new ArticleArchiveLookup(db, path)
   }
@@ -254,6 +256,20 @@ export class ArticleRecords {
       )
       .get(owner, sourceKey, id)
     if (dedupe) {
+      const group = this.dedupe.currentSameOriginalGroup(owner, sourceKey, id)
+      if (group) {
+        // 原帖折叠随规则、读态与手动恢复实时计算，不伪造模型调用或处理时间。
+        add(`same-original/${group.postId}`, "exact_dedupe", "completed", null, {
+          rule: "same-x-original",
+          version: "exact-x-v1",
+          parsed: group,
+          action:
+            group.role === "keeper"
+              ? "当前作为同一 X 原帖的代表"
+              : "当前作为同一 X 原帖的重复来源折叠",
+          reason: "同一条 X 原帖经来源链接和当前规则核验",
+        })
+      }
       const pairs = this.db
         .prepare(
           `SELECT p.pair_key,p.status,p.updated_at,p.duplicate,p.keep_seq,p.hide_seq,p.confidence,p.reason,p.comparison_policy,p.roundup_protected,
