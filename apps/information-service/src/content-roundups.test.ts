@@ -129,6 +129,110 @@ afterEach(() => {
 })
 
 describe("轻量主题汇总", () => {
+  it.each(["证据完整", "归属待判"] as const)(
+    "Aztec 开源 Oxide 的两家报道按原文依据归组：%s",
+    (mode) => {
+      vi.useFakeTimers()
+      vi.setSystemTime(new Date("2026-12-07T05:20:00Z"))
+      const { store } = setup([
+        rule("roundup"),
+        {
+          ...rule("tags"),
+          actions: [{ type: "ai_classify", engine: "content", tagIds: ["topic:ai"] }],
+        },
+      ])
+      const topic = "Aztec Labs开源Oxide安全协议"
+      const rows = [
+        {
+          id: "1410466607225921539",
+          sourceKey: "feed/a",
+          title: "Aztec Labs 开源 Oxide,称 zk.money 已受保护",
+          url: "https://www.techflowpost.com/newsletter/148643/aztec-labs-opensource-oxide-zk-money-protected",
+          publishedAt: "2026-12-07T03:36:06.665Z",
+          anchor:
+            "Aztec Labs 表示，zk.money 桥上的资金此前已由其安全协议 Oxide 保护，并在当天开源 Oxide，供其他项目采用。",
+          subject: "Aztec Labs",
+          action: "开源 Oxide",
+          fact: "zk.money 桥上的资金此前已由其安全协议 Oxide 保护",
+        },
+        {
+          id: "1410524188208312341",
+          sourceKey: "feed/b",
+          title: "隐私网络 Aztec 开源 Oxide,应对 BN254 不安全警告",
+          url: "https://www.chaincatcher.com/article/2310860",
+          publishedAt: "2026-12-07T03:37:09.566Z",
+          anchor: "Aztec 已推出并完全开源安全协议 Oxide。",
+          subject: "Aztec",
+          action: "完全开源安全协议 Oxide",
+          fact: "zk.money 发帖称，平台资金安全，运行正常。",
+        },
+      ]
+      for (const [index, row] of rows.entries()) {
+        // 第一篇使用历史已保存的事件引文，第二篇的归属用两种人工回执回放，保留实际来源和条目 ID。
+        const entry = {
+          ...row,
+          read: false,
+          description: row.fact,
+          content: index ? row.anchor + row.fact : row.anchor,
+        }
+        store.saveEntry(entry)
+        store.contentTags.prefetchUnread([entry])
+        const job = store.contentTags.claim()[0]!
+        const candidate = index
+          ? store.contentTags.roundupCandidates([job]).find((c) => c.topic === topic)
+          : undefined
+        if (index) expect(candidate?.id).toBeTruthy()
+        store.contentTags.finish(
+          job,
+          [{ name: topic, id: null }],
+          {
+            topic,
+            section: null,
+            people: [],
+            organizations: ["Aztec Labs"],
+            needsEvidence: Boolean(index && mode === "归属待判"),
+            event: {
+              anchor: row.anchor,
+              subject: row.subject,
+              action: row.action,
+              sameEvent: candidate?.id,
+              recurring: false,
+              occurrence: null,
+            },
+            reading: { kind: "development", quotes: [row.fact], headline: null },
+          },
+          candidate?.id
+            ? { id: candidate.id, name: candidate.topic, basis: candidate.basis }
+            : undefined,
+        )
+      }
+      const [first, second] = store.contentTags.query(rows)
+      expect(first?.roundupState).toBe("event")
+      expect(second?.status).toBe("ready")
+      expect(store.contentTags.claim()).toHaveLength(0)
+      if (mode === "归属待判") {
+        // 单有相同窄标签不会确认第二位成员；刷新和普通领取也不会重跑成功的打标任务。
+        expect(second?.roundupState).toBe("pending")
+        expect(store.contentRoundups.publishedItems()).toHaveLength(0)
+      } else {
+        expect(second?.roundupState).toBe("event")
+        store.contentRoundups.confirmMembers()
+        const cards = store.contentRoundups.publishedItems()
+        expect(cards).toHaveLength(1)
+        expect(cards[0]!.read).toBe(false)
+        const sources = store.contentRoundups.detail(cards[0]!.id)!.sources
+        expect(sources).toHaveLength(2)
+        expect(sources).toEqual(
+          expect.arrayContaining(
+            rows.map(({ id, sourceKey, fact }) =>
+              expect.objectContaining({ id, sourceKey, description: fact.normalize("NFKC") }),
+            ),
+          ),
+        )
+      }
+    },
+  )
+
   it("不同来源共用一张卡，低价值追加静默，实质更正只提醒一次，分析另列且可从历史卡打开", () => {
     vi.useFakeTimers()
     const start = Date.UTC(2026, 2, 1, 0)
