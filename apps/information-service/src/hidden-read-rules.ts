@@ -56,7 +56,8 @@ export function hiddenReadEligibility(store: Store, items: readonly PendingHidde
     reasons.has("dedupe")
       ? store.contentDedupe
           .roles()
-          .filter((role) => role.kind === "merged")
+          // 同一原帖的阅读折叠保留官方读态，也不复用历史的语义去重回执。
+          .filter((role) => role.kind === "merged" && !role.sameOriginal)
           .map((role) => role.itemId)
       : [],
   )
