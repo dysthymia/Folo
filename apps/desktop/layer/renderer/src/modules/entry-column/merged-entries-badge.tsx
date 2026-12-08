@@ -252,7 +252,9 @@ export const MergedEntriesBadge = ({
                 }}
               >
                 <span className="tabular-nums">
-                  {duplicateCount ? `+${duplicateCount}` : t("processing.duplicates.title")}
+                  {duplicateCount
+                    ? t("processing.badge.merged_entries", { count: duplicateCount })
+                    : t("processing.duplicates.title")}
                 </span>
               </button>
             </PopoverTrigger>

@@ -39,7 +39,12 @@ vi.mock("@follow/store/entry/hooks", () => ({
     selector({ title: "本地保留报道", url: "https://example.test/a" }),
 }))
 vi.mock("@follow/store/user/hooks", () => ({ useWhoami: () => ({ id: mocks.owner }) }))
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }))
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({
+    t: (key: string, options?: { count?: number }) =>
+      key === "processing.badge.merged_entries" ? `重复 ${options?.count} 篇` : key,
+  }),
+}))
 vi.mock("./processing-duplicates-client", () => ({ loadDuplicateGroup: mocks.load }))
 vi.mock("./processing-entry-override", () => ({
   useProcessingEntryOverride: () => ({
@@ -287,7 +292,7 @@ describe("重复角标与组明细", () => {
   it("不依赖本地条目缓存计数，去除自身和重复身份，点击后才读取且不打开条目", async () => {
     mocks.role!.relatedEntryIds = ["b", "c", "b", "a"]
     await render()
-    expect(container.textContent).toBe("+2")
+    expect(container.textContent).toBe("重复 2 篇")
     expect(mocks.load).not.toHaveBeenCalled()
     await click(container.querySelector("button")!)
     expect(document.querySelector('[role="dialog"]')?.textContent).toContain("原文 b")
