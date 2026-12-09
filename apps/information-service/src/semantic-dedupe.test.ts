@@ -1119,7 +1119,7 @@ it.each(["equivalent", "first_contains_second", "second_contains_first"] as cons
   },
 )
 
-it("事件通道只折叠双向等价，允许模型在等价稿中保留更清晰的后发原文", () => {
+it("事件通道折叠等价或完整包含，保留更清晰或信息更完整的原文", () => {
   const short = {
     ...entry("short", "星河项目开放申请", at(0)),
     content: "星河计划开放报名，限十家。",
@@ -1144,7 +1144,7 @@ it("事件通道只折叠双向等价，允许模型在等价稿中保留更清�
     keepEntryId: "original",
     hideEntryId: "short",
   })
-  const extra = "主办方随后称改为十二家。"
+  const extra = "入选单位可获三个月的技术支持。"
   original.content += extra
   const contains = {
     ...equivalent,
@@ -1153,12 +1153,46 @@ it("事件通道只折叠双向等价，允许模型在等价稿中保留更清�
   }
   expect(normalizeSemanticDuplicateOutput([pair!], { results: [contains] }, true)[0]).toMatchObject(
     {
-      duplicate: false,
-      keepEntryId: null,
-      hideEntryId: null,
+      duplicate: true,
+      keepEntryId: "original",
+      hideEntryId: "short",
       status: "decided",
     },
   )
+})
+
+it.each([
+  ["改写涨幅", "星河新增 150 million USD，涨幅为 9%。", "独立启动技术支持。"],
+  ["缺少金额", "星河新增资金，涨幅为 8%。", "独立启动技术支持。"],
+  ["更正复述旧值", "星河新增 150 million USD，涨幅为 8%。", "主办方随后称改为 9%。"],
+  ["丢失生效日", "星河新增 150 million USD，涨幅为 8%。", "独立启动技术支持。"],
+] as const)("拒绝表面包含、但较完整篇未覆盖原事实：%s", (scenario, body, extra) => {
+  const original = {
+    ...entry("original", "星河新公告", at(0)),
+    content: `星河新增 1.5 亿美元，涨幅为 8%。${
+      scenario === "丢失生效日" ? "新措施自9月1日起生效。" : ""
+    }`,
+  }
+  const newer = { ...entry("newer", "星河新公告", at(1)), content: body + extra }
+  const [pair] = getSemanticDuplicateCandidates([original, newer])
+  expect(
+    normalizeSemanticDuplicateOutput(
+      [pair!],
+      {
+        results: [
+          {
+            pairKey: pair!.pairKey,
+            relation: "contains",
+            coveringEntryId: "newer",
+            uniqueFacts: [{ entryId: "newer", quote: extra }],
+            confidence: 0.99,
+            reason: null,
+          },
+        ],
+      },
+      true,
+    )[0],
+  ).toMatchObject({ duplicate: false, status: "uncertain" })
 })
 
 it("即使模型误判等价，也保留百分比或金额冲突；等值换算可以折叠", () => {

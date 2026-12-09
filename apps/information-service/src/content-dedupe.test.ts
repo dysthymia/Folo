@@ -215,8 +215,24 @@ it.each(["corrected", "repeated-conflict", "different"] as const)(
     }
     await runContentDedupeWorker(options)
     const roles = store.contentDedupe.roles()
-    // 即便一次有限补判确认了单向完整包含，新增的实际数字仍须作为独立报道保留。
-    expect(roles).toEqual([])
+    const collapsed = outcome === "corrected"
+    if (collapsed) {
+      expect(roles).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ kind: "merged", itemId: short.id, relatedEntryIds: [long.id] }),
+          expect.objectContaining({ kind: "keeper", itemId: long.id, relatedEntryIds: [short.id] }),
+        ]),
+      )
+      const keeper = roles.find((role) => role.kind === "keeper")!
+      expect(
+        processingApi(
+          store,
+          "GET",
+          `/processing/content-dedupe/entries/${keeper.inputSeq}/duplicates`,
+          undefined,
+        ),
+      ).toMatchObject({ total: 1 })
+    } else expect(roles).toEqual([])
     const expectedCalls = outcome === "different" ? 1 : 2
     expect(prompts).toHaveLength(expectedCalls)
     const rawCalls = records.filter((record) => record.callId)
@@ -231,8 +247,8 @@ it.each(["corrected", "repeated-conflict", "different"] as const)(
     ).toBe(true)
     expect(records.at(-1)).toMatchObject({
       stage: "semantic_dedupe",
-      parsed: { duplicate: false },
-      action: "保留双方原文",
+      parsed: { duplicate: collapsed },
+      action: collapsed ? "已记录重复关系及代表原文" : "保留双方原文",
     })
     expect(records.some((record) => record.stage === "event")).toBe(false)
     expect(prompts[1]?.includes("前次结果的文章身份或引文归属冲突") ?? false).toBe(
@@ -448,6 +464,21 @@ it("已读只作参考：优先保留最佳原文，不能把仍未读的代表�
     }).duplicate,
   ).toBe(false)
 })
+
+it.each(["first_contains_second", "second_contains_first"] as const)(
+  "只能沿已核实的包含方向持久化：%s",
+  (verdict) => {
+    const { tag, dedupe } = setup()
+    tag(entry("a"))
+    tag(entry("b"))
+    dedupe.plan(now)
+    const [pair] = dedupe.claim(now)
+    const [keep, hide] =
+      verdict === "first_contains_second" ? pair!.items : [...pair!.items].reverse()
+    dedupe.finish(pair!, { ...positive(pair!, hide, keep), verdict })
+    expect(dedupe.roles()).toEqual([])
+  },
+)
 
 it("RSS阅读全文预览和未核验图片不能冒充完整材料", () => {
   const { tag, dedupe } = setup()
