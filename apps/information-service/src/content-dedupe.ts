@@ -21,6 +21,7 @@ import type { SemanticDuplicateEvaluation } from "./semantic-dedupe"
 import { sqliteWriteTransaction } from "./sqlite-write"
 
 const VERSION = 1
+// Stable cache family: previously accepted equal pairs remain valid.
 export const CONTENT_DEDUPE_POLICY = "event-equivalent-v1"
 // 浏览器签名和官方列表修订均会使已有详细材料失效，读态不进入正文版本。
 const materialFields = [
@@ -832,7 +833,13 @@ export class ContentDedupeStore {
     const positive =
       valid &&
       evaluation?.status === "decided" &&
-      evaluation.verdict === "equivalent" &&
+      (evaluation.verdict === "equivalent" ||
+        (evaluation.verdict === "first_contains_second" &&
+          evaluation.keepEntryId === left.entry.id &&
+          evaluation.hideEntryId === right.entry.id) ||
+        (evaluation.verdict === "second_contains_first" &&
+          evaluation.keepEntryId === right.entry.id &&
+          evaluation.hideEntryId === left.entry.id)) &&
       evaluation.duplicate &&
       evaluation.confidence >= 0.85
     const keep = pair.items.find((item) => item.entry.id === evaluation?.keepEntryId)
@@ -850,7 +857,10 @@ export class ContentDedupeStore {
       keep.seq !== hide.seq &&
       ((contentDedupeCoverage(pair.items, keep.entry.id, hide.entry.id) &&
         !pair.items.some((item) => insufficientDedupeText(item.material?.content ?? ""))) ||
-        (currentLeft && currentRight && this.sameVerifiedPhotos(currentLeft, currentRight))),
+        (evaluation?.verdict === "equivalent" &&
+          currentLeft &&
+          currentRight &&
+          this.sameVerifiedPhotos(currentLeft, currentRight))),
     )
     const updated = this.db
       .prepare(

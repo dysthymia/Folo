@@ -24,6 +24,7 @@ const entryRoleSchema = z
     storyTitle: z.string().nullable(),
     // 新服务提供材料计数；旧服务仍可不返回，避免升级期间丢弃整个角色投影。
     materialCount: z.number().int().nonnegative().optional(),
+    sameOriginal: z.literal(true).optional(),
     // 预览仅含前几篇的元信息，旧服务缺省时仍可使用浏览器已有条目。
     relatedEntryPreviews: z
       .array(

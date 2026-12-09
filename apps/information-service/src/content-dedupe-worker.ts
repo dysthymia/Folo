@@ -53,13 +53,13 @@ export function contentDedupeReadingPolicy(
 ): SemanticDuplicateEvaluation {
   if (!result.duplicate) return result
   const hide = pair.items.find((item) => item.entry.id === result.hideEntryId)
-  if (result.verdict === "equivalent" && hide?.entry.read === false) return result
+  if (hide?.entry.read === false) return result
   return {
     ...result,
     duplicate: false,
     keepEntryId: null,
     hideEntryId: null,
-    reason: "存在新增信息或最佳原文仍未读，保留双方原文。",
+    reason: "拟折叠的原文已读或读态未知，保留双方原文。",
   }
 }
 
