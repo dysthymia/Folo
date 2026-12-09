@@ -1,5 +1,6 @@
 import {
   entryProcessingRoleActions,
+  isEntryHiddenByProcessingRole,
   resolveEntryProcessingRole,
 } from "@follow/store/entry/processing-role"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -114,6 +115,56 @@ describe("processing role client", () => {
       kind: "restored",
     })
   })
+  it("同一原帖角色不阻断常规重复组的列表更新", async () => {
+    account.local = true
+    vi.mocked(oneTimeToken.generate).mockResolvedValue({ data: { token: "once" } } as Awaited<
+      ReturnType<typeof oneTimeToken.generate>
+    >)
+    const base = { engine: "content-tags", reason: null, storyId: null, storyTitle: null }
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              version: "mixed-roles",
+              roles: [
+                {
+                  ...base,
+                  itemId: "x-mirror",
+                  inputSeq: 1,
+                  kind: "merged",
+                  relatedEntryIds: ["x-original"],
+                  sameOriginal: true,
+                },
+                {
+                  ...base,
+                  itemId: "short",
+                  inputSeq: 2,
+                  kind: "merged",
+                  relatedEntryIds: ["full"],
+                },
+                {
+                  ...base,
+                  itemId: "full",
+                  inputSeq: 3,
+                  kind: "keeper",
+                  relatedEntryIds: ["short"],
+                },
+              ],
+            }),
+          ),
+      ),
+    )
+    await syncServiceProcessingRoles()
+    expect(
+      ["x-mirror", "x-original", "short", "full"].filter(
+        (id) => !isEntryHiddenByProcessingRole(id, { localDedupe: false }),
+      ),
+    ).toEqual(["x-original", "full"])
+    expect(resolveEntryProcessingRole("full")?.relatedEntryIds).toEqual(["short"])
+  })
+
   it("完整角色响应中的轻量预览可验证并传递给列表缓存", () => {
     const preview = {
       itemId: "entry-b",
