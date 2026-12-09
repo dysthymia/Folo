@@ -53,11 +53,12 @@ export class ContentOriginalReads {
   }
 
   known(owner: string, sourceKey: string, id: string): boolean | null | undefined {
-    // Feed 与 List 可能是同一原文的镜像；邮箱条目单独核对。
+    // Look up this article's mirrors before filtering confirmed receipts. The due-date
+    // index would scan all of the owner's confirmed articles on every lookup.
     if (!/^(?:feed|list|inbox)\//u.test(sourceKey) || !/^\d+$/u.test(id)) return undefined
     const row = this.db
       .prepare(
-        `SELECT i.read_state FROM content_read_checks c JOIN content_tag_items i
+        `SELECT i.read_state FROM content_read_checks c INDEXED BY content_read_identity JOIN content_tag_items i
       USING(owner_id,source_key,item_id) WHERE c.owner_id=? AND c.item_id=? AND c.checked_at>0
       AND (c.source_key LIKE 'inbox/%')=? ORDER BY c.sync_id DESC,c.checked_at DESC LIMIT 1`,
       )

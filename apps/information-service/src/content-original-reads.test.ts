@@ -54,6 +54,18 @@ const delta = (
 ) => ({ cursor, changes, reset: false, more: false })
 
 describe("原文读态校准", () => {
+  it("按账号和条目标识定位读态，不扫描同账号全部已核实条目", () => {
+    const { db, reads } = fixture()
+    const prepare = vi.spyOn(db, "prepare")
+    reads.known("one", "feed/a", "101")
+    const [[query]] = prepare.mock.calls
+    prepare.mockRestore()
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${query}`).all("one", "101", 0)
+    expect(plan.map((row) => row.detail)).toContainEqual(
+      expect.stringContaining("content_read_identity (owner_id=? AND item_id=?)"),
+    )
+  })
+
   it("按官方列表修复历史，再应用跨端已读与改回未读；过期前台和在途列表都不能覆盖", async () => {
     const { add, states, reads, tags, owner, switchOwner } = fixture()
     const feed = add("101"),
