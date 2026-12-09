@@ -103,6 +103,54 @@ describe("published local filter mirror", () => {
     expect(isEntryBlockedByLocalActions("entry")).toBe(true)
   })
 
+  it("规则轮询复用同一快照，离线副本缺失时修复，来源标签变化时重新发布", () => {
+    const snapshot = { ownerId: "owner", ruleSet: config(), sourceTags: [] }
+    setPublishedLocalFilters(snapshot)
+    const initial = usePublishedLocalFilterStore.getState()
+    setPublishedLocalFilters(structuredClone(snapshot))
+    expect(usePublishedLocalFilterStore.getState()).toBe(initial)
+    expect(storage.setItem).toHaveBeenCalledTimes(1)
+
+    cache.clear()
+    setPublishedLocalFilters(snapshot)
+    expect(usePublishedLocalFilterStore.getState()).toBe(initial)
+    expect(storage.setItem).toHaveBeenCalledTimes(2)
+
+    setPublishedLocalFilters({ ...snapshot, sourceTags: [{ sourceKey: "feed/1", tagIds: ["t"] }] })
+    expect(usePublishedLocalFilterStore.getState().revision).toBe(initial.revision + 1)
+  })
+
+  it("X 专用动作只匹配完整的 X 材料，混合规则仍独立执行普通动作", () => {
+    const ruleSet = config("dim")
+    const rule = ruleSet.rules[0]!
+    rule.actions = [{ type: "local_filter", mode: "dim", reviewMedia: "x_post" }]
+    rule.when = {
+      anyOf: [{ allOf: [{ field: "entry_content", operator: "contains", value: "命中" }] }],
+    }
+    const original = {
+      contextId: "entry",
+      source_id: "feed/1",
+      get entry_content(): string {
+        throw new Error("unused original")
+      },
+    }
+    expect(evaluatePublishedLocalFilters(ruleSet, original).matchedRuleIds).toEqual([])
+    const xText = { contextId: "entry", source_id: "feed/1", entry_content: "命中" }
+    expect(evaluatePublishedLocalFilters(ruleSet, original, xText)).toMatchObject({
+      dimmed: true,
+      blocked: false,
+    })
+
+    rule.actions.push({ type: "local_filter", mode: "block" })
+    expect(evaluatePublishedLocalFilters(ruleSet, xText)).toMatchObject({
+      blocked: true,
+      dimmed: false,
+    })
+    expect(
+      evaluatePublishedLocalFilters(ruleSet, { ...xText, entry_content: "普通内容" }, xText),
+    ).toMatchObject({ blocked: false, dimmed: true })
+  })
+
   it("发布后直接接入既有屏蔽和标记已读链路，block 优先于 silence", () => {
     const ruleSet = config("silence")
     setPublishedLocalFilters({ ownerId: "owner", ruleSet })

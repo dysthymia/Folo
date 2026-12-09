@@ -120,8 +120,13 @@ export const usePublishedLocalFilterStore = createZustandStore<{
 
 export const setPublishedLocalFilters = (snapshot: PublishedLocalFilterSnapshot): void => {
   const next = structuredClone(parseSnapshot(snapshot))
-  // 必须先持久化；失败会向上传递，调用者此时必须保留旧规则，不能完成升级停用。
-  getStorage()?.setItem(cacheKey(snapshot.ownerId), JSON.stringify(next))
+  const serialized = JSON.stringify(next)
+  const storage = getStorage()
+  const key = cacheKey(snapshot.ownerId)
+  // Keep the offline copy durable before notifying readers, even after another tab removed it.
+  if (storage && storage.getItem(key) !== serialized) storage.setItem(key, serialized)
+  // An unchanged poll should preserve entry match caches and all subscribed unread counts.
+  if (JSON.stringify(usePublishedLocalFilterStore.getState().snapshot) === serialized) return
   usePublishedLocalFilterStore.setState((state) => ({
     snapshot: next,
     revision: state.revision + 1,
@@ -159,15 +164,20 @@ export const evaluatePublishedLocalFilters = (
   let dimmed = false
   const matchedRuleIds: string[] = []
   for (const rule of ruleSet.rules) {
-    if (!rule.enabled || !rule.actions.some((action) => action.type === "local_filter")) continue
-    // 元数据未知时不执行动作；媒体复核专属动作只接受本地已知完整的纯文本。
-    const state = matchConditions(rule.when, input).state
+    if (!rule.enabled) continue
+    let matchesOriginal: boolean | undefined
+    let matchesXText: boolean | undefined
     let matched = false
     for (const action of rule.actions) {
       if (action.type !== "local_filter") continue
       if (action.reviewMedia === "x_post") {
-        if (!xTextInput || matchConditions(rule.when, xTextInput).state !== "match") continue
-      } else if (state !== "match") continue
+        if (!xTextInput) continue
+        matchesXText ??= matchConditions(rule.when, xTextInput).state === "match"
+        if (!matchesXText) continue
+      } else {
+        matchesOriginal ??= matchConditions(rule.when, input).state === "match"
+        if (!matchesOriginal) continue
+      }
       matched = true
       blocked ||= action.mode === "block"
       silenced ||= action.mode === "silence"
