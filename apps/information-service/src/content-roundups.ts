@@ -31,8 +31,8 @@ import type {
 import type { ContentTag, ContentTagEntry } from "./content-tags"
 import {
   CONTENT_TAG_READ_WINDOW_MS,
-  contentTagDisplayLabels,
   contentTagEligible,
+  storedContentTagDisplayLabels,
 } from "./content-tags"
 import type { SourceEntry } from "./folo"
 import type { GeneratedStoryItem } from "./generated-feeds"
@@ -513,13 +513,14 @@ export class ContentRoundupStore {
     }))
     const rows = this.db
       .prepare(
-        `SELECT t.labels,p.section,p.entity_labels,CASE WHEN rc.checked_at<0 THEN NULL ELSE t.read_state END AS read_state,
+        `SELECT t.labels,p.section,p.entity_labels,d.labels AS display_labels,CASE WHEN rc.checked_at<0 THEN NULL ELSE t.read_state END AS read_state,
          CASE WHEN json_extract(ref.value,'$.needsExcerpt') THEN substr(json_extract(t.payload,'$.roundupMaterial.excerpt'),1,150) END AS excerpt
          FROM json_each(?) AS ref
          LEFT JOIN content_tag_items t ON t.owner_id=? AND t.status='ready'
            AND t.source_key=json_extract(ref.value,'$.sourceKey') AND t.item_id=json_extract(ref.value,'$.id')
          LEFT JOIN content_tag_roundup_profiles p ON p.owner_id=t.owner_id AND p.identity_key=t.identity_key AND p.fingerprint=t.fingerprint
            AND (p.event_state IS NULL OR p.event_material_version=json_extract(t.payload,'$.roundupMaterial.version'))
+         LEFT JOIN content_tag_display_labels d ON d.owner_id=t.owner_id AND d.identity_key=t.identity_key AND d.fingerprint=t.fingerprint
          LEFT JOIN content_read_checks rc ON rc.owner_id=t.owner_id AND rc.source_key=t.source_key AND rc.item_id=t.item_id
          ORDER BY ref.key`,
       )
@@ -563,7 +564,7 @@ export class ContentRoundupStore {
           read: row?.read_state == null ? null : row.read_state === 1,
           ...(keeper && sourceIds.has(keeper) ? { duplicateOf: keeper } : {}),
           ...(row?.section ? { section: String(row.section) } : {}),
-          labels: contentTagDisplayLabels(narrow, entities),
+          labels: storedContentTagDisplayLabels(row?.display_labels, narrow, entities),
         }
       }),
     }

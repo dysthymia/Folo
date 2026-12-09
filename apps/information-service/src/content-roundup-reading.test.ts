@@ -68,6 +68,8 @@ it("汇总在时间线折叠成员并同步已读，独立卡片可阅读、收�
           },
         },
         { id: "cte_123456789012345678901234", name: "长征十二号首飞" },
+        false,
+        id === "2" ? { primary: "火箭运载能力", detail: null } : undefined,
       )
       return job!.fingerprint
     }
@@ -151,7 +153,10 @@ it("汇总在时间线折叠成员并同步已读，独立卡片可阅读、收�
             title,
             sourceTitle: "科技新闻",
             description: "这篇原文的简介",
-            labels: [{ id: expect.stringMatching(/^ct_/u), name: "长征十二号首飞" }],
+            labels:
+              title === "发射时间"
+                ? [{ id: expect.stringMatching(/^ct_/u), name: "长征十二号首飞" }]
+                : [{ id: expect.stringMatching(/^ctv_/u), name: "火箭运载能力" }],
           }),
         ),
       ),
@@ -182,7 +187,9 @@ it("汇总在时间线折叠成员并同步已读，独立卡片可阅读、收�
     expect(
       reviewed?.sources.find((source) => source.id === "1")?.labels.map((tag) => tag.name),
     ).toEqual(["长征十二号首飞", "发射窗口"])
-    expect(reviewed?.sources.find((source) => source.id === "2")?.labels).toHaveLength(1)
+    expect(
+      reviewed?.sources.find((source) => source.id === "2")?.labels.map((tag) => tag.name),
+    ).toEqual(["火箭运载能力"])
     expect(store.contentRoundups.readerState(item.id)).toMatchObject({
       read: true,
       collected: true,

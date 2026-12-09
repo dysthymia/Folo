@@ -129,7 +129,54 @@ export const contentTagRefsSchema = z
   .array(contentTagEntrySchema.pick({ id: true, sourceKey: true }))
   .max(100)
 export type ContentTag = { id: string; name: string; kind?: "person" | "organization" }
-// 实体与内容标签使用各自的 ID，同名时阅读页与原文接口只展示一次。
+const readingLabelName = z.string().trim().min(1).max(32)
+export const readingLabelSelection = z
+  .object({
+    primary: readingLabelName.nullable(),
+    detail: z
+      .object({ name: readingLabelName, quote: z.string().trim().min(6).max(160) })
+      .strict()
+      .nullable(),
+  })
+  .strict()
+type ReadingLabelSelection = z.infer<typeof readingLabelSelection>
+
+// A second chip needs an independently useful detail that can be located in the material read.
+function selectReadingLabels(
+  owner: string,
+  choice: ReadingLabelSelection,
+  entities: readonly string[],
+  material: () => readonly string[],
+): ContentTag[] {
+  const reserved = new Set(entities.map(nameKey).filter(Boolean))
+  const result: ContentTag[] = []
+  const add = (raw: string) => {
+    const name = text(raw)
+    const key = nameKey(name)
+    if (!key || reserved.has(key)) return
+    reserved.add(key)
+    result.push({ id: `ctv_${hash([owner, key]).slice(0, 24)}`, name })
+  }
+  if (choice.primary) add(choice.primary)
+  if (result.length && choice.detail) {
+    const quote = text(choice.detail.quote)
+    if (material().some((part) => text(part).includes(quote))) add(choice.detail.name)
+  }
+  return result
+}
+
+// Explicitly empty display labels are not the same as a legacy result without display labels.
+export function storedContentTagDisplayLabels(
+  stored: SQLOutputValue | undefined,
+  narrow: ContentTag[],
+  entities: ContentTag[],
+): ContentTag[] {
+  return stored == null
+    ? contentTagDisplayLabels(narrow, entities)
+    : (JSON.parse(String(stored)) as ContentTag[])
+}
+
+// Legacy entity chips remain readable without reprocessing old entries.
 export function contentTagDisplayLabels(
   narrow: ContentTag[],
   entities: ContentTag[],
@@ -233,6 +280,10 @@ export class ContentTagStore {
       CREATE INDEX IF NOT EXISTS content_tag_queue ON content_tag_items(owner_id,status,updated_at);
       CREATE INDEX IF NOT EXISTS content_tag_oldest_pending ON content_tag_items(owner_id,status,read_state,published_at,item_id);
       CREATE INDEX IF NOT EXISTS content_tag_exact ON content_tag_items(owner_id,identity_key,fingerprint,status);
+      CREATE TABLE IF NOT EXISTS content_tag_display_labels (
+        owner_id TEXT NOT NULL, identity_key TEXT NOT NULL, fingerprint TEXT NOT NULL, labels TEXT NOT NULL,
+        PRIMARY KEY(owner_id,identity_key,fingerprint)
+      );
       CREATE TABLE IF NOT EXISTS content_tag_safe_retries (
         owner_id TEXT NOT NULL, identity_key TEXT NOT NULL, fingerprint TEXT NOT NULL,
         failure_count INTEGER NOT NULL, retry_at INTEGER,
@@ -285,10 +336,12 @@ export class ContentTagStore {
   query(refs: readonly Pick<ContentTagEntry, "id" | "sourceKey">[]): ContentTagView[] {
     const owner = this.ownerId()
     // 原文接口按当前指纹附上实体；标签成员表仍仅包含去重和综述所需的一至两个窄标签。
-    const lookup = this.db.prepare(`SELECT i.status,i.labels,i.payload,p.entity_labels,
+    const lookup = this.db
+      .prepare(`SELECT i.status,i.labels,i.payload,p.entity_labels,d.labels AS display_labels,
       CASE WHEN p.event_state IN ('event','none') AND p.event_material_version IS NOT json_extract(i.payload,'$.roundupMaterial.version')
         THEN 'pending' ELSE p.event_state END AS event_state
       FROM content_tag_items i LEFT JOIN content_tag_roundup_profiles p
+      USING(owner_id,identity_key,fingerprint) LEFT JOIN content_tag_display_labels d
       USING(owner_id,identity_key,fingerprint) WHERE i.owner_id=? AND i.source_key=? AND i.item_id=?`)
     return refs.map(({ id, sourceKey }) => {
       const row = owner ? lookup.get(owner, sourceKey, id) : undefined
@@ -310,7 +363,11 @@ export class ContentTagStore {
         id,
         sourceKey,
         status: excluded ? "excluded" : row ? (String(row.status) as Status) : "missing",
-        labels: contentTagDisplayLabels(labels, entities),
+        labels: storedContentTagDisplayLabels(
+          !excluded && row?.status === "ready" ? row.display_labels : null,
+          labels,
+          entities,
+        ),
         ...(!excluded &&
           row?.status === "ready" &&
           row.event_state && { roundupState: row.event_state as EventState }),
@@ -939,6 +996,7 @@ export class ContentTagStore {
     // 兼容现行恢复任务的布尔参数和旧候选直接提供的事件分组凭据。
     groupOrRetry?: BoundEvent | boolean,
     retryBeforeStart = false,
+    display?: ReadingLabelSelection,
   ) {
     const eventGroup = typeof groupOrRetry === "object" ? groupOrRetry : undefined
     const retryableBeforeStart = typeof groupOrRetry === "boolean" ? groupOrRetry : retryBeforeStart
@@ -969,9 +1027,32 @@ export class ContentTagStore {
     let eventRecord: (() => ArticleRecordWrite) | undefined
     this.db.exec("SAVEPOINT content_tag_finish")
     try {
-      const entry = JSON.parse(String(current.payload)) as ContentTagEntry
+      const entry = JSON.parse(String(current.payload)) as IndexedTagEntry
       const eligible = this.canPrepare(entry)
       const labels = this.resolveLabels(job.owner, values ?? [])
+      const verifiedDisplay =
+        display && labels.length
+          ? selectReadingLabels(
+              job.owner,
+              display,
+              [...(roundup?.people ?? []), ...(roundup?.organizations ?? [])],
+              () => [
+                entry.title,
+                sourceText(entry.description ?? ""),
+                entry.roundupMaterial?.version === job.roundupMaterial?.version &&
+                job.roundupMaterial
+                  ? job.roundupMaterial.excerpt
+                  : sourceText(entry.content ?? ""),
+              ],
+            )
+          : undefined
+      if (verifiedDisplay)
+        this.db
+          .prepare(
+            `INSERT INTO content_tag_display_labels VALUES(?,?,?,?)
+            ON CONFLICT(owner_id,identity_key,fingerprint) DO UPDATE SET labels=excluded.labels`,
+          )
+          .run(job.owner, job.identity, job.fingerprint, JSON.stringify(verifiedDisplay))
       if (roundup && labels.length) {
         // 主题复用已有名称及人工别名；实体显式分型，稳定 ID 只用于原文展示。
         const currentMaterial = (JSON.parse(String(current.payload)) as IndexedTagEntry)
@@ -1129,7 +1210,7 @@ export class ContentTagStore {
             ? "已应用标签"
             : "未应用标签"
           : "规则范围变化，本次未展示",
-        parsed: { labels, recovery: job.retryAt !== undefined },
+        parsed: { labels, displayLabels: verifiedDisplay, recovery: job.retryAt !== undefined },
         reason: !labels.length
           ? retryableBeforeStart
             ? "启动模型前资源不足，按现有策略安排补领"
@@ -1179,13 +1260,14 @@ export class ContentTagStore {
       roundup?: ContentRoundupClassification
       retryableBeforeStart?: boolean
       eventGroup?: BoundEvent
+      display?: ReadingLabelSelection
     }[],
   ) {
     if (!results.length) return
     // 任何一篇导致整波回滚时，均不能留下“已应用”的日志。
     sqliteWriteTransaction(this.db, () => {
-      for (const { job, labels, roundup, eventGroup, retryableBeforeStart } of results)
-        this.finish(job, labels, roundup, eventGroup, retryableBeforeStart)
+      for (const { job, labels, roundup, eventGroup, retryableBeforeStart, display } of results)
+        this.finish(job, labels, roundup, eventGroup, retryableBeforeStart, display)
     })
   }
 

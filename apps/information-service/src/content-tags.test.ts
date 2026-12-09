@@ -4,6 +4,8 @@ import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, it, vi } from "vitest"
 
 import { AIConfigStore } from "./ai-config"
+import type { CodexJsonOptions } from "./codex"
+import { ContentDedupeStore } from "./content-dedupe"
 import type { ContentTagEntry } from "./content-tags"
 import { CONTENT_TAG_VERSION, contentTagEligible, ContentTagStore } from "./content-tags"
 import { contentTagsPrompt, runContentTagWorker } from "./content-tags-worker"
@@ -324,7 +326,7 @@ describe("独立内容标签缓存和候选范围", () => {
     await runContentTagWorker(options)
     expect(calls).toBe(1)
     expect(tags.query([entry("one")])[0]?.status).toBe("ready")
-    expect(contentTagsPrompt([], [])).toContain("只做标签")
+    expect(contentTagsPrompt([], [])).toContain("不评定读态或生成摘要、去重决定、综述")
   })
 
   it("人工校正不连带改名共享标签的其他文章，索引与缓存直接复用", () => {
@@ -376,5 +378,150 @@ describe("独立内容标签缓存和候选范围", () => {
     expect(
       tags.query([{ id: "one", sourceKey: "list/another" }])[0]?.labels.map((label) => label.name),
     ).toEqual(["奥特曼访谈"])
+  })
+})
+
+describe("separate labels for reading", () => {
+  it("persists display independently, shares it across copies, and never indexes it for comparisons", () => {
+    const { tags, db } = setup()
+    const dedupe = new ContentDedupeStore(db, () => "owner")
+    const article = entry("task", {
+      title: "Gemini Task expands availability",
+      description: "免费额度允许每天创建五项后台任务。此处另有可复现的调度示例。",
+    })
+    const mirror = { ...article, sourceKey: "list/test" }
+    const comparisonOnly = entry("repeat", { title: "Gemini 后台任务扩大开放范围简讯" })
+    const displayOnly = entry("tutorial", { title: "如何设置跨工具的 AI 定时任务" })
+    tags.enqueue([article, mirror, comparisonOnly, displayOnly], now)
+    tags.finishWave(
+      tags.claim(now).map((job) => ({
+        job,
+        labels: [
+          {
+            id: null,
+            name: job.entry.id === "tutorial" ? "定时运行工作流" : "Gemini Task 本次扩区",
+          },
+        ],
+        roundup: { topic: null, section: null, people: [], organizations: ["Google", "Gemini"] },
+        display:
+          job.entry.id === "task"
+            ? {
+                primary: "Gemini Task · 开放与额度",
+                detail: { name: "AI 定时任务", quote: "此处另有可复现的调度示例" },
+              }
+            : { primary: "AI 定时任务", detail: null },
+      })),
+    )
+    const names = (value: ContentTagEntry) => tags.query([value])[0]!.labels.map(({ name }) => name)
+    expect(names(article)).toEqual(["Gemini Task · 开放与额度", "AI 定时任务"])
+    expect(names(mirror)).toEqual(names(article))
+    expect(names(comparisonOnly)).toEqual(names(displayOnly))
+    expect(
+      db
+        .prepare("SELECT name FROM content_tag_labels ORDER BY name")
+        .all()
+        .map((row) => row.name),
+    ).toEqual(["Gemini Task 本次扩区", "定时运行工作流"])
+    dedupe.plan(now)
+    expect(dedupe.claim(now).map(({ items }) => items.map(({ entry }) => entry.id))).toEqual([
+      ["repeat", "task"],
+    ])
+    expect(
+      db
+        .prepare("SELECT DISTINCT read_state FROM content_tag_items")
+        .all()
+        .map((row) => row.read_state),
+    ).toEqual([0])
+
+    const changed = { ...article, title: "Gemini Task revokes the initial offer" }
+    expect(tags.enqueue([changed], now)[0]).toMatchObject({ status: "pending", labels: [] })
+    expect(names(mirror)).toEqual(["Gemini Task · 开放与额度", "AI 定时任务"])
+  })
+
+  it("drops unsupported detail and distinguishes an intentional empty display from legacy rows", () => {
+    const { tags } = setup()
+    tags.enqueue([entry("thin"), entry("none"), entry("legacy")], now)
+    for (const job of tags.claim(now))
+      tags.finish(
+        job,
+        [{ id: null, name: "内部事件" }],
+        { topic: null, section: null, people: [], organizations: ["Gemini"] },
+        undefined,
+        false,
+        job.entry.id === "thin"
+          ? { primary: "Gemini · 公告", detail: { name: "新判决", quote: "正文从未支持这条更正" } }
+          : job.entry.id === "none"
+            ? { primary: "Gemini", detail: null }
+            : undefined,
+      )
+    expect(
+      tags
+        .query([entry("thin"), entry("none"), entry("legacy")])
+        .map((item) => item.labels.map(({ name }) => name)),
+    ).toEqual([["Gemini · 公告"], [], ["内部事件", "Gemini"]])
+  })
+
+  it("passes the strict display contract through the normal worker without another model call", async () => {
+    const { tags } = setup()
+    const article = entry("tutorial", {
+      title: "如何安排 AI 定时任务",
+      description: "选中要执行的脚本后，设为每天早上九点运行。",
+    })
+    const legacy = entry("z-legacy", { title: "没有有效展示标签的公告" })
+    tags.enqueue([article, legacy], now)
+    const aiConfig = new AIConfigStore("/tmp/folo-test-no-config.json")
+    vi.spyOn(aiConfig, "read").mockResolvedValue({ provider: "codex", model: "test" })
+    vi.spyOn(aiConfig, "execution").mockResolvedValue(undefined)
+    let calls = 0
+    const execute = async <T>(options: CodexJsonOptions<T>) => {
+      calls++
+      const raw = {
+        items: [
+          {
+            key: "0",
+            labels: [{ id: null, name: "Gemini Task 定时工作流" }],
+            display: {
+              primary: "AI 定时任务",
+              detail: { name: "脚本调度", quote: "设为每天早上九点运行" },
+            },
+            roundup: {
+              topic: null,
+              section: null,
+              people: [],
+              organizations: [],
+              event: null,
+              reading: null,
+              needsEvidence: false,
+            },
+          },
+          {
+            key: "1",
+            labels: [{ id: null, name: "旧式候选标签" }],
+            display: { primary: "x".repeat(50), detail: null },
+            roundup: { topic: null, section: null, people: [], organizations: [] },
+          },
+        ],
+      }
+      expect(JSON.stringify(options.schema)).toContain('"display"')
+      expect(options.prompt).toContain("不参与后台搜索候选、汇总或读态规则")
+      if (!options.validate?.(raw)) throw new Error("Invalid worker fixture")
+      return { result: raw, model: "test", durationMs: 1, toolCalls: 0, usage: null }
+    }
+    await runContentTagWorker({
+      tags,
+      aiConfig,
+      execute,
+      runtimeDir: "/unused",
+      signal: new AbortController().signal,
+    })
+    expect(calls).toBe(1)
+    expect(tags.query([legacy])[0]).toMatchObject({
+      status: "ready",
+      labels: [{ name: "旧式候选标签" }],
+    })
+    expect(tags.query([article])[0]?.labels.map(({ name }) => name)).toEqual([
+      "AI 定时任务",
+      "脚本调度",
+    ])
   })
 })
