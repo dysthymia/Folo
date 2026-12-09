@@ -10,6 +10,7 @@ import type { ContentAutomationPolicy } from "./content-automation-policy"
 import { ContentOriginalReads } from "./content-original-reads"
 import type { ReadingEvidence } from "./content-reading-evidence"
 import { readingEvidence } from "./content-reading-evidence"
+import { readingLabelPresetMatches, readingLabelQuote } from "./content-reading-labels"
 import type {
   BoundEvent,
   ConfirmedRoundupBasis,
@@ -132,16 +133,14 @@ export type ContentTag = { id: string; name: string; kind?: "person" | "organiza
 const readingLabelName = z.string().trim().min(1).max(32)
 export const readingLabelSelection = z
   .object({
+    presets: readingLabelPresetMatches.optional(),
     primary: readingLabelName.nullable(),
-    detail: z
-      .object({ name: readingLabelName, quote: z.string().trim().min(6).max(160) })
-      .strict()
-      .nullable(),
+    detail: z.object({ name: readingLabelName, quote: readingLabelQuote }).strict().nullable(),
   })
   .strict()
 type ReadingLabelSelection = z.infer<typeof readingLabelSelection>
 
-// A second chip needs an independently useful detail that can be located in the material read.
+// Presets take precedence once grounded in the material. The free-form path also supports older replies.
 function selectReadingLabels(
   owner: string,
   choice: ReadingLabelSelection,
@@ -157,11 +156,19 @@ function selectReadingLabels(
     reserved.add(key)
     result.push({ id: `ctv_${hash([owner, key]).slice(0, 24)}`, name })
   }
-  if (choice.primary) add(choice.primary)
-  if (result.length && choice.detail) {
-    const quote = text(choice.detail.quote)
-    if (material().some((part) => text(part).includes(quote))) add(choice.detail.name)
+  let parts: string[] | undefined
+  const supported = (quote: string) => {
+    const literal = text(quote)
+    parts ??= material().map(text)
+    return !literal.includes("[…]") && parts.some((part) => part.includes(literal))
   }
+  for (const match of choice.presets ?? []) {
+    if (supported(match.quote)) add(match.name)
+  }
+  if (result.length) return result
+
+  if (choice.primary) add(choice.primary)
+  if (result.length && choice.detail && supported(choice.detail.quote)) add(choice.detail.name)
   return result
 }
 

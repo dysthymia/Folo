@@ -461,14 +461,18 @@ describe("separate labels for reading", () => {
     ).toEqual([["Gemini · 公告"], [], ["内部事件", "Gemini"]])
   })
 
-  it("passes the strict display contract through the normal worker without another model call", async () => {
-    const { tags } = setup()
-    const article = entry("tutorial", {
+  it("prefers grounded presets and keeps free-form tags for unmatched articles in one worker call", async () => {
+    const { tags, db } = setup()
+    const article = entry("a-tutorial", {
       title: "如何安排 AI 定时任务",
-      description: "选中要执行的脚本后，设为每天早上九点运行。",
+      description:
+        "选中要执行的脚本后，设为每天早上九点运行。连续运行一周，只有网络故障时漏跑一次。",
     })
+    const fallback = entry("b-recruiting", { title: "Binance at BBW announces job openings" })
+    const airdrop = entry("c-airdrop", { title: "Ethena S6 空投已开放领取并公布快照" })
+    const unresolved = entry("d-unresolved", { title: "有人猜测这个代币的后续安排" })
     const legacy = entry("z-legacy", { title: "没有有效展示标签的公告" })
-    tags.enqueue([article, legacy], now)
+    tags.enqueue([article, fallback, airdrop, unresolved, legacy], now)
     const aiConfig = new AIConfigStore("/tmp/folo-test-no-config.json")
     vi.spyOn(aiConfig, "read").mockResolvedValue({ provider: "codex", model: "test" })
     vi.spyOn(aiConfig, "execution").mockResolvedValue(undefined)
@@ -481,8 +485,12 @@ describe("separate labels for reading", () => {
             key: "0",
             labels: [{ id: null, name: "Gemini Task 定时工作流" }],
             display: {
-              primary: "AI 定时任务",
-              detail: { name: "脚本调度", quote: "设为每天早上九点运行" },
+              presets: [
+                { name: "AI 工作流与教程", quote: "设为每天早上九点运行" },
+                { name: "AI 工具实测", quote: "连续运行一周，只有网络故障时漏跑一次" },
+              ],
+              primary: "这项自主标签不应覆盖固定命中",
+              detail: null,
             },
             roundup: {
               topic: null,
@@ -496,13 +504,46 @@ describe("separate labels for reading", () => {
           },
           {
             key: "1",
+            labels: [{ id: null, name: "Binance BBW 现场招聘" }],
+            display: { presets: [], primary: "加密行业招聘", detail: null },
+            roundup: { topic: null, section: null, people: [], organizations: [] },
+          },
+          {
+            key: "2",
+            labels: [{ id: null, name: "Ethena S6 公布快照和开放领取" }],
+            display: {
+              presets: [
+                { name: "区块链空投", quote: "空投已开放领取并公布快照" },
+                { name: "区块链代币价格", quote: "代币价格上涨了百分之二十" },
+              ],
+              primary: null,
+              detail: null,
+            },
+            roundup: { topic: null, section: null, people: [], organizations: [] },
+          },
+          {
+            key: "3",
+            labels: [{ id: null, name: "某代币后续安排猜测" }],
+            display: {
+              presets: [{ name: "区块链空投", quote: "公布了领取地址以及快照日期" }],
+              primary: "代币社区讨论",
+              detail: null,
+            },
+            roundup: { topic: null, section: null, people: [], organizations: [] },
+          },
+          {
+            key: "4",
             labels: [{ id: null, name: "旧式候选标签" }],
-            display: { primary: "x".repeat(50), detail: null },
+            display: { presets: [], primary: "x".repeat(50), detail: null },
             roundup: { topic: null, section: null, people: [], organizations: [] },
           },
         ],
       }
-      expect(JSON.stringify(options.schema)).toContain('"display"')
+      const schema = JSON.stringify(options.schema)
+      expect(schema).toContain('"presets"')
+      expect(schema).toContain('"区块链空投"')
+      expect(schema).not.toContain('"区块链空投资格与领取"')
+      expect(options.prompt).toContain("没有固定标签适合时")
       expect(options.prompt).toContain("不参与后台搜索候选、汇总或读态规则")
       if (!options.validate?.(raw)) throw new Error("Invalid worker fixture")
       return { result: raw, model: "test", durationMs: 1, toolCalls: 0, usage: null }
@@ -519,9 +560,27 @@ describe("separate labels for reading", () => {
       status: "ready",
       labels: [{ name: "旧式候选标签" }],
     })
-    expect(tags.query([article])[0]?.labels.map(({ name }) => name)).toEqual([
-      "AI 定时任务",
-      "脚本调度",
+    expect(
+      tags
+        .query([article, fallback, airdrop, unresolved])
+        .map(({ labels }) => labels.map(({ name }) => name)),
+    ).toEqual([
+      ["AI 工作流与教程", "AI 工具实测"],
+      ["加密行业招聘"],
+      ["区块链空投"],
+      ["代币社区讨论"],
+    ])
+    expect(
+      db
+        .prepare("SELECT name FROM content_tag_labels ORDER BY name")
+        .all()
+        .map(({ name }) => name),
+    ).toEqual([
+      "Binance BBW 现场招聘",
+      "Ethena S6 公布快照和开放领取",
+      "Gemini Task 定时工作流",
+      "旧式候选标签",
+      "某代币后续安排猜测",
     ])
   })
 })
