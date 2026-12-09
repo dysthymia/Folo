@@ -224,6 +224,31 @@ describe("Notion 账号单向导入与对账", () => {
     )
     expect(previewNotionSourceImport(store, accounts).rows[0]?.status).toBe("not_in_plan")
   })
+  it("多个账号对账只流式扫描一次，不执行无范围正文读取", () => {
+    const store = fixture()
+    store.saveEntry({
+      id: "e",
+      sourceKey: feed.key,
+      title: "图片消息",
+      url: "https://x.com/example/status/1",
+      publishedAt: "2026-02-01T00:00:00Z",
+      read: false,
+      content: '<p>图表说明</p><img src="https://example/image">',
+      description: null,
+    })
+    const scan = vi.spyOn(store.automation, "scanInputs")
+    const inputs = store.automation.inputs.bind(store.automation)
+    vi.spyOn(store.automation, "inputs").mockImplementation((seqs) => {
+      if (!seqs) throw new Error("无范围读取正文")
+      return inputs(seqs)
+    })
+    const result = previewNotionSourceImport(store, [
+      { id: "n1", username: "example", tags: [] },
+      { id: "n2", username: "unknown", tags: [] },
+    ])
+    expect(result.rows.map((row) => row.status)).toEqual(["needs_context", "source_missing"])
+    expect(scan).toHaveBeenCalledTimes(1)
+  })
   it("Notion 清单分页读取，不查询逐篇内容；失败拒绝半份数据", async () => {
     const row = {
       id: "n",
