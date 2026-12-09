@@ -96,7 +96,7 @@ function NativeStoryContent({ className }: { className?: string }) {
   const roundup = !!storyId && isContentRoundup(storyId)
   const listRevision = reader?.selected?.kind === "story" ? reader.selected.revision : undefined
   const confirmRoundupRead = useCallback(
-    (revision: number) => {
+    (revision: number, bodyRead?: boolean) => {
       const target = reader?.mutationTarget
       if (
         !reader?.active ||
@@ -107,11 +107,13 @@ function NativeStoryContent({ className }: { className?: string }) {
         return
       // 深链正文和读态可并行完成；等待读态后，只确认实际展示的版本一次。
       acknowledgedRoundupRevisionRef.current = revision
-      if (
-        !(reader.deepState?.revision === revision && reader.deepState.read) &&
-        !(listRevision === revision && reader.selected?.read)
-      )
-        void reader.mutateItem({ ...target, revision }, { read: true })
+      // Prefer the receipt that accompanies this body over a potentially older list snapshot.
+      const read =
+        bodyRead ??
+        (reader.deepState?.revision === revision
+          ? reader.deepState.read
+          : listRevision === revision && reader.selected?.read)
+      if (!read) void reader.mutateItem({ ...target, revision }, { read: true })
     },
     [reader, storyId, listRevision],
   )

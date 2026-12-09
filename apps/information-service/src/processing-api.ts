@@ -51,9 +51,32 @@ import { sourceText } from "./service"
 import type { Store } from "./store"
 import { StoryCorrectionService } from "./story-corrections"
 import type { Story, StoryLink } from "./story-store"
+import { WebAuthError } from "./web-auth"
 
 const revision = z.number().int().nonnegative()
 const positiveInteger = z.number().int().positive()
+const storyStateChangeSchema = z
+  .object({
+    read: z.boolean().optional(),
+    collected: z.boolean().optional(),
+    revision: positiveInteger.optional(),
+  })
+  .strict()
+const storyStateBatchSchema = z
+  .object({
+    expectedOwnerId: z.string().min(1).max(300),
+    changes: z
+      .array(
+        storyStateChangeSchema
+          .extend({
+            storyId: z.string().min(1).max(300),
+          })
+          .refine((change) => change.read !== undefined || change.collected !== undefined),
+      )
+      .min(1)
+      .max(20),
+  })
+  .strict()
 const scheduleConfig = z
   .object({
     scope: scheduleScopeSchema.optional(),
@@ -544,19 +567,24 @@ export function processingApi(
       .parse(body)
     return { target: store.reading.locateGenerated(input.query, input) }
   }
+  if (path === "/processing/stories/reader-states" && method === "POST") {
+    const input = storyStateBatchSchema.parse(body)
+    if (owner(store) !== input.expectedOwnerId) throw new WebAuthError(403, "account_mismatch")
+    // Preserve order and report each receipt independently. An outer SQLite transaction
+    // would force a full roundup projection rebuild for every item in the batch.
+    return {
+      results: input.changes.map(({ storyId, ...change }) => {
+        try {
+          return { storyId, state: store.reading.generatedStoryState(storyId, change) }
+        } catch {
+          return { storyId, error: "write_failed" }
+        }
+      }),
+    }
+  }
   const storyReaderPath = /^\/processing\/stories\/([^/]+)\/reader-state$/.exec(path)
   if (storyReaderPath && (method === "POST" || method === "GET")) {
-    const changes =
-      method === "POST"
-        ? z
-            .object({
-              read: z.boolean().optional(),
-              collected: z.boolean().optional(),
-              revision: positiveInteger.optional(),
-            })
-            .strict()
-            .parse(body)
-        : undefined
+    const changes = method === "POST" ? storyStateChangeSchema.parse(body) : undefined
     return store.reading.generatedStoryState(storyReaderPath[1]!, changes)
   }
   if (path === "/schedule") {

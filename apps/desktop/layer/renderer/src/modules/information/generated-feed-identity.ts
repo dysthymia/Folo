@@ -6,6 +6,6 @@ export const generatedItemKey = (item: GeneratedReaderItem) =>
 
 export const isContentRoundup = (storyId: string) => storyId.startsWith("ctr_")
 
-// 汇总当前版本随成员变化；上一版自动标读不能覆盖新一版未读。
-export const roundupReadKey = (storyId: string, revision: number | undefined) =>
-  isContentRoundup(storyId) && revision !== undefined ? `story:${storyId}:${revision}` : null
+// Only a receipt for the displayed revision can shadow a fresh list response.
+export const storyReadKey = (storyId: string, revision: number | undefined) =>
+  revision !== undefined ? `story:${storyId}:${revision}` : null

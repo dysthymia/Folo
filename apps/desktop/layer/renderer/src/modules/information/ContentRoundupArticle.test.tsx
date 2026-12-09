@@ -123,7 +123,7 @@ describe("原生汇总正文", () => {
   it("从最新正文按篇呈现原资料、时间与安全的站外链接", async () => {
     mocks.load.mockResolvedValue(roundup)
     await render()
-    expect(mocks.load).toHaveBeenCalledWith(roundup.id, expect.any(AbortSignal))
+    expect(mocks.load).toHaveBeenCalledWith(roundup.id, expect.any(AbortSignal), mocks.owner)
     expect(host.querySelector("h1")?.textContent).toBe(roundup.title)
     expect(host.querySelectorAll("section")).toHaveLength(0)
     expect(host.querySelectorAll("li")).toHaveLength(3)

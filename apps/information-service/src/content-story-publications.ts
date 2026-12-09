@@ -12,6 +12,7 @@ export type ContentStoryReaderChanges = {
   revision?: number
 }
 export type ContentStoryReaderState = {
+  revision?: number
   storyId: string
   read: boolean
   collected: boolean
@@ -178,6 +179,7 @@ export class ContentStoryPublicationStore {
     }
     return {
       storyId: id,
+      revision: latest.revision,
       read: readRevision >= latest.revision,
       collected,
       collectedAt,

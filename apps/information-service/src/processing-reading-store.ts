@@ -445,7 +445,7 @@ export class ProcessingReadingStore {
       ownerId,
       stories,
       (query) => this.generatedProjection(query),
-      (item) => this.generatedLiveState(item),
+      (items) => this.generatedLiveStates(items),
       publications,
       roundups,
     )
@@ -776,20 +776,34 @@ export class ProcessingReadingStore {
   }
 
   // 快照资格只受显式纠错或来源撤回影响；后台模型新决定不能改变已经固定的行。
+  private generatedLiveStates(items: GeneratedReaderIdentity[]) {
+    const ids = items.flatMap((item) =>
+      item.kind === "story" && item.storyId.startsWith("ctr_") ? [item.storyId] : [],
+    )
+    const roundups = this.roundups?.snapshotReaderStates(ids)
+    const sources = new Map<string, boolean>()
+    const available = (key: string) => {
+      const cached = sources.get(key)
+      if (cached !== undefined) return cached
+      const active = this.sourceAvailable(key)
+      sources.set(key, active)
+      return active
+    }
+    return items.map((item) => {
+      if (item.kind !== "story" || !item.storyId.startsWith("ctr_"))
+        return this.generatedLiveState(item)
+      const state = roundups?.get(item.storyId)
+      return {
+        allowed: state?.revision === item.revision && item.sourceKeys.some(available),
+        restored: false,
+        read: state?.read ?? false,
+        collected: state?.collected ?? false,
+      }
+    })
+  }
+
   private generatedLiveState(item: GeneratedReaderIdentity) {
     if (item.kind === "story") {
-      if (item.storyId.startsWith("ctr_")) {
-        // 汇总显示当前成员。规则收窄或成员变化后，旧游标不能继续返回先前的标题和简介。
-        const state = this.roundups?.readerState(item.storyId)
-        return {
-          allowed:
-            state?.revision === item.revision &&
-            item.sourceKeys.some((key) => this.sourceAvailable(key)),
-          restored: false,
-          read: state?.read ?? false,
-          collected: state?.collected ?? false,
-        }
-      }
       if (item.storyId.startsWith("cts_")) {
         // 冻结列表也须尊重当前规则；历史正文可直链读取，但范围外不能继续占列表。
         const digest = this.publications?.isPublishedAllowed(item.storyId, item.revision)

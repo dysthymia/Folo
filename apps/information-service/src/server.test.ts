@@ -823,6 +823,65 @@ describe("information HTTP server", () => {
     expect((await request(path, { headers })).status).toBe(401)
     expect(authenticate).not.toHaveBeenCalled()
   })
+
+  it("汇总读态批次仅交换一次官方凭据并在写入前核验账号和发布号", async () => {
+    const path = "/information/v1/processing/stories/reader-states"
+    const write = vi
+      .spyOn(store.reading, "generatedStoryState")
+      .mockImplementation((storyId, changes) => ({
+        storyId,
+        read: changes?.read ?? false,
+        readRevision: changes?.read ? (changes.revision ?? 1) : 0,
+        collected: changes?.collected ?? false,
+        collectedAt: null,
+        hasImportantUpdate: false,
+        link: null,
+      }))
+    const body = {
+      expectedOwnerId: "test-owner",
+      changes: [
+        { storyId: "ctr_a", revision: 2, read: true },
+        { storyId: "ctr_b", collected: true },
+      ],
+    }
+    const submit = (headers: Record<string, string> = signedHeaders, payload = body) =>
+      request(path, { method: "POST", headers, body: payload })
+    vi.stubEnv("FOLO_INFORMATION_RELEASE_ID", "current")
+    try {
+      const local = await submit(await localHeaders())
+      expect(local.status).toBe(403)
+      expect(JSON.parse(local.body)).toEqual({ error: "local_read_only" })
+      const stale = await submit({ ...signedHeaders, "X-Folo-Local-Release": "stale" })
+      expect(stale.status).toBe(409)
+      expect(JSON.parse(stale.body)).toEqual({ error: "local_release_mismatch" })
+      expect(authenticate).not.toHaveBeenCalled()
+
+      const expired = await submit({ ...signedHeaders, "X-Folo-One-Time-Token": "expired" })
+      expect(expired.status).toBe(401)
+      const wrongOwner = await submit(signedHeaders, { ...body, expectedOwnerId: "old-owner" })
+      expect(wrongOwner.status).toBe(403)
+      expect(JSON.parse(wrongOwner.body)).toEqual({ error: "account_mismatch" })
+      expect(write).not.toHaveBeenCalled()
+      authenticate.mockClear()
+
+      const verified = await submit(signedHeaders)
+      expect(verified.status).toBe(200)
+      expect(authenticate).toHaveBeenCalledExactlyOnceWith("valid-one-time-token")
+      expect(write.mock.calls).toEqual([
+        ["ctr_a", { revision: 2, read: true }],
+        ["ctr_b", { collected: true }],
+      ])
+      expect(JSON.parse(verified.body)).toMatchObject({
+        results: [
+          { storyId: "ctr_a", state: { read: true } },
+          { storyId: "ctr_b", state: { collected: true } },
+        ],
+      })
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
   it("AI 试运行仍先检查同源登录，仅显式 trial 请求执行模型", async () => {
     const run = vi.spyOn(trial, "run").mockRejectedValue(new Error("model_failure"))
     const unauthorized = await request("/information/v1/rules/trial", {

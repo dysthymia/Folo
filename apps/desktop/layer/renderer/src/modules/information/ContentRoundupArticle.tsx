@@ -1,7 +1,7 @@
 import { usePrefetchEntryDetail } from "@follow/store/entry/hooks"
 import { useWhoami } from "@follow/store/user/hooks"
 import { isBizId } from "@follow/utils/utils"
-import { useEffect, useId, useMemo, useState } from "react"
+import { useEffect, useId, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 
 import { localAutomationChanged } from "~/modules/action/local-automation-events"
@@ -197,7 +197,7 @@ export function ContentRoundupArticle({
 }: {
   storyId: string
   listRevision?: number
-  onReady: (revision: number) => void
+  onReady: (revision: number, read?: boolean) => void
 }) {
   const owner = useWhoami()?.id
   const { t, i18n } = useTranslation("app")
@@ -209,6 +209,7 @@ export function ContentRoundupArticle({
   )
   const [requestVersion, setRequestVersion] = useState(0)
   const [state, setState] = useState<DetailState | null>(null)
+  const lastLoadedRef = useRef<{ scope: string; roundup: ContentRoundup } | null>(null)
   // 在渲染阶段隔离旧账号、旧条目和旧请求；之后尽快取消未完成的请求。
   const key = JSON.stringify([owner, storyId, listRevision, requestVersion])
   const current = state?.key === key ? state : null
@@ -258,21 +259,33 @@ export function ContentRoundupArticle({
   }, [])
   useEffect(() => {
     if (!owner) return
+    const scope = JSON.stringify([owner, storyId, requestVersion])
+    // A toolbar receipt may fill in the revision of the body that just finished loading.
+    if (
+      lastLoadedRef.current?.scope === scope &&
+      lastLoadedRef.current.roundup.revision === listRevision
+    ) {
+      setState({ key, roundup: lastLoadedRef.current.roundup })
+      return
+    }
+    lastLoadedRef.current = null
     const controller = new AbortController()
-    void loadContentRoundup(storyId, controller.signal)
+    void loadContentRoundup(storyId, controller.signal, owner)
       .then((roundup) => {
         if (controller.signal.aborted) return
         if (roundup.id !== storyId) throw new Error("Mismatched content roundup")
+        lastLoadedRef.current = { scope, roundup }
         setState({ key, roundup })
       })
       .catch(() => {
         if (!controller.signal.aborted) setState({ key, failed: true })
       })
     return () => controller.abort()
-  }, [owner, key, storyId])
+  }, [owner, key, storyId, listRevision, requestVersion])
   useEffect(() => {
     // 成功内容提交给 React 后才能确认已展示的修订，失败和取消不写回回执。
-    if (roundup) onReady(roundup.revision)
+    if (roundup?.readerState) onReady(roundup.revision, roundup.readerState.read)
+    else if (roundup) onReady(roundup.revision)
   }, [roundup, onReady])
   if (!owner) return null
   if (current && "failed" in current)

@@ -480,8 +480,7 @@ export class ContentRoundupStore {
     }
   }
 
-  private findRoundup(id: string, revision?: number) {
-    const cache = this.projection()
+  private findRoundup(id: string, revision?: number, cache = this.projection()) {
     if (!cache) return null
     let detail = cache.details.get(id)
     if (!detail) {
@@ -500,7 +499,7 @@ export class ContentRoundupStore {
     const representatives = cardRepresentatives(roundup, this.duplicateSources().representatives)
     const state = this.db
       .prepare(
-        "SELECT read_revision,read_signals FROM content_roundup_reader WHERE owner_id=? AND roundup_id=?",
+        "SELECT read_revision,read_signals,collected FROM content_roundup_reader WHERE owner_id=? AND roundup_id=?",
       )
       .get(this.ownerId(), roundup.id)
     const view = readingView(roundup, representatives, state)
@@ -528,6 +527,11 @@ export class ContentRoundupStore {
     return {
       title: view.title,
       revision: roundup.revision,
+      readerState: {
+        read: view.read,
+        collected: state?.collected === 1,
+        hasImportantUpdate: view.hasImportantUpdate,
+      },
       updatedAt: view.updatedAt,
       // 阅读器校验请求身份，旧书签仍以原 ID 接收同一份最新内容和修订。
       id,
@@ -906,6 +910,37 @@ export class ContentRoundupStore {
       this.db.exec(rollback)
       throw error
     }
+  }
+
+  snapshotReaderStates(ids: string[]) {
+    const result = new Map<string, Pick<GeneratedStoryItem, "revision" | "read" | "collected">>()
+    if (!ids.length) return result
+    const cache = this.projection()
+    if (!cache?.details.size) return result
+    const details = new Map<string, ContentRoundup>()
+    for (const id of ids) {
+      const detail = this.findRoundup(id, undefined, cache)
+      if (detail) details.set(id, detail)
+    }
+    // A frozen page can contain redirected IDs. Read receipts belong to the canonical cards.
+    const rows = this.db
+      .prepare(
+        `SELECT roundup_id,read_revision,read_signals,collected FROM content_roundup_reader
+         WHERE owner_id=? AND roundup_id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(cache.owner, JSON.stringify([...details.values()].map((detail) => detail.id)))
+    const receipts = new Map(rows.map((row) => [String(row.roundup_id), row]))
+    const representatives = this.duplicateSources().representatives
+    for (const [id, detail] of details) {
+      const row = receipts.get(detail.id)
+      const view = readingView(detail, cardRepresentatives(detail, representatives), row)
+      result.set(id, {
+        revision: detail.revision,
+        read: view.read,
+        collected: row?.collected === 1,
+      })
+    }
+    return result
   }
 
   readerState(

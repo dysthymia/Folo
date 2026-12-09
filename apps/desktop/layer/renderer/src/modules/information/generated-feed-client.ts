@@ -1,6 +1,7 @@
 import { entryAttentionSchema } from "@follow/information-core"
 import { z } from "zod"
 
+import { loadContentRoundup } from "./content-roundups-client"
 import { generatedItemKey } from "./generated-feed-identity"
 import { readingRequest, readingStorySchema } from "./processing-reader-client"
 
@@ -160,27 +161,47 @@ const readerStateSchema = z.object({
   link: readingStorySchema.nullable(),
 })
 export type GeneratedStoryState = z.infer<typeof readerStateSchema>
-export const loadGeneratedStoryState = (storyId: string, signal: AbortSignal) =>
-  readingRequest(
-    `processing/stories/${encodeURIComponent(storyId)}/reader-state`,
-    readerStateSchema,
-    signal,
-  )
-export const setGeneratedStoryState = async (
+export async function loadGeneratedStoryState(
   storyId: string,
-  state: { read?: boolean; collected?: boolean; revision?: number },
   signal: AbortSignal,
-) => {
-  const result = await readingRequest(
+  detailOwner?: string,
+) {
+  if (detailOwner && storyId.startsWith("ctr_")) {
+    const detail = await loadContentRoundup(storyId, signal, detailOwner)
+    if (detail.readerState)
+      return { ...detail.readerState, storyId, revision: detail.revision, link: null }
+  }
+  return readingRequest(
     `processing/stories/${encodeURIComponent(storyId)}/reader-state`,
     readerStateSchema,
     signal,
-    state,
   )
-  // 读态和收藏保存成功后立即刷新私人来源计数，不刷新正在阅读的冻结成员。
-  window.dispatchEvent(new Event("processing-story-state-changed"))
-  return result
 }
+export type StoryStateChange = {
+  storyId: string
+  revision?: number
+  read?: boolean
+  collected?: boolean
+}
+
+export const writeGeneratedStoryStates = (
+  expectedOwnerId: string,
+  changes: StoryStateChange[],
+  signal: AbortSignal,
+) =>
+  readingRequest(
+    "processing/stories/reader-states",
+    z.object({
+      results: z.array(
+        z.union([
+          z.object({ storyId: z.string(), state: readerStateSchema }),
+          z.object({ storyId: z.string(), error: z.literal("write_failed") }),
+        ]),
+      ),
+    }),
+    signal,
+    { expectedOwnerId, changes },
+  )
 
 export function appendGeneratedPage(
   current: GeneratedReaderItem[],

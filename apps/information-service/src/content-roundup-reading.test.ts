@@ -202,6 +202,29 @@ it("汇总在时间线折叠成员并同步已读，独立卡片可阅读、收�
     expect(changed).toMatchObject({ items: [updated] })
     expect(updated).toMatchObject({ id: item.id, materialCount: 3, read: false, collected: true })
     expect(updated.revision).not.toBe(item.revision)
+    expect(store.contentRoundups.detail(item.id)?.readerState).toMatchObject({
+      read: false,
+      collected: true,
+      hasImportantUpdate: true,
+    })
+    const batch = (changes: object[]) =>
+      processingApi(store, "POST", "/processing/stories/reader-states", {
+        expectedOwnerId: "owner",
+        changes,
+      })
+    expect(
+      batch([
+        { storyId: item.id, revision: item.revision, read: true },
+        { storyId: "ctr_aa", read: true },
+        { storyId: item.id, revision: updated.revision, collected: true },
+      ]),
+    ).toMatchObject({
+      results: [
+        { storyId: item.id, error: "write_failed" },
+        { storyId: "ctr_aa", error: "write_failed" },
+        { storyId: item.id, state: { read: false, collected: true } },
+      ],
+    })
     expect(() =>
       processingApi(store, "POST", readPath, { revision: item.revision, read: true }),
     ).toThrow()

@@ -324,6 +324,8 @@ export function createInformationServer(
             : await automationApi(store, method, path, body)
           return json(response, 200, result)
         } catch (error) {
+          if (error instanceof WebAuthError)
+            return json(response, error.status, { error: error.code })
           if (error instanceof FoloReadError)
             return json(response, error.code === "unauthorized" ? 401 : 502, { error: error.code })
           if (error instanceof AIConfigError) return json(response, 400, { error: error.code })

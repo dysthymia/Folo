@@ -8,6 +8,7 @@ import {
   appendGeneratedPage,
   generatedItemKey,
   loadGeneratedFeedPage,
+  loadGeneratedStoryState,
 } from "./generated-feed-client"
 import { loadStoryDigest, readingRequest, storyDigestSchema } from "./processing-reader-client"
 
@@ -95,6 +96,42 @@ describe("生成阅读客户端", () => {
     expect(generatedItemKey(story(1))).toBe(generatedItemKey(story(2)))
     expect(appendGeneratedPage([], [story(1), story(2)])).toEqual([story(1)])
     expect(appendGeneratedPage([story(1)], [story(2)])).toEqual([story(1)])
+  })
+  it("reads the original state endpoint when an older roundup detail omits private state", async () => {
+    token()
+    const storyId = "ctr_ab"
+    const state = {
+      storyId,
+      revision: 1,
+      read: false,
+      collected: true,
+      hasImportantUpdate: false,
+      link: null,
+    }
+    const fetcher = vi.fn(
+      async (path: string) =>
+        new Response(
+          JSON.stringify(
+            path.endsWith("reader-state")
+              ? state
+              : {
+                  id: storyId,
+                  revision: 1,
+                  title: "Title",
+                  updatedAt: "2026-12-07T00:00:00Z",
+                  sources: [],
+                },
+          ),
+        ),
+    )
+    vi.stubGlobal("fetch", fetcher)
+    expect(await loadGeneratedStoryState(storyId, new AbortController().signal, "owner")).toEqual(
+      state,
+    )
+    expect(fetcher.mock.calls.map(([path]) => path)).toEqual([
+      "/information/v1/processing/content-roundups/ctr_ab",
+      "/information/v1/processing/stories/ctr_ab/reader-state",
+    ])
   })
   it("把视图和分页范围保留在普通POST正文中", async () => {
     token()

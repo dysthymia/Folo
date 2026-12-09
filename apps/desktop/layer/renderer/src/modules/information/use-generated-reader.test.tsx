@@ -13,6 +13,7 @@ import type {
 import { readerSession, saveReaderSession } from "./generated-feed-session"
 import { NativeReaderContext } from "./native-reader-context"
 import { NativeReaderContent } from "./NativeReaderContent"
+import { NativeReaderRow } from "./NativeReaderRow"
 import type { GeneratedReader, GeneratedReaderOptions } from "./use-generated-reader"
 import { useGeneratedReader } from "./use-generated-reader"
 
@@ -25,6 +26,8 @@ const mocks = vi.hoisted(() => ({
   entryState: vi.fn(),
   story: vi.fn(),
   mutate: vi.fn(),
+  write: vi.fn(),
+  http: vi.fn(),
   detail: vi.fn(),
   read: vi.fn(),
   unread: vi.fn(),
@@ -40,6 +43,8 @@ const mocks = vi.hoisted(() => ({
   scrollTo: vi.fn(),
   sdkListeners: new Set<() => void>(),
 }))
+vi.mock("@follow/store/user/getters", () => ({ whoami: () => ({ id: mocks.owner }) }))
+vi.mock("@follow/store/user/store", () => ({ useUserStore: { subscribe: () => () => {} } }))
 vi.mock("@follow/store/user/hooks", () => ({ useWhoami: () => ({ id: mocks.owner }) }))
 vi.mock("@follow/store/entry/store", () => ({
   entrySyncServices: { fetchEntryDetail: mocks.detail },
@@ -94,8 +99,33 @@ vi.mock("~/atoms/settings/general", () => ({
 }))
 // 新综述正文独立验证，本测试只检查阅读状态模型，避免初始化真实认证客户端。
 vi.mock("./ContentStoryArticle", () => ({ ContentStoryArticle: () => null }))
-vi.mock("./ContentRoundupArticle", () => ({ ContentRoundupArticle: () => null }))
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }))
+vi.mock("~/modules/entry-content/EntryContentForPreview", () => ({
+  EntryContentForPreview: () => null,
+}))
+vi.mock("~/modules/entry-column/item", () => ({ EntryItem: () => null }))
+vi.mock("~/components/ui/datetime", () => ({ RelativeTime: () => null }))
+vi.mock("@follow/components/ui/button/index.js", () => ({
+  ActionButton: ({
+    children,
+    onClick,
+    tooltip,
+  }: React.PropsWithChildren<{
+    onClick?: React.MouseEventHandler<HTMLButtonElement>
+    tooltip?: string
+  }>) => (
+    <button onClick={onClick} aria-label={tooltip}>
+      {children}
+    </button>
+  ),
+}))
+vi.mock("~/lib/auth", () => ({ oneTimeToken: { generate: vi.fn() } }))
+vi.mock("./processing-reader-client", async (original) => ({
+  ...(await original<typeof import("./processing-reader-client")>()),
+  readingRequest: mocks.http,
+}))
+vi.mock("react-i18next", () => ({
+  useTranslation: () => ({ t: (key: string) => key, i18n: { resolvedLanguage: "en" } }),
+}))
 vi.mock("~/hooks/biz/useRenderStyle", () => ({ useRenderStyle: () => ({}) }))
 vi.mock("~/components/common/Focusable", () => ({
   Focusable: ({ children }: React.PropsWithChildren) => <div>{children}</div>,
@@ -150,11 +180,12 @@ vi.mock("./ResearchPanel", () => ({ ResearchPanel: () => null }))
 vi.mock("./StoryDigestPanel", () => ({ StoryDigestPanel: () => null }))
 // 查询与回执测试隔离纠错组件的认证请求，纠错深链行为由其专用测试覆盖。
 vi.mock("./StoryReadingActions", () => ({ StoryReadingActions: () => null }))
+vi.mock("./story-state-writes", () => ({ setGeneratedStoryState: mocks.mutate }))
 vi.mock("./generated-feed-client", () => ({
+  writeGeneratedStoryStates: mocks.write,
   loadGeneratedFeedPage: mocks.page,
   loadGeneratedEntryState: mocks.entryState,
   loadGeneratedStoryState: mocks.story,
-  setGeneratedStoryState: mocks.mutate,
   locateGeneratedReaderTarget: mocks.locate,
   generatedItemKey: (item: GeneratedReaderItem) =>
     item.kind === "story" ? `story:${item.id}` : `entry:${item.sourceKey}:${item.id}`,
@@ -230,6 +261,7 @@ describe("共享原生阅读查询与异步归属", () => {
   let reader: GeneratedReader
   let frames: FrameRequestCallback[]
   let location: ReturnType<typeof useLocation>
+  let renderStoryRows: boolean
   let renderContent: boolean
   beforeAll(() => {
     ;(globalThis as typeof globalThis & { React: typeof React }).React = React
@@ -244,6 +276,7 @@ describe("共享原生阅读查询与异步归属", () => {
     mocks.entryId = undefined
     mocks.unreadOnly = false
     mocks.timelineSortOrder = "desc"
+    renderStoryRows = false
     renderContent = false
     readerSession(null, "clear")
     mocks.page.mockResolvedValue(page([entry("one")]))
@@ -295,9 +328,15 @@ describe("共享原生阅读查询与异步归属", () => {
     reader.listScrollRef.current = mocks.scrollTo
     return (
       <div ref={reader.scrollRef}>
-        {reader.items.map((item) => (
-          <span key={item.id}>{item.id}</span>
-        ))}
+        <NativeReaderContext value={reader}>
+          {reader.items.map((item) =>
+            renderStoryRows ? (
+              <NativeReaderRow key={item.id} item={item} view={0} />
+            ) : (
+              <span key={item.id}>{item.id}</span>
+            ),
+          )}
+        </NativeReaderContext>
         {renderContent && (
           <NativeReaderContext value={reader}>
             <NativeReaderContent
@@ -362,16 +401,12 @@ describe("共享原生阅读查询与异步归属", () => {
         ),
       )
       expect(reader.storyId).toBe(storyId)
-      expect(mocks.story).toHaveBeenCalledWith(storyId, expect.any(AbortSignal))
+      expect(mocks.story).toHaveBeenCalledWith(storyId, expect.any(AbortSignal), "owner-a")
       expect(mocks.page).not.toHaveBeenCalled()
       expect(mocks.locate).not.toHaveBeenCalled()
       expect(reader.mutationTarget).toMatchObject({ kind: "story", storyId, revision: 3 })
       await act(async () => reader.mutateItem(reader.mutationTarget!, { read: true }))
-      expect(mocks.mutate).toHaveBeenCalledWith(
-        storyId,
-        { read: true, revision: 3 },
-        expect.any(AbortSignal),
-      )
+      expect(mocks.mutate).toHaveBeenCalledWith("owner-a", { storyId, read: true, revision: 3 })
       expect(reader.selectedRead).toBe(true)
       expect(mocks.read).not.toHaveBeenCalled()
     },
@@ -402,6 +437,165 @@ describe("共享原生阅读查询与异步归属", () => {
     await act(async () => reader.selectItem(story))
     expect(mocks.mutate).not.toHaveBeenCalled()
     expect(location.search).toContain("story=deep")
+  })
+
+  it("opens a real roundup row, shares its body with the toolbar and commits read/save in one batch", async () => {
+    const client =
+      await vi.importActual<typeof import("./generated-feed-client")>("./generated-feed-client")
+    const writes =
+      await vi.importActual<typeof import("./story-state-writes")>("./story-state-writes")
+    mocks.story.mockImplementation(client.loadGeneratedStoryState)
+    mocks.mutate.mockImplementation(writes.setGeneratedStoryState)
+    mocks.write.mockImplementation(client.writeGeneratedStoryStates)
+    const bodyPath = `processing/content-roundups/${roundup.storyId}`
+    let read = false,
+      collected = false
+    const bodyReady = deferred<void>()
+    mocks.http.mockImplementation(async (path, schema, _signal, input) => {
+      if (path === bodyPath) {
+        await bodyReady.promise
+        return schema.parse({
+          id: roundup.storyId,
+          title: "Real row detail",
+          revision: 9,
+          updatedAt: roundup.updatedAt,
+          readerState: { read, collected, hasImportantUpdate: false },
+          sources: [
+            {
+              id: "one",
+              sourceKey: "feed/one",
+              title: "Original source",
+              description: "",
+              sourceTitle: "Source",
+              publishedAt: roundup.publishedAt,
+              url: "https://example.com/article",
+            },
+          ],
+        })
+      }
+      if (path === "processing/stories/reader-states")
+        return schema.parse({
+          results: input.changes.map(
+            (change: import("./generated-feed-client").StoryStateChange) => {
+              read = change.read ?? read
+              collected = change.collected ?? collected
+              return {
+                storyId: change.storyId,
+                state: {
+                  storyId: change.storyId,
+                  read,
+                  collected,
+                  revision: 9,
+                  hasImportantUpdate: false,
+                  link: null,
+                },
+              }
+            },
+          ),
+        })
+      throw new Error(`unexpected endpoint ${path}`)
+    })
+    renderContent = renderStoryRows = true
+    mocks.page.mockResolvedValueOnce(page([{ ...roundup, read: true }]))
+    await render()
+    const row = () =>
+      container.querySelector<HTMLElement>(`article[data-story-id="${roundup.storyId}"]`)!
+    await act(async () => row().click())
+    expect(location.search).toContain(`story=${roundup.storyId}`)
+    expect(mocks.http.mock.calls.map(([path]) => path)).toEqual([bodyPath])
+    expect(mocks.mutate).not.toHaveBeenCalled()
+    await act(async () => bodyReady.resolve())
+    expect(container.textContent).toContain("Original source")
+    expect(mocks.mutate).toHaveBeenCalledTimes(1)
+    await act(async () => row().querySelector("button")!.click())
+    await act(async () => vi.advanceTimersByTimeAsync(32))
+    expect(mocks.http.mock.calls.map(([path]) => path)).toEqual([
+      bodyPath,
+      "processing/stories/reader-states",
+    ])
+    expect(reader.selectedRead).toBe(true)
+    expect(reader.selectedCollected).toBe(true)
+    expect(row().dataset.read).toBe("true")
+    expect(mocks.read).not.toHaveBeenCalled()
+  })
+
+  it("updates a remounted view on receipt and ignores an old account's delayed action", async () => {
+    mocks.page.mockResolvedValue(page([roundup]))
+    await render()
+    const late = deferred<GeneratedStoryState>()
+    mocks.mutate.mockReturnValueOnce(late.promise)
+    let write!: Promise<void>
+    await act(async () => {
+      write = reader.mutateItem(roundup, { read: true })
+    })
+    await act(async () => root.render(null))
+    await render()
+    expect(reader.items[0]?.read).toBe(false)
+    await act(async () => {
+      late.resolve({
+        storyId: roundup.storyId,
+        revision: 9,
+        read: true,
+        collected: false,
+        hasImportantUpdate: false,
+        link: null,
+      })
+      await write
+    })
+    expect(reader.items[0]?.read).toBe(true)
+    const stale = reader.mutateItem
+    mocks.owner = "owner-b"
+    await render()
+    await act(async () => stale(roundup, { collected: true }))
+    expect(mocks.mutate).toHaveBeenCalledTimes(1)
+    expect(reader.items[0]?.collected).toBe(false)
+  })
+
+  it("an earlier card's write cannot discard a later deep link's pending read", async () => {
+    const later = deferred<GeneratedStoryState>()
+    mocks.story.mockReturnValueOnce(later.promise)
+    mocks.page.mockResolvedValueOnce(page([roundup]))
+    await render(true, "feed/1", "/?story=another")
+    mocks.mutate.mockResolvedValueOnce({
+      storyId: roundup.storyId,
+      revision: roundup.revision,
+      read: true,
+      collected: false,
+      hasImportantUpdate: false,
+      link: null,
+    })
+    await act(async () => reader.mutateItem(roundup, { read: true }))
+    await act(async () =>
+      later.resolve({
+        storyId: "another",
+        revision: 2,
+        read: false,
+        collected: false,
+        hasImportantUpdate: false,
+        link: null,
+      }),
+    )
+    expect(reader.mutationTarget).toMatchObject({ storyId: "another", revision: 2 })
+    expect(reader.selectedRead).toBe(false)
+  })
+
+  it("a failed card save retains the list and can be retried independently", async () => {
+    mocks.page.mockResolvedValueOnce(page([roundup]))
+    await render()
+    mocks.mutate.mockRejectedValueOnce(new Error("write_failed"))
+    await act(async () => reader.mutateItem(roundup, { read: true }))
+    expect(reader.failed).toBe(false)
+    expect(reader.items[0]?.read).toBe(false)
+    mocks.mutate.mockResolvedValueOnce({
+      storyId: roundup.storyId,
+      revision: 9,
+      read: true,
+      collected: false,
+      hasImportantUpdate: false,
+      link: null,
+    })
+    await act(async () => reader.mutateItem(roundup, { read: true }))
+    expect(reader.items[0]?.read).toBe(true)
   })
 
   it("分页暂时失败后成功读回同一快照会清除错误，保留原有阅读位置", async () => {
@@ -681,9 +875,8 @@ describe("共享原生阅读查询与异步归属", () => {
     expect(reader.storyId).toBe("deep")
     await act(async () => reader.mutateItem(reader.mutationTarget!, { collected: true }))
     expect(mocks.mutate).toHaveBeenCalledWith(
-      "deep",
-      expect.objectContaining({ collected: true }),
-      expect.any(AbortSignal),
+      "owner-a",
+      expect.objectContaining({ storyId: "deep", collected: true }),
     )
     expect(reader.selectedCollected).toBe(true)
   })
@@ -948,7 +1141,7 @@ describe("共享原生阅读查询与异步归属", () => {
       pending = reader.mutateItem(reader.mutationTarget!, { collected: true })
     })
     await act(async () => reader.setCollectedOnly(true))
-    expect((mocks.mutate.mock.calls[0]?.[2] as AbortSignal).aborted).toBe(false)
+    expect(mocks.mutate).toHaveBeenCalledTimes(1)
     await act(async () => {
       mutation.resolve({
         storyId: "deep",

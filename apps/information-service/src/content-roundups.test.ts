@@ -167,6 +167,40 @@ afterEach(async () => {
 })
 
 describe("轻量主题汇总", () => {
+  it("reads current and redirected snapshot IDs with the same receipts as opening each card", () => {
+    const { store, add, publish } = setup()
+    add("first", "a")
+    add("second", "b")
+    const [card] = store.contentRoundups.publishedItems()
+    const alias = "ctr_a123"
+    store.db
+      .prepare("INSERT INTO content_roundup_redirects VALUES(?,?,?)")
+      .run("owner", alias, card!.id)
+    const ids = [card!.id, alias, "ctr_missing"]
+    const compare = () => {
+      const states = store.contentRoundups.snapshotReaderStates(ids)
+      for (const id of ids) {
+        const single = store.contentRoundups.readerState(id)
+        expect(states.get(id)).toEqual(
+          single
+            ? { revision: single.revision, read: single.read, collected: single.collected }
+            : undefined,
+        )
+      }
+      return states
+    }
+    expect(compare().get(alias)?.read).toBe(false)
+    store.contentRoundups.readerState(alias, {
+      read: true,
+      collected: true,
+      revision: card!.revision,
+    })
+    expect(compare().get(card!.id)).toMatchObject({ read: true, collected: true })
+    store.contentRoundups.readerState(card!.id, { read: false })
+    expect(compare().get(alias)).toMatchObject({ read: false, collected: true })
+    publish([])
+    expect(compare().size).toBe(0)
+  })
   it("后台优先复核新入库，已读旧卡保留身份，历史破损或超出规则的原文继续待判", () => {
     vi.useFakeTimers()
     const now = Date.UTC(2026, 11, 7, 9)

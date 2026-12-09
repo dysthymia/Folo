@@ -6,6 +6,9 @@ import { readingRequest } from "./processing-reader-client"
 const contentRoundupSchema = z.object({
   id: z.string().startsWith("ctr_"),
   revision: z.number().int().positive(),
+  readerState: z
+    .object({ read: z.boolean(), collected: z.boolean(), hasImportantUpdate: z.boolean() })
+    .optional(),
   title: z.string(),
   updatedAt: z.string(),
   sources: z.array(
@@ -36,9 +39,53 @@ const contentRoundupSchema = z.object({
 export type ContentRoundup = z.infer<typeof contentRoundupSchema>
 
 // 列表快照可能略旧；汇总正文始终按稳定身份读取最新成员。
-export const loadContentRoundup = (id: string, signal: AbortSignal) =>
+const requestRoundup = (id: string, signal: AbortSignal) =>
   readingRequest(
     `processing/content-roundups/${encodeURIComponent(id)}`,
     contentRoundupSchema,
     signal,
   )
+
+type PendingRoundup = {
+  controller: AbortController
+  promise: Promise<ContentRoundup>
+  subscribers: number
+}
+const pending = new Map<string, PendingRoundup>()
+
+// The detail view and the reader toolbar open together. Share only an in-flight
+// request for the same owner and story; private read state never has a time-based cache.
+export async function loadContentRoundup(id: string, signal: AbortSignal, owner: string) {
+  signal.throwIfAborted()
+  const key = JSON.stringify([owner, id])
+  let entry = pending.get(key)
+  if (!entry) {
+    const controller = new AbortController()
+    const promise = requestRoundup(id, controller.signal)
+      .then((detail) => {
+        if (detail.id !== id) throw new Error("mismatched_roundup")
+        return detail
+      })
+      .finally(() => {
+        if (pending.get(key)?.controller === controller) pending.delete(key)
+      })
+    entry = { controller, promise, subscribers: 0 }
+    pending.set(key, entry)
+  }
+  entry.subscribers++
+  const release = () => {
+    if (--entry.subscribers === 0 && pending.get(key) === entry) {
+      pending.delete(key)
+      entry.controller.abort()
+    }
+  }
+  signal.addEventListener("abort", release, { once: true })
+  try {
+    const detail = await entry.promise
+    signal.throwIfAborted()
+    return detail
+  } finally {
+    if (!signal.aborted) release()
+    signal.removeEventListener("abort", release)
+  }
+}

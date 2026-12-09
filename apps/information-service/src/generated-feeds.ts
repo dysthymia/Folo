@@ -168,7 +168,7 @@ export class GeneratedFeedStore {
     private readonly ownerId: () => string | null,
     private readonly stories: StoryStore,
     private readonly project: (query: GeneratedFeedScope) => GeneratedReaderProjection,
-    private readonly liveState: (item: GeneratedReaderIdentity) => GeneratedLiveState,
+    private readonly liveStates: (items: GeneratedReaderIdentity[]) => GeneratedLiveState[],
     private readonly publications?: ContentStoryPublicationStore,
     private readonly roundups?: ContentRoundupStore,
   ) {
@@ -487,8 +487,10 @@ export class GeneratedFeedStore {
     )
       return this.liveCache
     let total = 0
-    const members = this.members(snapshotId).map(({ identity, captured }) => {
-      const state = this.liveState(identity)
+    const snapshot = this.members(snapshotId)
+    const states = this.liveStates(snapshot.map(({ identity }) => identity))
+    const members = snapshot.map(({ identity, captured }, index) => {
+      const state = states[index]!
       const visible = state.allowed && (captured || state.restored)
       if (visible) total++
       return { identity, visible, read: state.read, collected: state.collected }
