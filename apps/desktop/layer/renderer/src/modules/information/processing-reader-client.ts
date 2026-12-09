@@ -520,26 +520,30 @@ export async function readingRequest<T>(
   path: string,
   schema: z.ZodType<T>,
   signal: AbortSignal,
-  body?: object,
+  body?: object | (() => object),
 ): Promise<T> {
   signal.throwIfAborted()
   // 本机只读先使用短时本地会话；返回 null 才继续原有官方授权流程。
-  const localResponse = await tryLocalInformationRead(
-    `/information/v1/${path}`,
-    body === undefined ? "GET" : "POST",
-    signal,
-    body,
-  ).catch((error: unknown) => {
-    signal.throwIfAborted()
-    throw new ReadingRequestError(
-      error instanceof InformationReleaseMismatch
-        ? "version"
-        : error instanceof LocalInformationReadError &&
-            ["authorization", "account_mismatch"].includes(error.kind)
-          ? "authorization"
-          : "request",
-    )
-  })
+  // A deferred write body is collected after authentication; it always uses an official credential.
+  const localResponse =
+    typeof body === "function"
+      ? null
+      : await tryLocalInformationRead(
+          `/information/v1/${path}`,
+          body === undefined ? "GET" : "POST",
+          signal,
+          body,
+        ).catch((error: unknown) => {
+          signal.throwIfAborted()
+          throw new ReadingRequestError(
+            error instanceof InformationReleaseMismatch
+              ? "version"
+              : error instanceof LocalInformationReadError &&
+                  ["authorization", "account_mismatch"].includes(error.kind)
+                ? "authorization"
+                : "request",
+          )
+        })
   const response =
     localResponse ??
     (await (async () => {
@@ -568,7 +572,9 @@ export async function readingRequest<T>(
             "X-Folo-One-Time-Token": token,
             ...(body === undefined ? {} : { "Content-Type": "application/json" }),
           },
-          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          ...(body === undefined
+            ? {}
+            : { body: JSON.stringify(typeof body === "function" ? body() : body) }),
         }),
       )
     })())

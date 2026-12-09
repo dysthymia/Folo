@@ -451,6 +451,7 @@ describe("共享原生阅读查询与异步归属", () => {
     let read = false,
       collected = false
     const bodyReady = deferred<void>()
+    const tokenReady = deferred<void>()
     mocks.http.mockImplementation(async (path, schema, _signal, input) => {
       if (path === bodyPath) {
         await bodyReady.promise
@@ -473,9 +474,10 @@ describe("共享原生阅读查询与异步归属", () => {
           ],
         })
       }
-      if (path === "processing/stories/reader-states")
+      if (path === "processing/stories/reader-states") {
+        await tokenReady.promise
         return schema.parse({
-          results: input.changes.map(
+          results: input().changes.map(
             (change: import("./generated-feed-client").StoryStateChange) => {
               read = change.read ?? read
               collected = change.collected ?? collected
@@ -493,6 +495,7 @@ describe("共享原生阅读查询与异步归属", () => {
             },
           ),
         })
+      }
       throw new Error(`unexpected endpoint ${path}`)
     })
     renderContent = renderStoryRows = true
@@ -508,7 +511,7 @@ describe("共享原生阅读查询与异步归属", () => {
     expect(container.textContent).toContain("Original source")
     expect(mocks.mutate).toHaveBeenCalledTimes(1)
     await act(async () => row().querySelector("button")!.click())
-    await act(async () => vi.advanceTimersByTimeAsync(32))
+    await act(async () => tokenReady.resolve())
     expect(mocks.http.mock.calls.map(([path]) => path)).toEqual([
       bodyPath,
       "processing/stories/reader-states",

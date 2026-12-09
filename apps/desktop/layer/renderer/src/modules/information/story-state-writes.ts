@@ -18,44 +18,82 @@ function createWriter(owner: string) {
   const unsubscribe = useUserStore.subscribe((next, previous) => {
     if (next.whoami?.id !== previous.whoami?.id) request.abort()
   })
-  let scheduled = false
+  const sending = new Set<string>()
+  let authorizing = false
+  let active = 0
 
-  async function flush() {
-    try {
-      while (pending.length) {
-        const batch = pending.splice(0, 20)
-        try {
-          request.signal.throwIfAborted()
-          const { results } = await writeGeneratedStoryStates(
-            owner,
-            batch.map((w) => w.change),
-            request.signal,
-          )
-          request.signal.throwIfAborted()
-          if (results.length !== batch.length) throw new Error("incomplete_reader_receipts")
-          let changed = false
-          for (const [index, write] of batch.entries()) {
-            const result = results[index]!
-            if (
-              "state" in result &&
-              result.storyId === write.change.storyId &&
-              result.state.storyId === result.storyId
-            ) {
-              write.resolve(result.state)
-              changed = true
-            } else write.reject(new Error("reader_state_write_failed"))
-          }
-          if (changed) window.dispatchEvent(new Event("processing-story-state-changed"))
-        } catch (error) {
-          for (const write of batch) write.reject(error)
-        } finally {
-          for (const write of batch)
-            if (latest.get(write.change.storyId) === write) latest.delete(write.change.storyId)
-        }
+  function takeBatch() {
+    const batch: Write[] = []
+    for (let index = 0; index < pending.length && batch.length < 20;) {
+      const write = pending[index]!
+      if (sending.has(write.change.storyId)) {
+        index++
+      } else {
+        batch.push(write)
+        pending.splice(index, 1)
       }
-    } finally {
+    }
+    for (const write of batch) sending.add(write.change.storyId)
+    return batch
+  }
+
+  function pump() {
+    if (request.signal.aborted) {
+      for (const write of pending.splice(0)) write.reject(request.signal.reason)
+    }
+    if (!active && !pending.length) {
       unsubscribe()
       if (writers.get(owner) === writer) writers.delete(owner)
+    } else if (!authorizing && active < 2 && pending.some((w) => !sending.has(w.change.storyId))) {
+      void send()
+    }
+  }
+
+  async function send() {
+    active++
+    authorizing = true
+    let batch: Write[] | undefined
+    try {
+      const { results } = await writeGeneratedStoryStates(
+        owner,
+        () => {
+          // Freeze the body only once its own single-use credential is ready.
+          batch = takeBatch()
+          authorizing = false
+          pump()
+          return batch.map((write) => write.change)
+        },
+        request.signal,
+      )
+      request.signal.throwIfAborted()
+      if (!batch || results.length !== batch.length) throw new Error("incomplete_reader_receipts")
+      let changed = false
+      for (const [index, write] of batch.entries()) {
+        const result = results[index]!
+        if (
+          "state" in result &&
+          result.storyId === write.change.storyId &&
+          result.state.storyId === result.storyId
+        ) {
+          write.resolve(result.state)
+          changed = true
+        } else write.reject(new Error("reader_state_write_failed"))
+      }
+      if (changed) window.dispatchEvent(new Event("processing-story-state-changed"))
+    } catch (error) {
+      if (!batch) {
+        // Token acquisition failed before dispatch. Settle the intents it would have carried.
+        authorizing = false
+        batch = takeBatch()
+      }
+      for (const write of batch) write.reject(error)
+    } finally {
+      for (const write of batch ?? []) {
+        sending.delete(write.change.storyId)
+        if (latest.get(write.change.storyId) === write) latest.delete(write.change.storyId)
+      }
+      active--
+      pump()
     }
   }
 
@@ -76,11 +114,7 @@ function createWriter(owner: string) {
       const write = { promise, resolve, reject, change }
       pending.push(write)
       latest.set(change.storyId, write)
-      if (!scheduled) {
-        scheduled = true
-        // Give scroll-range callbacks a short window to combine adjacent frames.
-        setTimeout(() => void flush(), 32)
-      }
+      pump()
       return promise
     },
   }

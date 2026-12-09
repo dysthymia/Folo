@@ -186,7 +186,7 @@ export type StoryStateChange = {
 
 export const writeGeneratedStoryStates = (
   expectedOwnerId: string,
-  changes: StoryStateChange[],
+  getChanges: () => StoryStateChange[],
   signal: AbortSignal,
 ) =>
   readingRequest(
@@ -200,7 +200,7 @@ export const writeGeneratedStoryStates = (
       ),
     }),
     signal,
-    { expectedOwnerId, changes },
+    () => ({ expectedOwnerId, changes: getChanges() }),
   )
 
 export function appendGeneratedPage(
