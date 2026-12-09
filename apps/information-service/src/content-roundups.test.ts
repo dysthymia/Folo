@@ -173,9 +173,8 @@ describe("轻量主题汇总", () => {
     add("second", "b")
     const [card] = store.contentRoundups.publishedItems()
     const alias = "ctr_a123"
-    store.db
-      .prepare("INSERT INTO content_roundup_redirects VALUES(?,?,?)")
-      .run("owner", alias, card!.id)
+    const db = (store as unknown as { db: DatabaseSync }).db
+    db.prepare("INSERT INTO content_roundup_redirects VALUES(?,?,?)").run("owner", alias, card!.id)
     const ids = [card!.id, alias, "ctr_missing"]
     const compare = () => {
       const states = store.contentRoundups.snapshotReaderStates(ids)

@@ -58,7 +58,7 @@ describe("原文读态校准", () => {
     const { db, reads } = fixture()
     const prepare = vi.spyOn(db, "prepare")
     reads.known("one", "feed/a", "101")
-    const [[query]] = prepare.mock.calls
+    const [query] = prepare.mock.calls[0]!
     prepare.mockRestore()
     const plan = db.prepare(`EXPLAIN QUERY PLAN ${query}`).all("one", "101", 0)
     expect(plan.map((row) => row.detail)).toContainEqual(
