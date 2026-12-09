@@ -42,7 +42,6 @@ function PrivateSourceRow({ ownerId }: { ownerId: string }) {
   const [publicationRules, setPublicationRules] = useState<AutomationRule[]>([])
   const [groups, setGroups] = useState<string[]>([])
   const [menuOpen, setMenuOpen] = useState(false)
-  const statsRequestRef = useRef<AbortController | null>(null)
   const configRequestRef = useRef<AbortController | null>(null)
   const isActive = location.pathname === "/events" || location.pathname.startsWith("/events/")
   useEffect(() => {
@@ -67,22 +66,40 @@ function PrivateSourceRow({ ownerId }: { ownerId: string }) {
   }, [ownerId])
   useEffect(() => {
     let disposed = false
+    let request: AbortController | undefined
+    let timer: number | undefined
+    let dirty = false
     const refreshStats = () => {
-      if (document.visibilityState === "hidden") return
-      statsRequestRef.current?.abort()
+      if (document.visibilityState === "hidden" || request) return
       const controller = new AbortController()
-      statsRequestRef.current = controller
+      request = controller
+      dirty = false
       void loadGeneratedFeedStats(controller.signal)
         .then((value) => {
-          if (disposed || controller.signal.aborted) return
+          if (controller.signal.aborted) return
           setStats(value)
           setStatsError(false)
         })
         .catch(() => {
-          if (disposed || controller.signal.aborted) return
+          if (controller.signal.aborted) return
           setStats(null)
           setStatsError(true)
         })
+        .finally(() => {
+          if (request !== controller) return
+          request = undefined
+          if (dirty) schedule()
+        })
+    }
+    // Let the current read finish. A burst of changes needs one subsequent count.
+    const schedule = () => {
+      if (document.visibilityState === "hidden") return
+      dirty = true
+      if (request || timer !== undefined) return
+      timer = window.setTimeout(() => {
+        timer = undefined
+        refreshStats()
+      }, 200)
     }
     const refreshConfig = () => {
       if (document.visibilityState === "hidden") return
@@ -119,30 +136,41 @@ function PrivateSourceRow({ ownerId }: { ownerId: string }) {
           setGroups([])
         })
     }
+    const stopStats = () => {
+      request?.abort()
+      request = undefined
+      window.clearTimeout(timer)
+      timer = undefined
+      dirty = false
+    }
     const published = () => {
-      refreshStats()
+      schedule()
       refreshConfig()
     }
     const visible = () => {
       if (document.visibilityState === "hidden") {
-        statsRequestRef.current?.abort()
+        stopStats()
         configRequestRef.current?.abort()
-      } else published()
+      } else {
+        refreshStats()
+        refreshConfig()
+      }
     }
-    published()
-    const timer = window.setInterval(refreshStats, 60_000)
+    refreshStats()
+    refreshConfig()
+    const poll = window.setInterval(schedule, 60_000)
     window.addEventListener(localAutomationChanged, published)
-    window.addEventListener("processing-reading-invalidated", refreshStats)
-    window.addEventListener("processing-story-state-changed", refreshStats)
+    window.addEventListener("processing-reading-invalidated", schedule)
+    window.addEventListener("processing-story-state-changed", schedule)
     document.addEventListener("visibilitychange", visible)
     return () => {
       disposed = true
-      statsRequestRef.current?.abort()
+      stopStats()
       configRequestRef.current?.abort()
-      window.clearInterval(timer)
+      window.clearInterval(poll)
       window.removeEventListener(localAutomationChanged, published)
-      window.removeEventListener("processing-reading-invalidated", refreshStats)
-      window.removeEventListener("processing-story-state-changed", refreshStats)
+      window.removeEventListener("processing-reading-invalidated", schedule)
+      window.removeEventListener("processing-story-state-changed", schedule)
       document.removeEventListener("visibilitychange", visible)
     }
   }, [ownerId])

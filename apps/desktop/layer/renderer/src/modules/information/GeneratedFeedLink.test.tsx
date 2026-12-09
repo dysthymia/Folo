@@ -72,6 +72,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount())
   container.remove()
+  vi.useRealTimers()
   vi.restoreAllMocks()
 })
 const render = () => act(async () => root.render(<GeneratedFeedLink />))
@@ -89,6 +90,7 @@ const openMenu = async () => {
 }
 describe("原生私人生成来源行", () => {
   it("展示真实未读和选中态，读态事件只刷新统计且没有官方feed身份", async () => {
+    vi.useFakeTimers()
     await render()
     expect(container.querySelector('[aria-current="page"]')).toBeTruthy()
     expect(container.querySelector("[data-unread]")?.textContent).toBe("3")
@@ -96,8 +98,51 @@ describe("原生私人生成来源行", () => {
     expect(container.textContent).toContain("processing.generated.private")
     mocks.stats.mockResolvedValue({ feedId: "generated:events", total: 4, unread: 2, collected: 1 })
     await act(async () => window.dispatchEvent(new Event("processing-story-state-changed")))
+    await act(() => vi.advanceTimersByTimeAsync(200))
     expect(container.querySelector("[data-unread]")?.textContent).toBe("2")
     expect(mocks.effective).toHaveBeenCalledTimes(1)
+  })
+  it("finishes the ongoing count and refreshes once after a burst of reading changes", async () => {
+    vi.useFakeTimers()
+    const first = Promise.withResolvers<{ total: number; unread: number; collected: number }>()
+    mocks.stats.mockReturnValueOnce(first.promise)
+    await render()
+    const signal = mocks.stats.mock.calls[0]![0] as AbortSignal
+    await act(async () => {
+      for (let i = 0; i < 40; i++) {
+        window.dispatchEvent(new Event("processing-story-state-changed"))
+        window.dispatchEvent(new Event("processing-reading-invalidated"))
+      }
+      await vi.advanceTimersByTimeAsync(1_000)
+    })
+    expect(mocks.stats).toHaveBeenCalledTimes(1)
+    expect(signal.aborted).toBe(false)
+    await act(async () => first.resolve({ total: 8, unread: 7, collected: 0 }))
+    expect(container.querySelector("[data-unread]")?.textContent).toBe("7")
+    await act(() => vi.advanceTimersByTimeAsync(200))
+    expect(mocks.stats).toHaveBeenCalledTimes(2)
+    expect(container.querySelector("[data-unread]")?.textContent).toBe("3")
+  })
+  it("drops old-account responses and cancels refreshes for a hidden tab", async () => {
+    vi.useFakeTimers()
+    const old = Promise.withResolvers<{ total: number; unread: number; collected: number }>()
+    mocks.stats.mockReturnValueOnce(old.promise)
+    await render()
+    const oldSignal = mocks.stats.mock.calls[0]![0] as AbortSignal
+    window.dispatchEvent(new Event("processing-story-state-changed"))
+    mocks.owner = "other-owner"
+    await render()
+    expect(oldSignal.aborted).toBe(true)
+    await act(async () => old.resolve({ total: 90, unread: 89, collected: 0 }))
+    expect(container.querySelector("[data-unread]")?.textContent).toBe("3")
+    window.dispatchEvent(new Event("processing-story-state-changed"))
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden")
+    document.dispatchEvent(new Event("visibilitychange"))
+    await act(() => vi.advanceTimersByTimeAsync(61_000))
+    expect(mocks.stats).toHaveBeenCalledTimes(2)
+    visibility.mockReturnValue("visible")
+    await act(async () => document.dispatchEvent(new Event("visibilitychange")))
+    expect(mocks.stats).toHaveBeenCalledTimes(3)
   })
   it("右键提供多条有效综述规则选择，返回原阅读路径且不伪造原文条件", async () => {
     await render()
