@@ -1,5 +1,6 @@
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
+import { DatabaseSync } from "node:sqlite"
 
 import { join } from "pathe"
 import { afterEach, describe, expect, it, vi } from "vitest"
@@ -12,10 +13,11 @@ afterEach(async () => {
   for (const directory of directories.splice(0))
     await rm(directory, { recursive: true, force: true })
 })
-async function fixture(owner = "owner", initialized = true) {
+async function fixture(owner = "owner", initialized = true, persistent = false) {
   const directory = await mkdtemp(join(tmpdir(), "folo-web-auth-"))
   directories.push(directory)
-  const store = new Store(":memory:")
+  const dbPath = persistent ? join(directory, "information.sqlite") : ":memory:"
+  const store = new Store(dbPath)
   if (initialized) store.bindOwner("owner")
   if (initialized)
     store.replaceSources([
@@ -36,7 +38,13 @@ async function fixture(owner = "owner", initialized = true) {
     throw new Error("Unexpected request")
   })
   const path = join(directory, "web-credential.json")
-  return { store, path, fetcher, authenticate: createWebAuthenticator(store, path, fetcher) }
+  return {
+    store,
+    dbPath,
+    path,
+    fetcher,
+    authenticate: createWebAuthenticator(store, path, fetcher),
+  }
 }
 
 describe("主站授权交换", () => {
@@ -59,6 +67,29 @@ describe("主站授权交换", () => {
     })
     expect((await stat(path)).mode & 0o777).toBe(0o600)
     store.close()
+  })
+  it("已绑定工作区不争抢 SQLite 写锁，每次请求仍各自核验官方会话", async () => {
+    const { store, dbPath, path, fetcher, authenticate } = await fixture("owner", true, true)
+    store.replaceSources([])
+    const worker = new DatabaseSync(dbPath)
+    worker.exec("BEGIN IMMEDIATE")
+    try {
+      await Promise.all([authenticate("first"), authenticate("second")])
+      const applyCalls = fetcher.mock.calls.filter(([url]) => String(url).endsWith("/apply"))
+      expect(applyCalls.map(([, init]) => JSON.parse(String(init?.body)).token)).toEqual([
+        "first",
+        "second",
+      ])
+      expect(
+        fetcher.mock.calls.filter(([url]) => String(url).endsWith("/get-session")),
+      ).toHaveLength(2)
+      expect(fetcher).toHaveBeenCalledTimes(4)
+      expect(JSON.parse(await readFile(path, "utf8")).token).toBe("verified-session")
+    } finally {
+      worker.exec("ROLLBACK")
+      worker.close()
+      store.close()
+    }
   })
   it("其他账号不能覆盖凭据或读取旧账号数据", async () => {
     const { store, path, authenticate } = await fixture("other-owner")

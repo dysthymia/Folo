@@ -73,14 +73,12 @@ async function readContext(): Promise<ReadContext | null> {
 
 async function verifyContext(context: ReadContext) {
   const current = await readContext()
-  if (!current || current.scope !== context.scope || current.generation !== context.generation) {
-    revokeSession()
+  // A stale response must not invalidate a new account's established session.
+  if (!current || current.scope !== context.scope || current.generation !== context.generation)
     throw new LocalInformationReadError("account_mismatch")
-  }
 }
 
 async function bootstrap(context: ReadContext, fetcher: LocalFetcher) {
-  if (session && session.expiresAt > Date.now()) return session
   if (pending) return pending
   const request = (async () => {
     // 短时读取令牌仅保存在模块内存中，不发送或持久化任何官方 token。
@@ -120,6 +118,19 @@ async function bootstrap(context: ReadContext, fetcher: LocalFetcher) {
   }
 }
 
+async function waitForSession(request: Promise<LocalSession>, signal: AbortSignal) {
+  // A canceled reader stops waiting without canceling the shared session request.
+  const canceled = Promise.withResolvers<never>()
+  const abort = () => canceled.reject(signal.reason)
+  if (signal.aborted) abort()
+  else signal.addEventListener("abort", abort, { once: true })
+  try {
+    return await Promise.race([request, canceled.promise])
+  } finally {
+    signal.removeEventListener("abort", abort)
+  }
+}
+
 export async function tryLocalInformationRead(
   path: string,
   method: string,
@@ -134,23 +145,25 @@ export async function tryLocalInformationRead(
   for (let attempt = 0; attempt < 2; attempt++) {
     signal.throwIfAborted()
     await verifyContext(context)
+    signal.throwIfAborted()
     let access: LocalSession
     try {
-      access = await bootstrap(context, fetcher)
+      access =
+        session && session.expiresAt > Date.now()
+          ? session
+          : await waitForSession(bootstrap(context, fetcher), signal)
     } catch (error) {
       // 服务重启后的 401 最多重新建立一次会话；账号不符和其它错误绝不回退官方授权。
       if (
         attempt === 0 &&
         error instanceof LocalInformationReadError &&
         error.kind === "authorization"
-      ) {
-        session = null
+      )
         continue
-      }
       throw error
     }
-    signal.throwIfAborted()
     await verifyContext(context)
+    signal.throwIfAborted()
     const response = await fetcher(
       url,
       informationRequestInit({
@@ -169,11 +182,12 @@ export async function tryLocalInformationRead(
     await verifyContext(context)
     signal.throwIfAborted()
     if (response.status === 403) {
-      revokeSession()
+      if (session === access) revokeSession()
       throw new LocalInformationReadError("account_mismatch")
     }
-    if (response.status !== 401 || attempt === 1) return response
-    if (session?.token === access.token) session = null
+    if (response.status !== 401) return response
+    if (session === access) session = null
+    if (attempt === 1) return response
   }
   throw new LocalInformationReadError("authorization")
 }

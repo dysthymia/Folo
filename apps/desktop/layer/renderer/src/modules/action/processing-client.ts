@@ -717,7 +717,7 @@ export class ProcessingRequestError extends Error {
 }
 
 export function createProcessingClient(
-  generate: () => Promise<string>,
+  generate: (signal: AbortSignal) => Promise<string>,
   fetcher: (input: string, init: RequestInit) => Promise<Response> = fetch,
 ) {
   async function request<T>(
@@ -727,9 +727,11 @@ export function createProcessingClient(
     signal: AbortSignal,
     body?: unknown,
   ): Promise<T> {
+    signal.throwIfAborted()
     // 本机读取不生成官方凭据，写入继续走原有一次性授权。
     const localResponse = await tryLocalInformationRead(path, method, signal, body, fetcher).catch(
       (error: unknown) => {
+        signal.throwIfAborted()
         throw new ProcessingRequestError(
           error instanceof LocalInformationReadError &&
             ["authorization", "account_mismatch"].includes(error.kind)
@@ -744,7 +746,8 @@ export function createProcessingClient(
       localResponse ??
       (await (async () => {
         // 每次请求交换主站新凭据，不缓存授权，也不复用官方 Actions 的写入接口。
-        const token = await generate()
+        signal.throwIfAborted()
+        const token = await generate(signal)
         signal.throwIfAborted()
         return fetcher(
           `/information/v1/${path}`,

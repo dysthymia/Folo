@@ -96,6 +96,28 @@ describe("本地读取短时会话", () => {
     expect(fetcher.mock.calls[1]![0]).toBe("/information/api/local-read-session")
   })
 
+  it("取消的读取立即结束，其他读取仍共享在途会话", async () => {
+    const { tryLocalInformationRead } = await import("./local-read-access")
+    const controller = new AbortController()
+    const bootstrap = Promise.withResolvers<Response>()
+    const fetcher = vi.fn((input: string, _init: RequestInit) =>
+      input.endsWith("local-read-session") ? bootstrap.promise : Promise.resolve(Response.json({})),
+    )
+    const canceled = tryLocalInformationRead("runs", "GET", controller.signal, undefined, fetcher)
+    const retained = tryLocalInformationRead("inputs", "GET", signal(), undefined, fetcher)
+
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1))
+    controller.abort()
+    await expect(canceled).rejects.toMatchObject({ name: "AbortError" })
+    expect(fetcher.mock.calls[0]![1].signal?.aborted).toBe(false)
+    bootstrap.resolve(session())
+    await expect(retained).resolves.toMatchObject({ ok: true })
+    expect(fetcher.mock.calls.map(([path]) => path)).toEqual([
+      "/information/api/local-read-session",
+      "/information/v1/inputs",
+    ])
+  })
+
   it("查询 POST 保留 body，写操作和非本机界面交还原调用者", async () => {
     const { tryLocalInformationRead } = await import("./local-read-access")
     const fetcher = vi.fn(async (input: string, _init: RequestInit) =>
@@ -161,6 +183,37 @@ describe("本地读取短时会话", () => {
     await expect(
       tryLocalInformationRead("runs", "GET", signal(), undefined, fetcher),
     ).rejects.toMatchObject({ kind: "account_mismatch" })
+  })
+
+  it("注销再登录后旧读取被拒绝，当前会话仍可复用", async () => {
+    const { tryLocalInformationRead } = await import("./local-read-access")
+    const previousResponse = Promise.withResolvers<Response>()
+    const fetcher = vi
+      .fn<(input: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(session())
+      .mockReturnValueOnce(previousResponse.promise)
+      .mockResolvedValueOnce(session("owner-1", "b".repeat(64)))
+      .mockImplementation(async () => Response.json({ ok: true }))
+    const previous = tryLocalInformationRead("runs", "GET", signal(), undefined, fetcher)
+    const rejected = expect(previous).rejects.toMatchObject({ kind: "account_mismatch" })
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2))
+
+    changeOwner(null)
+    changeOwner("owner-1")
+    await tryLocalInformationRead("inputs", "GET", signal(), undefined, fetcher)
+    previousResponse.resolve(Response.json({ secret: "previous-epoch" }))
+    await rejected
+    await tryLocalInformationRead("inputs", "GET", signal(), undefined, fetcher)
+    expect(fetcher.mock.calls.map(([path]) => path)).toEqual([
+      "/information/api/local-read-session",
+      "/information/v1/runs",
+      "/information/api/local-read-session",
+      "/information/v1/inputs",
+      "/information/v1/inputs",
+    ])
+    expect(new Headers(fetcher.mock.calls[4]![1].headers).get("X-Folo-Local-Read-Token")).toBe(
+      "b".repeat(64),
+    )
   })
 
   it.each(["bootstrap", "data"])("%s 返回401只重获一次，不循环或回退官方", async (stage) => {

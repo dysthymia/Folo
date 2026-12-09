@@ -522,6 +522,7 @@ export async function readingRequest<T>(
   signal: AbortSignal,
   body?: object,
 ): Promise<T> {
+  signal.throwIfAborted()
   // 本机只读先使用短时本地会话；返回 null 才继续原有官方授权流程。
   const localResponse = await tryLocalInformationRead(
     `/information/v1/${path}`,
@@ -529,6 +530,7 @@ export async function readingRequest<T>(
     signal,
     body,
   ).catch((error: unknown) => {
+    signal.throwIfAborted()
     throw new ReadingRequestError(
       error instanceof InformationReleaseMismatch
         ? "version"
@@ -541,10 +543,12 @@ export async function readingRequest<T>(
   const response =
     localResponse ??
     (await (async () => {
+      signal.throwIfAborted()
       const token = await oneTimeToken
-        .generate()
+        .generate({ fetchOptions: { signal } })
         .then(getOneTimeToken)
         .catch((error: unknown) => {
+          signal.throwIfAborted()
           throw new ReadingRequestError(
             error instanceof InformationLoadError &&
               ["authorization", "account_mismatch"].includes(error.kind)

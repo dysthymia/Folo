@@ -43,12 +43,17 @@ export function createWebAuthenticator(store: Store, credentialPath: string, fet
       const reader = new FoloReader({ apiUrl, token, fetch: fetcher })
       const session = await reader.session()
       // 以官方核验的账号为准；绝不信任浏览器传入的账号 ID，也不展示其他账号的数据。
-      if (store.ownerId && store.ownerId !== session.ownerId) {
+      const ownerId = store.ownerId
+      if (ownerId && ownerId !== session.ownerId) {
         throw new WebAuthError(403, "account_mismatch")
       }
-      const sources = store.sources().length ? null : await reader.sources()
-      store.bindOwner(session.ownerId)
-      if (sources) store.replaceSources(sources)
+      // Regular authenticated actions only read the existing binding and source inventory.
+      const sources =
+        !store.sourceInventoryKnown() && store.sources().length === 0
+          ? await reader.sources()
+          : null
+      if (!ownerId) store.bindOwner(session.ownerId)
+      if (sources && !store.sourceInventoryKnown()) store.replaceSources(sources)
       // 后台凭据单独原子保存，关闭页面后仍可运行；不改写用户的 CLI 配置。
       await mkdir(dirname(credentialPath), { recursive: true, mode: 0o700 })
       const temporary = `${credentialPath}.${randomUUID()}.tmp`

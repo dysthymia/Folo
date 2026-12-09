@@ -25,9 +25,12 @@ export const getOneTimeTokenFromResult = (result: unknown) => {
   return "token" in parsed ? parsed.token : parsed.data.token
 }
 
-export const getOneTimeToken = async () => {
+export const getOneTimeToken = async (signal?: AbortSignal) => {
   // 仅使用主站签发的一次性凭据，避免将长期登录信息交给本地服务。
-  return getOneTimeTokenFromResult(await oneTimeToken.generate())
+  signal?.throwIfAborted()
+  const result = await oneTimeToken.generate(signal ? { fetchOptions: { signal } } : undefined)
+  signal?.throwIfAborted()
+  return getOneTimeTokenFromResult(result)
 }
 
 export const requestLocalAISettings = async (

@@ -96,6 +96,29 @@ describe("本机阅读无需官方一次性凭据", () => {
     expect(oneTimeToken.generate).not.toHaveBeenCalled()
     expect(fetcher).toHaveBeenCalledTimes(1)
   })
+
+  it("取消的写入不额外生成或提交一次性凭据", async () => {
+    const controller = new AbortController()
+    const generate = vi.mocked(oneTimeToken.generate)
+    const fetcher = vi.fn()
+    vi.stubGlobal("fetch", fetcher)
+    const write = (signal: AbortSignal) => readingRequest("stories/merge", z.object({}), signal, {})
+
+    await expect(write(AbortSignal.abort())).rejects.toMatchObject({ name: "AbortError" })
+    expect(generate).not.toHaveBeenCalled()
+
+    const issued = Promise.withResolvers<Awaited<ReturnType<typeof oneTimeToken.generate>>>()
+    generate.mockReturnValueOnce(issued.promise)
+    const writing = write(controller.signal)
+    const canceled = expect(writing).rejects.toMatchObject({ name: "AbortError" })
+    await vi.waitFor(() =>
+      expect(generate).toHaveBeenCalledWith({ fetchOptions: { signal: controller.signal } }),
+    )
+    controller.abort()
+    issued.resolve({ data: { token: "official" }, error: null })
+    await canceled
+    expect(fetcher).not.toHaveBeenCalled()
+  })
 })
 
 const snapshot = {
