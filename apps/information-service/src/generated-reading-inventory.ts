@@ -255,6 +255,19 @@ export function generatedSourceCounts(
     }))
 }
 
+export function generatedPossibleHiddenSeqs(db: DatabaseSync): number[] {
+  // Old releases may lack a compact decision summary. Validate those inputs against the saved decision.
+  return db
+    .prepare(
+      `
+    SELECT m.seq FROM ${members} m CROSS JOIN processing_inputs i ON i.seq=m.seq
+    WHERE (m.hidden=1 OR m.invalid=1) AND i.current=1 AND i.status='succeeded'
+  `,
+    )
+    .all()
+    .map((row) => Number(row.seq))
+}
+
 export function generatedMemberFacts(
   db: DatabaseSync,
   seqs: readonly number[],

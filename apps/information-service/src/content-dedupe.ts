@@ -992,17 +992,19 @@ export class ContentDedupeStore {
     edges: Map<number, DedupeEdge>,
   ) {
     const groups = new Map<string, ContentDedupeItem[]>()
+    // Keep the sparse X mirror index first so SQLite never scans the owner's tag inventory.
     const rows = this.db
       .prepare(
         `
       SELECT x.post_id,i.seq,i.owner_id,i.source_key,i.item_id,i.version,i.restored,
         json_remove(t.payload,'$.content','$.description') AS payload,
         t.read_state,NULL AS material,i.material_status
-      FROM content_dedupe_x_members x JOIN content_dedupe_items i
+      FROM content_dedupe_x_members x CROSS JOIN content_dedupe_items i
         ON i.owner_id=x.owner_id AND i.seq=x.seq
-      JOIN content_tag_items t
+      CROSS JOIN content_tag_items t
         ON t.owner_id=i.owner_id AND t.source_key=i.source_key AND t.item_id=i.item_id
       WHERE x.owner_id=? AND t.read_state IN (0,1)
+      ORDER BY t.status,t.read_state,t.published_at,t.item_id
     `,
       )
       .all(owner)
@@ -1052,18 +1054,21 @@ export class ContentDedupeStore {
     if (!owner) return { items, restored, edges }
     const rows = this.db
       .prepare(
-        `SELECT i.seq,i.owner_id,i.source_key,i.item_id,i.version,i.restored,
-          json_remove(t.payload,'$.content','$.description') AS payload,NULL AS material,i.material_status
-          FROM content_dedupe_items i JOIN content_tag_items t
-      ON t.owner_id=i.owner_id AND t.source_key=i.source_key AND t.item_id=i.item_id
-      WHERE i.owner_id=? AND t.fingerprint=i.tag_fingerprint
-        AND ${sameMaterial("t.payload", "i.payload")}
-        AND i.seq IN (
+        `WITH candidates(seq) AS (
           SELECT left_seq FROM content_dedupe_pairs WHERE owner_id=? AND duplicate=1 AND comparison_policy=?
           UNION SELECT right_seq FROM content_dedupe_pairs WHERE owner_id=? AND duplicate=1 AND comparison_policy=?
-          UNION SELECT seq FROM content_dedupe_items WHERE owner_id=? AND restored=1)`,
+          UNION SELECT seq FROM content_dedupe_items WHERE owner_id=? AND restored=1
+        )
+        SELECT i.seq,i.owner_id,i.source_key,i.item_id,i.version,i.restored,
+          json_remove(t.payload,'$.content','$.description') AS payload,NULL AS material,i.material_status
+        FROM candidates c CROSS JOIN content_dedupe_items i ON i.seq=c.seq
+        CROSS JOIN content_tag_items t
+          ON t.owner_id=i.owner_id AND t.source_key=i.source_key AND t.item_id=i.item_id
+        WHERE i.owner_id=? AND t.fingerprint=i.tag_fingerprint
+          AND ${sameMaterial("t.payload", "i.payload")}
+        ORDER BY i.seq`,
       )
-      .all(owner, owner, CONTENT_DEDUPE_POLICY, owner, CONTENT_DEDUPE_POLICY, owner)
+      .all(owner, CONTENT_DEDUPE_POLICY, owner, CONTENT_DEDUPE_POLICY, owner, owner)
     for (const row of rows) {
       items.set(Number(row.seq), this.item(row))
       if (row.restored === 1) restored.add(Number(row.seq))

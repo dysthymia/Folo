@@ -413,11 +413,24 @@ export class Store {
 
   replaceSources(sources: Source[], syncedAt?: string) {
     this.transaction(() => {
-      this.db.exec("UPDATE sources SET active=0")
-      const insert = this.db.prepare("INSERT OR REPLACE INTO sources VALUES (?, ?, 1)")
+      this.db
+        .prepare(
+          `
+        UPDATE sources SET active=0 WHERE active=1 AND key NOT IN (SELECT value FROM json_each(?))
+      `,
+        )
+        .run(JSON.stringify(sources.map((source) => source.key)))
+      const insert = this.db.prepare(`
+        INSERT INTO sources VALUES (?, ?, 1)
+        ON CONFLICT(key) DO UPDATE SET body=excluded.body,active=1
+        WHERE sources.active<>1 OR sources.body<>excluded.body
+      `)
       for (const source of sources) insert.run(source.key, JSON.stringify(source))
       this.db
-        .prepare("INSERT OR REPLACE INTO metadata VALUES ('source_inventory_known', '1')")
+        .prepare(
+          `INSERT INTO metadata VALUES ('source_inventory_known', '1')
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE metadata.value<>excluded.value`,
+        )
         .run()
       // 增量同步传入时间时，来源条件快照与主来源表必须同一事务提交。
       if (syncedAt) {

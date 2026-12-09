@@ -25,6 +25,7 @@ import {
 } from "./generated-feeds"
 import {
   generatedMemberFacts,
+  generatedPossibleHiddenSeqs,
   generatedSourceCounts,
   installGeneratedReadingInventory,
 } from "./generated-reading-inventory"
@@ -38,6 +39,7 @@ import type { ProcessingScheduleConfig } from "./processing-schedule"
 import type { ProcessingStateStore } from "./processing-state"
 import { dedupeContentEvidence, SEMANTIC_DUPLICATE_CONFIDENCE_THRESHOLD } from "./semantic-dedupe"
 import { sourceText } from "./service"
+import { sqliteWriteTransaction } from "./sqlite-write"
 import type { Store } from "./store"
 import { completeStoryMaterial } from "./story-material"
 import type {
@@ -323,6 +325,8 @@ export class ProcessingReadingStore {
   private readonly generated: GeneratedFeedStore
   // 角色投影按指纹持久化：读取只解析已保存结果，重建交给独立进程完成。
   private roleProjection?: {
+    owner: string
+    fingerprint: string
     builtAt: string
     roles: ProcessingEntryRole[]
   }
@@ -416,14 +420,15 @@ export class ProcessingReadingStore {
     // 任何可能改变角色结论的写入都递增修订号；读取据此判断投影是否过期。
     for (const table of [
       "entry_decisions",
-      "processing_inputs",
       "processing_source_item_overrides",
       "processing_entry_overrides",
-      "processing_dedupe_decisions",
       "processing_events",
       "processing_event_members",
       "processing_event_publications",
+      "stories",
       "sources",
+      "source_tag_bindings",
+      "x_saved_queries",
       "rule_set_releases",
     ])
       for (const event of ["insert", "update", "delete"] as const)
@@ -433,6 +438,7 @@ export class ProcessingReadingStore {
              UPDATE processing_role_revision SET revision=revision+1 WHERE id=1;
            END;`,
         )
+    this.installRoleRevisionTriggers()
     installGeneratedReadingInventory(db)
     this.generated = new GeneratedFeedStore(
       db,
@@ -452,6 +458,66 @@ export class ProcessingReadingStore {
     )
     if (!columns.has("entry_status"))
       db.exec("ALTER TABLE processing_reading_snapshot_members ADD COLUMN entry_status TEXT")
+  }
+
+  private installRoleRevisionTriggers() {
+    const installed = () =>
+      this.db
+        .prepare(
+          `
+        SELECT 1 FROM sqlite_schema WHERE name='processing_role_reference_entry_insert'
+          AND NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='processing_role_rev_processing_inputs_insert')
+      `,
+        )
+        .get()
+    if (installed()) return
+    sqliteWriteTransaction(this.db, () => {
+      if (installed()) return
+      // Queue writes can affect roles only if they replace a publication or a saved keeper.
+      const hasSavedKeeper = (seq: string) => `EXISTS (
+        SELECT 1 FROM processing_dedupe_decisions
+        WHERE keep_input_seq=${seq} AND duplicate=1 AND keep_reference=1
+      )`
+      const inputRole = (ref: string) =>
+        `(${ref}.current=1 AND (${ref}.status='succeeded' OR ${hasSavedKeeper(`${ref}.seq`)}))`
+      const inputIsSavedKeeper = (ref: string, itemId: string) => `EXISTS (
+        SELECT 1 FROM processing_inputs i WHERE i.source_key=${ref}.source_key
+          AND i.item_id=${ref}.${itemId} AND i.current=1 AND ${hasSavedKeeper("i.seq")}
+      )`
+      for (const event of ["insert", "update", "delete"] as const) {
+        const refs = event === "update" ? ["OLD", "NEW"] : [event === "delete" ? "OLD" : "NEW"]
+        for (const [table, role, relevant] of [
+          ["processing_inputs", "input", inputRole],
+          ["processing_dedupe_decisions", "dedupe", (ref: string) => `${ref}.duplicate=1`],
+        ] as const)
+          this.db.exec(`
+            DROP TRIGGER IF EXISTS processing_role_rev_${table}_${event};
+            CREATE TRIGGER IF NOT EXISTS processing_role_${role}_${event}
+            AFTER ${event.toUpperCase()} ON ${table} WHEN ${refs.map(relevant).join(" OR ")}
+            BEGIN UPDATE processing_role_revision SET revision=revision+1 WHERE id=1; END;
+          `)
+        const keeperInEntries = refs.map((ref) => inputIsSavedKeeper(ref, "id")).join(" OR ")
+        const entryChanged =
+          event === "insert"
+            ? ` AND NOT EXISTS (SELECT 1 FROM entries e
+                WHERE e.source_key=NEW.source_key AND e.id=NEW.id AND e.body=NEW.body)`
+            : ""
+        this.db.exec(`
+          CREATE TRIGGER IF NOT EXISTS processing_role_reference_entry_${event}
+          ${event === "insert" ? "BEFORE" : "AFTER"} ${event.toUpperCase()} ON entries
+          WHEN (${keeperInEntries})${entryChanged}
+          BEGIN UPDATE processing_role_revision SET revision=revision+1 WHERE id=1; END;
+          CREATE TRIGGER IF NOT EXISTS processing_role_reference_material_${event}
+          AFTER ${event.toUpperCase()} ON processing_material_state
+          WHEN ${refs.map((ref) => inputIsSavedKeeper(ref, "item_id")).join(" OR ")}
+          BEGIN UPDATE processing_role_revision SET revision=revision+1 WHERE id=1; END;
+          CREATE TRIGGER IF NOT EXISTS processing_role_reference_withdrawal_${event}
+          AFTER ${event.toUpperCase()} ON story_material_withdrawals
+          WHEN ${refs.map((ref) => hasSavedKeeper(`${ref}.input_seq`)).join(" OR ")}
+          BEGIN UPDATE processing_role_revision SET revision=revision+1 WHERE id=1; END;
+        `)
+      }
+    })
   }
 
   generatedFeeds() {
@@ -1839,17 +1905,29 @@ export class ProcessingReadingStore {
     // 测试库数据量小且要求在写入后立刻读到新角色，保留同步重建。
     if (process.env.VITEST) return rebuild()
     const row = this.db
-      .prepare("SELECT fingerprint,body,built_at FROM processing_role_projection WHERE owner_id=?")
-      .get(owner)
+      .prepare(
+        `SELECT fingerprint,built_at,
+          CASE WHEN built_at IS NOT ? OR fingerprint IS NOT ? THEN body END AS body
+        FROM processing_role_projection WHERE owner_id=?`,
+      )
+      .get(
+        this.roleProjection?.owner === owner ? this.roleProjection.builtAt : null,
+        this.roleProjection?.fingerprint ?? null,
+        owner,
+      )
     // 首次运行还没有投影，同步建一次；此后读取都不再重建。
     if (!row) return rebuild()
     const builtAt = String(row.built_at)
-    const cached = this.roleProjection?.builtAt === builtAt ? this.roleProjection : null
-    const projection = cached ?? {
-      builtAt,
-      roles: JSON.parse(String(row.body)) as ProcessingEntryRole[],
-    }
-    if (!cached) this.roleProjection = projection
+    const projection =
+      row.body === null
+        ? this.roleProjection!
+        : {
+            owner,
+            fingerprint: String(row.fingerprint),
+            builtAt,
+            roles: JSON.parse(String(row.body)) as ProcessingEntryRole[],
+          }
+    this.roleProjection = projection
     // 交给独立进程重建，请求线程只返回上一版，避免几十秒的同步读取。
     if (String(row.fingerprint) !== this.roleFingerprint()) this.requestRoleProjectionRefresh()
     return projection
@@ -1941,10 +2019,17 @@ export class ProcessingReadingStore {
       .get(owner)
     if (existing && String(existing.fingerprint) === fingerprint) {
       const builtAt = String(existing.built_at)
-      this.roleProjection ??= {
-        builtAt,
-        roles: JSON.parse(String(existing.body)) as ProcessingEntryRole[],
-      }
+      if (
+        this.roleProjection?.owner !== owner ||
+        this.roleProjection.builtAt !== builtAt ||
+        this.roleProjection.fingerprint !== fingerprint
+      )
+        this.roleProjection = {
+          owner,
+          fingerprint,
+          builtAt,
+          roles: JSON.parse(String(existing.body)) as ProcessingEntryRole[],
+        }
       return {
         ownerId: owner,
         roles: this.roleProjection.roles.length,
@@ -1970,14 +2055,30 @@ export class ProcessingReadingStore {
         ? String(existing.fingerprint)
         : fingerprint
     const builtAt = new Date().toISOString()
-    this.db
-      .prepare("INSERT OR REPLACE INTO processing_role_projection VALUES(?,?,?,?)")
-      .run(owner, savedFingerprint, JSON.stringify(roles), builtAt)
-    this.roleProjection = { builtAt, roles }
+    // A manual override may have published a newer projection while this process was rebuilding.
+    const save = this.db
+      .prepare(
+        `INSERT INTO processing_role_projection VALUES(?,?,?,?)
+        ON CONFLICT(owner_id) DO UPDATE SET fingerprint=excluded.fingerprint,
+          body=excluded.body,built_at=excluded.built_at
+        WHERE ? OR (processing_role_projection.built_at IS ?
+          AND processing_role_projection.fingerprint IS ?)`,
+      )
+      .run(
+        owner,
+        savedFingerprint,
+        JSON.stringify(roles),
+        builtAt,
+        Number(affected !== undefined),
+        existing?.built_at ?? null,
+        existing?.fingerprint ?? null,
+      )
+    const changed = Number(save.changes) > 0
+    if (changed) this.roleProjection = { owner, fingerprint: savedFingerprint, builtAt, roles }
     return {
       ownerId: owner,
       roles: roles.length,
-      changed: true,
+      changed,
       durationMs: Date.now() - startedAt,
     }
   }
@@ -2026,30 +2127,61 @@ export class ProcessingReadingStore {
     }
   }
 
+  private roleCandidateInputs() {
+    // Use publication pointers and presentation fields to find potential roles.
+    // The existing role builder still verifies every decision and relationship.
+    const seqs = new Set(generatedPossibleHiddenSeqs(this.db))
+    for (const row of this.db
+      .prepare(
+        `
+      SELECT i.seq FROM processing_source_item_overrides o
+      CROSS JOIN processing_inputs i ON i.source_key=o.source_key AND i.item_id=o.item_id
+      WHERE i.current=1 AND i.status='succeeded' AND o.mode IN ('hide','restore')
+    `,
+      )
+      .all())
+      seqs.add(Number(row.seq))
+    const storySeqs = this.db
+      .prepare("SELECT DISTINCT input_seq FROM story_current_member_index")
+      .all()
+      .map((row) => Number(row.input_seq))
+    if (storySeqs.length) {
+      for (const seq of storySeqs) seqs.add(seq)
+      const storyIdentities = new Set(
+        this.readingInputs(undefined, undefined, storySeqs).map(({ body }) =>
+          contentIdentity(body),
+        ),
+      )
+      // A syndicated copy can have a different raw link or source. Retain normalized identity matching.
+      for (const input of this.readingInputs(undefined, undefined, undefined, true))
+        if (storyIdentities.has(contentIdentity(input.body))) seqs.add(input.seq)
+    }
+    const fingerprints = activeDedupeActions(this.automation.effective().config).map(
+      (action) => action.fingerprint,
+    )
+    if (fingerprints.length)
+      for (const row of this.db
+        .prepare(
+          `
+        SELECT keep_input_seq,hide_input_seq FROM processing_dedupe_decisions
+        WHERE config_fingerprint IN (SELECT value FROM json_each(?))
+          AND duplicate=1 AND evaluation_status='decided' AND confidence>=?
+      `,
+        )
+        .all(JSON.stringify(fingerprints), SEMANTIC_DUPLICATE_CONFIDENCE_THRESHOLD)) {
+        if (row.keep_input_seq !== null) seqs.add(Number(row.keep_input_seq))
+        if (row.hide_input_seq !== null) seqs.add(Number(row.hide_input_seq))
+      }
+    return this.automation.inputs([...seqs])
+  }
+
   private buildRoles(scopedInputs?: ProcessingInput[]): ProcessingEntryRole[] {
     if (!this.ownerId()) return []
-
-    const inputSeqs = scopedInputs?.map((input) => input.seq)
+    const inputs = scopedInputs ?? this.roleCandidateInputs()
+    const inputSeqs = inputs.map((input) => input.seq)
     const publishedBySeq = scopedInputs
       ? new Map(this.processingState.published(inputSeqs).map((value) => [value.input.seq, value]))
-      : this.publishedLookup()
-    // 角色只依赖已发布条目及已保存去重关系的保留方；跳过无关的待处理和已读正文。
-    const referenceSeqs = scopedInputs
-      ? []
-      : this.db
-          .prepare(
-            "SELECT DISTINCT keep_input_seq AS seq FROM processing_dedupe_decisions WHERE duplicate=1 AND keep_input_seq IS NOT NULL",
-          )
-          .all()
-          .map((row) => Number(row.seq))
-          .filter((seq) => !publishedBySeq.has(seq))
-    const inputs =
-      scopedInputs ??
-      [
-        // 遍历时立即只保留输入，不能先展开 values() 再映射，重新物化全库完整分析。
-        ...Array.from(publishedBySeq.values(), ({ input }) => input),
-        ...this.automation.inputs(referenceSeqs),
-      ].sort((left, right) => left.seq - right.seq)
+      : this.publishedLookup(inputSeqs)
     const inputBySeq = new Map(inputs.map((input) => [input.seq, input]))
     const inputByItem = new Map(inputs.map((input) => [input.itemId, input]))
     const sourceTitles = new Map(
@@ -2117,9 +2249,9 @@ export class ProcessingReadingStore {
       }
     }
     for (const input of inputs) {
+      if (roles.has(input.seq) || mergedInto.has(input.seq)) continue
       const published = publishedBySeq.get(input.seq)
       if (!published || !storyRepresentsWholeEntry(published)) continue
-      if (roles.has(input.seq) || mergedInto.has(input.seq)) continue
       const representativeSeq = storyByContent.get(contentIdentity(input.body))
       if (representativeSeq === undefined || representativeSeq === input.seq) continue
       mergedInto.set(input.seq, representativeSeq)
@@ -2241,7 +2373,7 @@ export class ProcessingReadingStore {
     for (const input of inputs) {
       const override = overrides.get(input.seq)
       if (override?.mode !== "restore") continue
-      if (!publishedBySeq.has(input.seq)) continue
+      if (!publishedBySeq.get(input.seq)) continue
       // 可见综述代表保留阅读入口；恢复标识只替换独立报道的隐藏或空角色。
       if (roles.get(input.seq)?.kind === "story") continue
       // 有效人工覆盖本身就是标识依据；去重已排除恢复项，不能再依赖残留的 merged 角色。
@@ -2318,14 +2450,7 @@ export class ProcessingReadingStore {
       }
       return cache.get(seq)
     }
-    const state = this.processingState
-    return {
-      get,
-      has: (seq: number) => get(seq) !== undefined,
-      *values() {
-        yield* state.scanPublished(seqs)
-      },
-    }
+    return { get }
   }
 
   /** 去重与角色复用同一可读 Story 资格，失效、待修复或不可读版本不占用原文。 */
@@ -2544,6 +2669,7 @@ export class ProcessingReadingStore {
     sourceKeys?: readonly string[],
     since?: string,
     inputSeqs?: readonly number[],
+    completedOnly = false,
   ): ReadingInput[] {
     return this.db
       .prepare(
@@ -2553,6 +2679,7 @@ export class ProcessingReadingStore {
       json_extract(body,'$.read') AS read,json_extract(body,'$.collected') AS collected,
       json_extract(body,'$.feedId') AS feed_id,json_extract(body,'$.feedKind') AS feed_kind
       FROM processing_inputs ${inputSeqs ? "NOT INDEXED" : ""} WHERE current=1
+      ${completedOnly ? "AND status='succeeded'" : ""}
       ${sourceKeys ? "AND source_key IN (SELECT value FROM json_each(?))" : ""}
       ${since ? "AND julianday(json_extract(body,'$.publishedAt')) >= julianday(?)" : ""}
       ${inputSeqs ? "AND seq IN (SELECT value FROM json_each(?))" : ""} ORDER BY seq`,

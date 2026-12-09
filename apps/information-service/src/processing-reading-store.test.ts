@@ -34,6 +34,7 @@ const source = {
 
 it("角色投影过期时后台派生进程，在途请求和已更新指纹都复用已有结果", () => {
   const store = fixture()
+  publishRelease(store)
   const child = new childProcess.ChildProcess()
   vi.spyOn(child, "unref").mockImplementation(() => {})
   const spawn = vi.mocked(childProcess.spawn).mockReturnValue(child)
@@ -57,8 +58,11 @@ it("角色投影过期时后台派生进程，在途请求和已更新指纹都�
     store.reading.requestRoleProjectionRefresh()
     expect(spawn).toHaveBeenCalledOnce()
 
-    // 接下来真正有变化才需要下一次刷新。
+    // 普通待处理输入不会改变角色；生效的发布仍会刷新。
     store.saveEntry(entry("after-refresh", "2026-12-06T00:00:00.000Z"))
+    store.reading.requestRoleProjectionRefresh()
+    expect(spawn).toHaveBeenCalledOnce()
+    publishDecision(store, entry("new-hide", "2026-12-06T00:00:00.000Z"), { status: "hide" })
     store.reading.requestRoleProjectionRefresh()
     expect(spawn).toHaveBeenCalledTimes(2)
   } finally {
@@ -307,35 +311,35 @@ describe("语义去重包含链角色", () => {
   it("完整角色重建与综述代表核验按范围读取，不常驻全库分析", () => {
     const { store, a } = containmentFixture(false)
     const other = publishInput(store, entry("other-story", "2026-01-05T00:00:00.000Z"))
+    const ordinary = Array.from({ length: 512 }, (_, index) => {
+      const input = entry(`ordinary-${index}`, "2026-01-04T00:00:00.000Z")
+      const target = store.automation.assign(store.automation.capture(input))
+      store.automation.complete(target, decision(input, target.seq))
+      return target.seq
+    })
+    const mirror = publishInput(store, {
+      ...a.body,
+      id: "story-repost",
+      url: `${a.body.url}?utm_source=story-test`,
+    })
     createAggregateStory(store, [a, other], "独立综述")
     const expected = store.reading.roles()
+    expect(expected).toContainEqual(
+      expect.objectContaining({ inputSeq: mirror.seq, kind: "merged" }),
+    )
+    publishDecision(store, entry("new-hidden", "2026-01-06T00:00:00.000Z"), { status: "hide" })
+    const ignored = new Set(ordinary)
     const published = store.processingState.published.bind(store.processingState)
     const reads = vi.spyOn(store.processingState, "published").mockImplementation((seqs) => {
-      // 包括 worker 收尾重建在内的入口，都不能回退到全量完整决定数组。
-      if (!seqs || seqs.length > 32) throw new Error("unbounded_decision_read")
+      if (!seqs || seqs.length > 32 || seqs.some((seq) => ignored.has(seq)))
+        throw new Error("unrelated_decision_read")
       return published(seqs)
     })
-    const scan = store.processingState.scanPublished.bind(store.processingState)
-    vi.spyOn(store.processingState, "scanPublished").mockImplementation((seqs) => ({
-      *[Symbol.iterator]() {
-        for (const item of scan(seqs)) {
-          let consumed = false
-          yield {
-            ...item,
-            get input() {
-              consumed = true
-              return item.input
-            },
-          }
-          // 下一篇到来前就必须提取所需输入，防止先展开全部完整分析再做映射。
-          if (!consumed) throw new Error("eager_decision_materialization")
-        }
-      },
-    }))
-    // 改变投影指纹，确保验证重建本身，而非命中上一次结果缓存。
-    store.saveEntry(entry("unrelated-pending", "2026-01-06T00:00:00.000Z"))
     expect(store.reading.rebuildRoleProjection().changed).toBe(true)
-    expect(store.reading.roles()).toEqual(expected)
+    expect(store.reading.roles()).toEqual([
+      ...expected,
+      expect.objectContaining({ itemId: "new-hidden", kind: "hidden" }),
+    ])
     expect(store.reading.representedInputSeqs()).toEqual(new Set([a.seq, other.seq]))
     const prepare = DatabaseSync.prototype.prepare
     const queryGuard = vi.spyOn(DatabaseSync.prototype, "prepare").mockImplementation(function (
@@ -654,6 +658,7 @@ describe("已读缓存参考的合并投影", () => {
     "参考资格失效后不再隐藏未读条目：%s",
     (change) => {
       const { store, keep, reference } = readReferenceFixture()
+      expect(rolesOf(store).some((role) => role.itemId === "covered")).toBe(true)
       if (change === "unread") store.saveEntry({ ...reference, read: false })
       if (change === "restore") store.processingState.setOverride(keep.seq, "restore", 0)
       if (change === "material") store.processingState.setMaterial(keep, "missing")
@@ -2377,7 +2382,7 @@ it("scoped rebuild does not mark an already stale projection as current", () => 
         .get("owner")!.fingerprint,
     )
   const before = fingerprint()
-  store.saveEntry(entry("outside-later", "2026-01-06T00:00:00.000Z"))
+  publishDecision(store, entry("outside-later", "2026-01-06T00:00:00.000Z"), { status: "hide" })
   expect(store.reading.projectionFingerprint()).not.toBe(before)
   processingApi(store, "POST", `/processing/entries/${b.seq}/override`, {
     mode: "restore",
@@ -2385,4 +2390,43 @@ it("scoped rebuild does not mark an already stale projection as current", () => 
   })
   expect(fingerprint()).toBe(before)
   expect(store.reading.projectionFingerprint()).not.toBe(before)
+})
+
+it("source synchronization invalidates roles only when the active inventory changes", () => {
+  const store = fixture()
+  store.reading.rebuildRoleProjection()
+  const before = store.reading.projectionFingerprint()
+  store.replaceSources([{ ...source }])
+  expect(store.reading.projectionFingerprint()).toBe(before)
+  const moved = {
+    ...source,
+    title: "Renamed",
+    category: "New",
+    view: 1 as const,
+    hideFromTimeline: true,
+  }
+  store.replaceSources([moved])
+  expect(store.sources()).toEqual([moved])
+  expect(store.reading.projectionFingerprint()).not.toBe(before)
+  const after = store.reading.projectionFingerprint()
+  store.replaceSources([])
+  expect(store.sources()).toEqual([])
+  expect(store.reading.projectionFingerprint()).not.toBe(after)
+  const removed = store.reading.projectionFingerprint()
+  store.replaceSources([moved])
+  expect(store.sources()).toEqual([moved])
+  expect(store.reading.projectionFingerprint()).not.toBe(removed)
+})
+
+it("projects a hidden legacy decision with no status summary", () => {
+  const store = fixture()
+  publishRelease(store)
+  const hidden = publishDecision(store, entry("old-hide", "2026-01-06T00:00:00.000Z"), {
+    status: "hide",
+  })
+  const db = (store as unknown as { db: DatabaseSync }).db
+  db.prepare("DELETE FROM entry_decision_status WHERE input_seq=?").run(hidden.seq)
+  expect(rolesOf(store)).toEqual([
+    expect.objectContaining({ itemId: hidden.itemId, kind: "hidden" }),
+  ])
 })
