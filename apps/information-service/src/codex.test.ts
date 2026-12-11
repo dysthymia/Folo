@@ -666,3 +666,89 @@ test("queued requests record one ledger row with wait, execution and safe task c
   assert.equal(row.usage, null)
   assert.ok(!raw.includes("仅总结这段中文文章。"))
 })
+
+test("direct OpenAI Responses mode does not launch the CLI and records validated output and usage", async (t) => {
+  const f = await fixture('throw new Error("CLI must not run");')
+  const calls: Array<{ url: string; init?: RequestInit }> = []
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    calls.push({ url, init })
+    return Response.json({
+      status: "completed",
+      output: [
+        { type: "reasoning", summary: [] },
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: '{"summary":"ok"}' }],
+        },
+      ],
+      usage: { input_tokens: 10, output_tokens: 3, input_tokens_details: { cached_tokens: 2 } },
+    })
+  })
+  const receipt: string[] = []
+  const result = await f.run({
+    qianwen: { provider: "openai-api", baseUrl: "https://api.openai.com/v1", apiKey: "fake-key" },
+    command: "/not-a-real-cli",
+    reasoningEffort: "high",
+    surfaceReceipt: (r) => receipt.push(r.rawResponse ?? ""),
+  })
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]!.url, "https://api.openai.com/v1/responses")
+  assert.equal(calls[0]!.init?.redirect, "error")
+  const body = JSON.parse(String(calls[0]!.init?.body))
+  assert.equal(body.store, false)
+  assert.equal(body.reasoning.effort, "high")
+  assert.deepEqual(body.tools, [])
+  assert.deepEqual(body.text.format.schema, schema)
+  assert.deepEqual(result.result, { summary: "ok" })
+  assert.deepEqual(result.usage, { inputTokens: 10, outputTokens: 3, cachedInputTokens: 2 })
+  assert.deepEqual(receipt, ['{"summary":"ok"}'])
+  const ledger = await readFile(join(f.runtimeDir, "codex-usage.jsonl"), "utf8")
+  assert.equal(JSON.parse(ledger).provider, "openai-api")
+  assert.equal(JSON.parse(ledger).resultSource, "api")
+  assert.doesNotMatch(ledger, /fake-key|仅总结这段中文文章|summary/)
+})
+
+test("direct API failures never retry or fall back to Codex and do not leak provider bodies", async (t) => {
+  const f = await fixture('throw new Error("CLI must not run");')
+  let count = 0
+  t.mock.method(globalThis, "fetch", async () => {
+    count++
+    return Response.json({ error: { message: "PRIVATE_PROVIDER_ERROR" } }, { status: 429 })
+  })
+  await assert.rejects(
+    f.run({ qianwen: { provider: "openai-api", apiKey: "fake-key" } }),
+    hasCode("RATE_LIMIT"),
+  )
+  assert.equal(count, 1)
+  assert.doesNotMatch(
+    await readFile(join(f.runtimeDir, "codex-usage.jsonl"), "utf8"),
+    /PRIVATE_PROVIDER_ERROR|fake-key/,
+  )
+})
+
+test("direct API rejects incomplete or refused results and retains billed token counts", async (t) => {
+  const f = await fixture('throw new Error("CLI must not run");')
+  t.mock.method(globalThis, "fetch", async () =>
+    Response.json({
+      status: "completed",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "refusal", refusal: "private-refusal" }],
+        },
+      ],
+      usage: { input_tokens: 8, output_tokens: 2, input_tokens_details: { cached_tokens: 1 } },
+    }),
+  )
+  await assert.rejects(
+    f.run({ qianwen: { provider: "openai-api", apiKey: "fake-key" } }),
+    (e: unknown) =>
+      e instanceof CodexRunError && e.code === "INVALID_OUTPUT" && e.usage?.inputTokens === 8,
+  )
+  assert.doesNotMatch(
+    await readFile(join(f.runtimeDir, "codex-usage.jsonl"), "utf8"),
+    /private-refusal/,
+  )
+})

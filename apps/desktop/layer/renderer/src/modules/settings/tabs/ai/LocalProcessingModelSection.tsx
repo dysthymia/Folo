@@ -68,12 +68,14 @@ export function ProcessingModelEditor() {
   const { t } = useTranslation("app")
   const queryClient = useQueryClient()
   const [settings, setSettings] = useState<ProcessingModelSettings | null>(null)
-  const [mode, setMode] = useState<"codex" | "custom">("custom")
+  const [mode, setMode] = useState<"codex" | "openai-api" | "custom">("custom")
   const [customProvider, setCustomProvider] = useState<"qianwen" | "openai-compatible">(
     "openai-compatible",
   )
   const [customModel, setCustomModel] = useState("")
   const [codexModel, setCodexModel] = useState("")
+  const [openaiModel, setOpenaiModel] = useState("gpt-6-luna")
+  const [openaiEffort, setOpenaiEffort] = useState<ProcessingReasoningEffort>("high")
   const [reasoningEffort, setReasoningEffort] = useState<ProcessingReasoningEffort>("low")
   const [baseUrl, setBaseUrl] = useState(qianwenBaseUrl)
   const [catalog, setCatalog] = useState<ProcessingModelCatalog | null>(null)
@@ -94,12 +96,22 @@ export function ProcessingModelEditor() {
       .then((value) => {
         if (controller.signal.aborted) return
         setSettings(value)
-        setMode(value.provider === "codex" ? "codex" : "custom")
+        setMode(
+          value.provider === "codex" || value.provider === "openai-api" ? value.provider : "custom",
+        )
+        if (value.openaiApiPreset) {
+          setOpenaiModel(value.openaiApiPreset.model)
+          setOpenaiEffort(value.openaiApiPreset.reasoningEffort ?? "low")
+        }
+        if (value.codexPreset) {
+          setCodexModel(value.codexPreset.model)
+          setReasoningEffort(value.codexPreset.reasoningEffort ?? "low")
+        }
         if (value.provider === "codex") {
           setCodexModel(value.model)
           // 未保存过推理强度的旧配置沿用 low，不按模型默认值自动提高用量。
           setReasoningEffort(value.reasoningEffort ?? "low")
-        } else {
+        } else if (value.provider !== "openai-api") {
           setCustomProvider(value.provider)
           setCustomModel(value.model)
           setBaseUrl(value.baseUrl ?? qianwenBaseUrl)
@@ -144,6 +156,7 @@ export function ProcessingModelEditor() {
     canonicalUrl &&
     canonicalUrl === canonicalBaseUrl(previousUrl ?? ""),
   )
+  const retainedOpenAIKey = Boolean(settings?.openaiApiPreset?.hasApiKey)
   const validSelection =
     mode === "codex"
       ? !catalogBusy &&
@@ -151,8 +164,11 @@ export function ProcessingModelEditor() {
         catalog?.available &&
         selectedCodexModel &&
         allowedEfforts.includes(reasoningEffort)
-      : Boolean(customModel.trim() && canonicalUrl && (apiKey.trim() || retainedKey))
-  const selectedModel = mode === "codex" ? codexModel : customModel.trim()
+      : mode === "openai-api"
+        ? Boolean(openaiModel.trim() && (apiKey.trim() || retainedOpenAIKey))
+        : Boolean(customModel.trim() && canonicalUrl && (apiKey.trim() || retainedKey))
+  const selectedModel =
+    mode === "codex" ? codexModel : mode === "openai-api" ? openaiModel.trim() : customModel.trim()
   const save = async () => {
     if (!settings || busy || !validSelection) return
     const controller = new AbortController()
@@ -164,12 +180,19 @@ export function ProcessingModelEditor() {
       const value = await client.saveModelSettings(
         mode === "codex"
           ? { provider: "codex", model: selectedModel, reasoningEffort }
-          : {
-              provider: customProvider,
-              model: selectedModel,
-              ...(customProvider === "openai-compatible" ? { baseUrl: canonicalUrl! } : {}),
-              ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
-            },
+          : mode === "openai-api"
+            ? {
+                provider: "openai-api",
+                model: selectedModel,
+                reasoningEffort: openaiEffort,
+                ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+              }
+            : {
+                provider: customProvider,
+                model: selectedModel,
+                ...(customProvider === "openai-compatible" ? { baseUrl: canonicalUrl! } : {}),
+                ...(apiKey.trim() ? { apiKey: apiKey.trim() } : {}),
+              },
         controller.signal,
       )
       if (controller.signal.aborted) return
@@ -214,10 +237,10 @@ export function ProcessingModelEditor() {
           {t("automation.model.saved")}
         </p>
       )}
-      {settings && mode === "custom" && (
+      {settings && mode !== "codex" && (
         <p className="text-xs text-text-secondary">
           {t(
-            retainedKey
+            (mode === "openai-api" ? retainedOpenAIKey : retainedKey)
               ? "information.model_settings.key_configured"
               : "information.model_settings.key_missing",
           )}
@@ -230,12 +253,13 @@ export function ProcessingModelEditor() {
             className={processingInputClass}
             value={mode}
             onChange={(event) => {
-              setMode(event.target.value as "codex" | "custom")
+              setMode(event.target.value as "codex" | "openai-api" | "custom")
               setSaved(false)
               setApiKey("")
             }}
           >
             <option value="codex">{t("automation.model.codex")}</option>
+            <option value="openai-api">{t("automation.model.openai_api")}</option>
             <option value="custom">{t("automation.model.custom")}</option>
           </select>
         </label>
@@ -338,6 +362,38 @@ export function ProcessingModelEditor() {
             </button>
             <p className="text-xs text-text-secondary">{t("automation.model.codex_hint")}</p>
           </div>
+        ) : mode === "openai-api" ? (
+          <div className="space-y-3">
+            <p className="text-xs text-text-secondary">{t("automation.model.openai_api_hint")}</p>
+            <label className="block space-y-1 text-sm">
+              <span>{t("information.model_settings.model")}</span>
+              <input
+                className={processingInputClass}
+                value={openaiModel}
+                onChange={(event) => {
+                  setOpenaiModel(event.target.value)
+                  setSaved(false)
+                }}
+              />
+            </label>
+            <label className="block space-y-1 text-sm">
+              <span>{t("automation.model.reasoning_effort")}</span>
+              <select
+                className={processingInputClass}
+                value={openaiEffort}
+                onChange={(event) => {
+                  setOpenaiEffort(event.target.value as ProcessingReasoningEffort)
+                  setSaved(false)
+                }}
+              >
+                {(["none", "low", "medium", "high", "xhigh", "max"] as const).map((effort) => (
+                  <option key={effort} value={effort}>
+                    {t(effortLabels[effort])} · {effort}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
         ) : (
           <div className="space-y-3">
             <button
@@ -388,7 +444,7 @@ export function ProcessingModelEditor() {
             </label>
           </div>
         )}
-        {mode === "custom" && (
+        {mode !== "codex" && (
           <label className="block space-y-1 text-sm">
             <span>{t("information.model_settings.api_key")}</span>
             <input

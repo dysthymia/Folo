@@ -6,7 +6,7 @@ import { tryLocalInformationRead } from "../information/local-read-access"
 
 const localAISettingsSchema = z.object({
   // 本机对话与后台共用已保存的自定义模型，不能因提供商新增而退回云端。
-  provider: z.enum(["qianwen", "codex", "openai-compatible"]),
+  provider: z.enum(["qianwen", "codex", "openai-compatible", "openai-api"]),
   model: z.string().min(1),
   hasApiKey: z.boolean(),
 })

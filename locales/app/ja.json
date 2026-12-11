@@ -268,6 +268,8 @@
   "automation.model.effort_unavailable": "このモデルは選択した強度に対応していません。対応する推論強度を選択してください。",
   "automation.model.effort_xhigh": "さらに高い",
   "automation.model.open": "AI設定を開く",
+  "automation.model.openai_api": "OpenAI API（直接接続）",
+  "automation.model.openai_api_hint": "Codex CLI を起動せず OpenAI API 組織のクレジットを直接利用します。API キーに課金され、Codex へ自動で切り替わりません。",
   "automation.model.qianwen_preset": "Qianwen設定を使う",
   "automation.model.reasoning_effort": "推論の強度",
   "automation.model.save_hint": "保存後の呼び出しに適用されます。実行中の呼び出しや過去の結果は変わりません。",

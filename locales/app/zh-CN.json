@@ -268,6 +268,8 @@
   "automation.model.effort_unavailable": "当前强度不受此模型支持，请选择该模型可用的推理强度。",
   "automation.model.effort_xhigh": "更高",
   "automation.model.open": "打开 AI 设置",
+  "automation.model.openai_api": "OpenAI API 直连",
+  "automation.model.openai_api_hint": "直接使用 OpenAI API 组织额度，不启动 Codex CLI。使用 API Key 计费；不自动回退到 Codex。",
   "automation.model.qianwen_preset": "使用千问配置",
   "automation.model.reasoning_effort": "推理强度",
   "automation.model.save_hint": "点击保存后用于后续调用，正在运行的调用与历史结果保持不变。",

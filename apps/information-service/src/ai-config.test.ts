@@ -316,3 +316,52 @@ it("accepts an 85 percent Decisions threshold and rejects values below it", asyn
     config.saveDecisions({ ...defaultDecisionsSettings, threshold: 0.849 }),
   ).rejects.toThrow("invalid_ai_config")
 })
+
+it("preserves independent OpenAI API and Codex presets, never exposing or repurposing the API key", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "folo-api-mode-"))
+  directories.push(directory)
+  const config = new AIConfigStore(join(directory, "ai.json"), modelCatalog)
+  await config.save({ provider: "qianwen", model: "previous-custom", apiKey: "old-private" })
+  await config.save({ provider: "codex", model: "test-rich", reasoningEffort: "high" })
+  await expect(config.save({ provider: "openai-api", model: "gpt-6-luna" })).rejects.toThrow(
+    "ai_key_required",
+  )
+  await expect(
+    config.save({
+      provider: "openai-api",
+      model: "gpt-6-luna",
+      apiKey: "official-private",
+      baseUrl: "https://wrong.example/v1",
+    }),
+  ).rejects.toThrow("invalid_ai_config")
+  const publicSettings = await config.save({
+    provider: "openai-api",
+    model: "gpt-6-luna",
+    reasoningEffort: "high",
+    apiKey: "official-private",
+  })
+  expect(publicSettings).toMatchObject({
+    provider: "openai-api",
+    hasApiKey: true,
+    openaiApiPreset: { model: "gpt-6-luna", reasoningEffort: "high", hasApiKey: true },
+    codexPreset: { model: "test-rich", reasoningEffort: "high" },
+  })
+  expect(JSON.stringify(publicSettings)).not.toContain("official-private")
+  expect(await config.execution()).toEqual({
+    provider: "openai-api",
+    baseUrl: "https://api.openai.com/v1",
+    apiKey: "official-private",
+  })
+  const snapshot = await config.read()
+  await config.save({ provider: "codex", model: "test-rich", reasoningEffort: "high" })
+  expect(await config.execution()).toBeUndefined()
+  await expect(config.execution("openai-api", undefined, "gpt-6-luna")).rejects.toThrow(
+    "ai_config_changed",
+  )
+  expect(await config.execution(snapshot)).toMatchObject({ apiKey: "official-private" })
+  expect((await config.publicSettings()).openaiApiPreset?.hasApiKey).toBe(true)
+  await config.save({ provider: "openai-api", model: "gpt-6-luna", reasoningEffort: "high" })
+  expect(await config.execution()).toMatchObject({ apiKey: "official-private" })
+  await config.save({ provider: "qianwen", model: "previous-custom" })
+  expect(await config.execution()).toEqual({ apiKey: "old-private" })
+})

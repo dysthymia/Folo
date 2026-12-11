@@ -5,7 +5,7 @@ import { informationSnapshotSchema } from "./snapshot"
 
 const informationAISettingsSchema = z.object({
   // 兼容页也读取自定义模型的公开地址，不接收任何密钥字段。
-  provider: z.enum(["qianwen", "codex", "openai-compatible"]),
+  provider: z.enum(["qianwen", "codex", "openai-compatible", "openai-api"]),
   model: z.string().min(1),
   hasApiKey: z.boolean(),
   baseUrl: z.string().optional(),
@@ -16,7 +16,7 @@ const informationAISettingsSchema = z.object({
 
 const informationAISettingsInputSchema = z.object({
   // 地址只在用户保存配置时提交，读取状态不会触发模型请求。
-  provider: z.enum(["qianwen", "codex", "openai-compatible"]),
+  provider: z.enum(["qianwen", "codex", "openai-compatible", "openai-api"]),
   model: z.string().min(1),
   apiKey: z.string().min(1).optional(),
   baseUrl: z.string().optional(),

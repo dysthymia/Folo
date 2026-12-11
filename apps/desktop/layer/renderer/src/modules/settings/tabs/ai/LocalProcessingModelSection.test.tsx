@@ -265,3 +265,35 @@ describe("原AI设置中的实际执行配置", () => {
     )
   })
 })
+
+it("chooses OpenAI API directly and returns to Codex without replacing the stored API key", async () => {
+  mocks.load.mockResolvedValue({
+    provider: "codex",
+    model: "codex-one",
+    reasoningEffort: "low",
+    hasApiKey: false,
+  })
+  mocks.save.mockResolvedValueOnce({
+    provider: "openai-api",
+    model: "gpt-6-luna",
+    reasoningEffort: "high",
+    hasApiKey: true,
+    openaiApiPreset: { model: "gpt-6-luna", reasoningEffort: "high", hasApiKey: true },
+    codexPreset: { model: "codex-one", reasoningEffort: "low" },
+  })
+  await act(async () => root.render(<LocalProcessingModelSection />))
+  await inputValue(control<HTMLSelectElement>("automation.model.source"), "openai-api")
+  expect(control<HTMLInputElement>("information.model_settings.model").value).toBe("gpt-6-luna")
+  expect(saveButton().disabled).toBe(true)
+  await inputValue(control<HTMLInputElement>("information.model_settings.api_key"), "offline-key")
+  await act(async () => saveButton().click())
+  expect(mocks.save).toHaveBeenLastCalledWith(
+    { provider: "openai-api", model: "gpt-6-luna", reasoningEffort: "high", apiKey: "offline-key" },
+    expect.any(AbortSignal),
+  )
+  expect(control<HTMLInputElement>("information.model_settings.api_key").value).toBe("")
+  await inputValue(control<HTMLSelectElement>("automation.model.source"), "codex")
+  expect(control<HTMLSelectElement>("automation.model.codex_model").value).toBe("codex-one")
+  await inputValue(control<HTMLSelectElement>("automation.model.source"), "openai-api")
+  expect(saveButton().disabled).toBe(false)
+})

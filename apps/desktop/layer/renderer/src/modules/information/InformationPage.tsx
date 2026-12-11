@@ -148,8 +148,8 @@ export function InformationPage() {
           model,
           ...(provider === "openai-compatible" && { baseUrl: baseUrl.trim() }),
           // 兼容入口保存同一 Codex 模型时保留主设置页选定的强度，换模型后重新验证。
-          ...(provider === "codex" &&
-          settings?.provider === "codex" &&
+          ...((provider === "codex" || provider === "openai-api") &&
+          settings?.provider === provider &&
           settings.model === model &&
           settings.reasoningEffort
             ? { reasoningEffort: settings.reasoningEffort }
@@ -273,6 +273,7 @@ export function InformationPage() {
                       {t("information.model_settings.provider_qianwen")}
                     </option>
                     <option value="codex">{t("information.model_settings.provider_codex")}</option>
+                    <option value="openai-api">{t("automation.model.openai_api")}</option>
                     <option value="openai-compatible">{t("automation.model.custom")}</option>
                   </select>
                 </label>

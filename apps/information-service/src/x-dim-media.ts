@@ -614,11 +614,21 @@ export async function reviewXDimMedia({
     const post = textWithQuotes(entry, text, discovered)
     if (!post) return null
     const config = await aiConfig.read()
-    if (config.provider !== "codex" || !(await supportsLocalImageInput(config.model))) return null
+    if (
+      (config.provider !== "codex" && config.provider !== "openai-api") ||
+      !(await supportsLocalImageInput(config.model))
+    )
+      return null
 
     // 单独序列化媒体下载、转码和两步复核，避免与模型调用自身的队列自锁。
     return await runSerialized(join(runtimeDir, "x-dim-media"), signal, async () => {
-      const modelOptions = { model: config.model, runtimeDir, signal, purpose }
+      const modelOptions = {
+        model: config.model,
+        runtimeDir,
+        signal,
+        purpose,
+        ...(config.provider === "openai-api" ? { qianwen: await aiConfig.execution(config) } : {}),
+      }
       const first = await (reviewExecute?.("X 图文初筛") ?? runCodexJson)({
         ...modelOptions,
         reasoningEffort: "low",

@@ -419,9 +419,26 @@ export const automationStatusSchema = z
 export type AutomationStatus = z.infer<typeof automationStatusSchema>
 const processingModelSettingsSchema = z
   .object({
-    provider: z.enum(["qianwen", "codex", "openai-compatible"]),
+    provider: z.enum(["qianwen", "codex", "openai-compatible", "openai-api"]),
     model: z.string().min(1),
     hasApiKey: z.boolean(),
+    openaiApiPreset: z
+      .object({
+        model: z.string(),
+        reasoningEffort: z
+          .enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
+          .optional(),
+        hasApiKey: z.boolean(),
+      })
+      .optional(),
+    codexPreset: z
+      .object({
+        model: z.string(),
+        reasoningEffort: z
+          .enum(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"])
+          .optional(),
+      })
+      .optional(),
     baseUrl: z.string().optional(),
     // 旧配置未保存强度时仍用 low；强度只属于 Codex 模型的执行配置。
     reasoningEffort: z
@@ -818,7 +835,9 @@ export function createProcessingClient(
     loadModelCatalog: (signal: AbortSignal) =>
       request("processing/model-catalog", "GET", processingModelCatalogSchema, signal),
     saveModelSettings: (
-      settings: Omit<ProcessingModelSettings, "hasApiKey"> & { apiKey?: string },
+      settings: Omit<ProcessingModelSettings, "hasApiKey" | "openaiApiPreset" | "codexPreset"> & {
+        apiKey?: string
+      },
       signal: AbortSignal,
     ) =>
       request("processing/model-settings", "PUT", processingModelSettingsSchema, signal, settings),

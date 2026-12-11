@@ -39,7 +39,12 @@ export async function reviewXShortOpinion(input: {
   purpose?: "entry" | "preview"
 }): Promise<string | null> {
   const config = await input.aiConfig.read()
-  if (config.provider !== "codex" || !config.model || !input.text.trim()) return null
+  if (
+    (config.provider !== "codex" && config.provider !== "openai-api") ||
+    !config.model ||
+    !input.text.trim()
+  )
+    return null
   // 由程序持有编号与原句的对应关系，避免模型抄错一个标点就丢失整条证据。
   const catalog = createEvidenceCatalog(input.text)
   const ids = catalog.fragments.map((fragment) => fragment.evidenceId)
@@ -53,6 +58,9 @@ export async function reviewXShortOpinion(input: {
   })
   const { result, toolCalls } = await (input.reviewExecute?.("X 短观点复核") ?? runCodexJson)({
     model: config.model,
+    ...(config.provider === "openai-api"
+      ? { qianwen: await input.aiConfig.execution(config) }
+      : {}),
     runtimeDir: input.runtimeDir,
     signal: input.signal,
     purpose: input.purpose ?? "entry",

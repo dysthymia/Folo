@@ -9,7 +9,8 @@ import { decisionsConfigSchema, publicDecisionsSettings } from "./decisions-conf
 import { readModelCatalog } from "./model-catalog"
 
 export const QIANWEN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-export const aiProviderSchema = z.enum(["qianwen", "codex", "openai-compatible"])
+export const OPENAI_API_BASE_URL = "https://api.openai.com/v1"
+export const aiProviderSchema = z.enum(["qianwen", "codex", "openai-compatible", "openai-api"])
 export type AIProvider = z.infer<typeof aiProviderSchema>
 
 // 只接收 Chat Completions 根地址，保留路径前缀，禁止凭据和参数混入公开设置。
@@ -59,10 +60,15 @@ const inputSchema = z
   .strict()
   .refine((input) => input.provider !== "openai-compatible" || Boolean(input.baseUrl))
 // 私有文件记录密钥绑定端点；不接受浏览器伪造绑定信息，也不返回密钥及该内部字段。
+const modelPresetSchema = z
+  .object({ model: fields.model, reasoningEffort: reasoningEffortSchema.optional() })
+  .strict()
 const configSchema = z
   .object({
     ...fields,
     apiKeyBaseUrl: baseUrlSchema.optional(),
+    openaiApi: modelPresetSchema.extend({ apiKey: fields.apiKey }).optional(),
+    codexPreset: modelPresetSchema.optional(),
     decisions: decisionsConfigSchema.optional(),
   })
   .strict()
@@ -78,7 +84,9 @@ export function aiEndpoint(config: Pick<AIConfig, "provider" | "baseUrl">) {
     ? undefined
     : config.provider === "qianwen"
       ? QIANWEN_BASE_URL
-      : config.baseUrl
+      : config.provider === "openai-api"
+        ? OPENAI_API_BASE_URL
+        : config.baseUrl
 }
 // 端点身份参与所有新模型缓存，密钥变化不进入公开快照或缓存指纹。
 export function aiEndpointFingerprint(config: Pick<AIConfig, "provider" | "baseUrl">) {
@@ -168,9 +176,23 @@ export class AIConfigStore {
       model: config.model,
       ...(config.reasoningEffort ? { reasoningEffort: config.reasoningEffort } : {}),
       ...(config.provider === "openai-compatible" ? { baseUrl: config.baseUrl } : {}),
-      hasApiKey: Boolean(
-        config.apiKey && (endpoint === undefined || this.credentialEndpoint(config) === endpoint),
-      ),
+      hasApiKey:
+        config.provider === "openai-api"
+          ? Boolean(config.openaiApi?.apiKey)
+          : Boolean(
+              config.apiKey &&
+              (endpoint === undefined || this.credentialEndpoint(config) === endpoint),
+            ),
+      ...(config.openaiApi
+        ? {
+            openaiApiPreset: {
+              model: config.openaiApi.model,
+              reasoningEffort: config.openaiApi.reasoningEffort,
+              hasApiKey: Boolean(config.openaiApi.apiKey),
+            },
+          }
+        : {}),
+      ...(config.codexPreset ? { codexPreset: config.codexPreset } : {}),
     }
   }
 
@@ -181,7 +203,15 @@ export class AIConfigStore {
   private async saveModelConfig(input: unknown) {
     const parsed = inputSchema.safeParse(input)
     if (!parsed.success) throw new AIConfigError("invalid_ai_config")
-    if (parsed.data.reasoningEffort !== undefined) {
+    if (parsed.data.provider === "openai-api" && parsed.data.baseUrl)
+      throw new AIConfigError("invalid_ai_config")
+    if (
+      parsed.data.provider === "openai-api" &&
+      parsed.data.reasoningEffort &&
+      !["none", "low", "medium", "high", "xhigh", "max"].includes(parsed.data.reasoningEffort)
+    )
+      throw new AIConfigError("unsupported_reasoning_effort")
+    if (parsed.data.provider !== "openai-api" && parsed.data.reasoningEffort !== undefined) {
       // 只对明确选择的强度查询动态能力；旧配置不自动采用目录里的默认强度。
       if (parsed.data.provider !== "codex") throw new AIConfigError("unsupported_reasoning_effort")
       const catalog = await this.modelCatalog()
@@ -191,6 +221,23 @@ export class AIConfigStore {
         throw new AIConfigError("unsupported_reasoning_effort")
     }
     const previous = await this.read()
+    if (parsed.data.provider === "openai-api") {
+      const apiKey = parsed.data.apiKey || previous.openaiApi?.apiKey
+      if (!apiKey) throw new AIConfigError("ai_key_required")
+      const preset = { model: parsed.data.model, reasoningEffort: parsed.data.reasoningEffort }
+      const config: AIConfig = {
+        ...previous,
+        provider: "openai-api",
+        ...preset,
+        baseUrl: undefined,
+        openaiApi: { ...preset, apiKey },
+        ...(previous.provider === "codex"
+          ? { codexPreset: { model: previous.model, reasoningEffort: previous.reasoningEffort } }
+          : {}),
+      }
+      await this.write(config)
+      return this.publicView(config)
+    }
     const endpoint = aiEndpoint(parsed.data)
     const previousEndpoint = this.credentialEndpoint(previous)
     // 地址改变必须重新提供密钥；仅切到 Codex 时保留已有绑定，切回同端点才能继续使用。
@@ -203,6 +250,15 @@ export class AIConfigStore {
       apiKey,
       ...(apiKey ? { apiKeyBaseUrl: endpoint ?? previousEndpoint } : {}),
       ...(previous.decisions ? { decisions: previous.decisions } : {}),
+      ...(previous.openaiApi ? { openaiApi: previous.openaiApi } : {}),
+      ...(previous.codexPreset
+        ? {
+            codexPreset:
+              parsed.data.provider === "codex"
+                ? { model: parsed.data.model, reasoningEffort: parsed.data.reasoningEffort }
+                : previous.codexPreset,
+          }
+        : {}),
     }
     await this.write(config)
     return this.publicView(config)
@@ -240,6 +296,15 @@ export class AIConfigStore {
     const config = typeof snapshot === "object" ? snapshot : await this.read()
     const requested = typeof snapshot === "string" ? snapshot : config.provider
     if (requested === "codex") return undefined
+    if (requested === "openai-api") {
+      if (
+        config.provider !== requested ||
+        (expectedModel !== undefined && expectedModel !== config.model)
+      )
+        throw new AIConfigError("ai_config_changed")
+      if (!config.openaiApi?.apiKey) throw new AIConfigError("ai_key_required")
+      return { apiKey: config.openaiApi.apiKey, baseUrl: OPENAI_API_BASE_URL, provider: requested }
+    }
     const endpoint =
       requested === "qianwen"
         ? QIANWEN_BASE_URL
