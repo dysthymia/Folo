@@ -16,6 +16,8 @@ This file provides concise, agent-focused guidance for working in this monorepo.
 - 单任务可直接在干净的 `yangtao-dev` 工作树开发、测试并按范围提交。并行任务使用独立临时分支与 worktree，各自定向测试和提交。未完成改动留在任务分支，已验收改动按批次进入 `yangtao-dev`。
 - 正式构建与安装仅接受干净的 `yangtao-dev` 或检出相同提交的 detached worktree。候选验证使用 `local_release.py candidate-build` 和 `candidate-check`，安装器拒绝候选清单。发布清单保存 Git commit、来源指纹、release ID 和三份产物摘要。
 - 构建与安装使用项目发布脚本。跨工作树的发布与回退共用本机锁。安装确认网页、API 和 worker 归于同一发布目录后才算完成。涉及真实服务及业务数据的操作须在相应授权范围内执行。见 [本机发布流程](docs/folo-local-release-workflow.md)。
+- 涉及信息服务端点、AI 自动化、隐藏或去重判定与桌面展示时，按需读 `.agents/skills/folo-information-service-endpoint/SKILL.md`。工作树缺入口时按[本机发布流程](docs/folo-local-release-workflow.md#信息服务入口与验收)核实维护源码，避免复制规则。
+- 本机功能走本机流程。排查 503 先只读核对真实请求、响应版本和运行目录。只改草稿不发布规则，候选验证不安装，安装须有本机授权。上游发行、商店上架和公开宣传须由用户逐项明确指定。调用 Skill 不扩大授权，发行也不自动授权宣传。
 
 ## Setup commands
 
