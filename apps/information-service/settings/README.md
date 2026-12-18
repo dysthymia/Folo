@@ -1,20 +1,17 @@
 # 信息服务设置快照
 
-这里保存从本机信息服务导出的设置，供 Git 查看差异和保存版本：
+规则、提示词、来源、标签、调度和模型偏好属于个人设置。快照仅供私有备份和离线恢复，禁止提交到 Git、发布到日志或附在问题报告里。曾经提交的快照仍存在于旧版本中。
 
-- `ai-config.json`：服务商、模型、接口地址和推理强度，不包含 API Key。
-- `information-settings.json`：当前规则草稿、当前生效规则、全局提示词、处理计划、来源标签及其绑定关系。
-
-快照移除账号身份，保留规则 ID、来源 ID 和标签 ID，以保存配置之间的引用关系。文章、处理结果、阅读记录、会话票据和历史发布版本不进入快照。提示词保留原文；如果其中包含当前 AI 密钥，导出会失败。
-
-在仓库根目录更新快照：
+在仓库根目录使用已解锁的加密磁盘，指定仓库外的新目录：
 
 ```sh
-python3 apps/information-service/scripts/export-settings.py
-pnpm exec prettier --write apps/information-service/settings/*.json
-git diff -- apps/information-service/settings
+umask 077
+python3 apps/information-service/scripts/export-settings.py --output-dir "$PRIVATE_BACKUP_DIR"
 ```
 
-数据目录默认是 `~/.local/share/folo-information-p0`，也可通过 `FOLO_INFORMATION_DATA_DIR` 或 `--data-dir` 指定。
+先把 `PRIVATE_BACKUP_DIR` 设为可信的私有目录。默认读取本机信息服务数据目录，可用 `--data-dir` 指定其他来源。导出时只读数据库，不会启动或停止服务。
 
-本机设置仍保存到原数据目录。此快照不会自动导入或自动更新，修改设置后需重新导出并提交；换电脑时按快照在设置界面恢复配置，密钥需要单独填写。完整业务库的恢复方式见[使用与运维手册](../../../docs/information-user-guide.md#部署与数据恢复)。
+- `ai-config.json` 包含模型、推理强度、接口地址、模型预设和分类及去重偏好。密钥需重新输入。
+- `information-settings.json` 包含规则草稿、已发布规则、全局提示词、处理计划、来源标签和绑定关系，保留引用关系所需的 ID。提示词保留原文，请勿写入凭据。
+
+设置快照不会自动导入。恢复时先在离线目录核对快照，再在设置界面逐项恢复。不要覆盖运行中的私有配置。业务库的恢复方式见[使用与运维手册](../../../docs/information-user-guide.md#部署与数据恢复)。

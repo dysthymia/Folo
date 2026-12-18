@@ -110,6 +110,30 @@ class SettingsExportTest(unittest.TestCase):
             export_settings(self.source, self.output)
         self.assertEqual(before, {path.name: path.read_bytes() for path in self.output.iterdir()})
 
+    def test_nested_presets_and_credentials(self):
+        self.ai.update(
+            openaiApi={"apiKey": "nested-test-key", "model": "local-model"},
+            decisions={"enabled": True, "apiKey": "other-test-key", "dedupeObservation": {
+                "mode": "observe", "apiKey": "never-export"}},
+        )
+        (self.source / "ai-config.json").write_text(json.dumps(self.ai))
+        export_settings(self.source, self.output)
+        saved = json.loads((self.output / "ai-config.json").read_text())
+        self.assertEqual(saved["openaiApi"], {"model": "local-model"})
+        self.assertEqual(saved["decisions"], {"enabled": True, "dedupeObservation": {"mode": "observe"}})
+        for key in ("nested-test-key", "other-test-key", "never-export"):
+            self.set_draft(key)
+            with self.assertRaisesRegex(ValueError, "设置文本含有 API Key"):
+                export_settings(self.source, self.output)
+
+    def test_rejects_url_credentials(self):
+        for url in ("https://user:pass@example.invalid", "https://example.invalid/?key=sample"):
+            self.ai["baseUrl"] = url
+            (self.source / "ai-config.json").write_text(json.dumps(self.ai))
+            with self.assertRaisesRegex(ValueError, "模型地址"):
+                export_settings(self.source, self.output)
+            self.assertFalse(self.output.exists())
+
     def test_refuses_source_directory_and_its_symlink(self):
         alias = pathlib.Path(self.temporary.name) / "alias"
         alias.symlink_to(self.source, target_is_directory=True)
